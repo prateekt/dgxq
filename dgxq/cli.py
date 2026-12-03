@@ -430,7 +430,35 @@ def cmd_artifacts(args) -> int:
     return 0
 
 
+def cmd_free(args) -> int:
+    rep = api("GET", "/v1/free")
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        print(rep["brief"])
+    return rep["exit_code"]
+
+
+def cmd_wait_free(args) -> int:
+    deadline = time.time() + args.timeout
+    rep = api("GET", "/v1/free")
+    while rep["state"] != "free":
+        if time.time() >= deadline:
+            print(f"timed out after {args.timeout:g}s: {rep['brief']}", file=sys.stderr)
+            return 124
+        if not args.quiet:
+            print(f"waiting: {rep['brief']}", flush=True)
+        time.sleep(min(args.interval, max(0.5, deadline - time.time())))
+        rep = api("GET", "/v1/free")
+    print("free" if args.quiet else f"free now: {rep['brief']}")
+    return 0
+
+
 def cmd_status(args) -> int:
+    if args.brief:
+        rep = api("GET", "/v1/free")
+        print(rep["brief"])
+        return rep["exit_code"]
     data = api("GET", "/v1/status")
     if args.json:
         print(json.dumps(data, indent=2))
@@ -631,7 +659,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="show the running job, the queue, and recent jobs")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--brief", action="store_true",
+                   help="one line; exit code is the free/busy code (see dgxq free)")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("free", help="is the GPU free? exit 0 free, 20 busy, 21 foreign GPU use, 22 held, 23 unknown")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_free)
+
+    p = sub.add_parser("wait-free", help="wait until the GPU is free (exit 0), or 124 after --timeout")
+    p.add_argument("--timeout", type=float, default=3600.0, help="seconds (default 3600)")
+    p.add_argument("--interval", type=float, default=10.0, help="seconds between checks (default 10)")
+    p.add_argument("-q", "--quiet", action="store_true", help="print only 'free' at the end")
+    p.set_defaults(func=cmd_wait_free)
 
     p = sub.add_parser("doctor", help="check the box: GPU, memory, Ollama residency, queue lanes, pins")
     p.add_argument("--json", action="store_true")

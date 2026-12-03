@@ -298,6 +298,9 @@ class Handler(BaseHTTPRequestHandler):
                 if target is None:
                     raise ValueError("action must be pause, drain or resume")
                 return self.send_json(200, {"control": store.set_control(target)})
+            if method == "GET" and path == "/v1/free":
+                from . import freeness
+                return self.send_json(200, freeness.report(store))
             if method == "POST" and path == "/v1/hold":
                 name, admin = self.who()
                 if not admin:
