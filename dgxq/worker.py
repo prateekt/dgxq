@@ -1,7 +1,12 @@
-"""Job execution: one job at a time for now (lanes come in the next phase).
+"""Job execution with three lanes.
 
-Every job runs in its own process group. Each job gets: a snapshot of what was resident before it
-started, admission checks (GPU health, memory, disk), a monitor loop (timeout, cancel, stall, log
+- bench: strict isolation. Runs alone. A queued bench is a barrier: nothing behind it starts until it has
+  run, and nothing runs alongside it.
+- gpu (default): one at a time, exclusive use of the GPU.
+- light (--no-gpu): up to DGXQ_LIGHT_CONCURRENCY at a time (default 2), may overlap a gpu job, never a bench.
+
+Every job runs in its own process group in its own thread. Each job gets: a snapshot of what was resident
+before it started, admission checks (GPU health, memory, disk), a monitor loop (timeout, cancel, stall, log
 size, memory watchdog), and a reaper pass when it ends, whatever the outcome.
 """
 
@@ -81,7 +86,10 @@ class Worker(threading.Thread):
         self.stopping = threading.Event()
         self.last_tick = time.monotonic()
         self.quarantined = False
-        self.current_id = None
+        self.light_cap = max(1, int(_env_float("DGXQ_LIGHT_CONCURRENCY", 2)))
+        self.lock = threading.Lock()
+        self.active: dict[int, str] = {}  # job_id -> kind, for every job whose thread is alive
+        self.threads: dict[int, threading.Thread] = {}
 
     def log_path(self, job_id: int) -> Path:
         return self.log_dir / f"{job_id}.log"
@@ -90,7 +98,8 @@ class Worker(threading.Thread):
 
     def reconcile(self) -> None:
         """A job left running by a previous daemon is lost. Stop any survivor, then reap what it left."""
-        for job in self.store.running():
+        stale = self.store.running()
+        for job in stale:
             pid = job["pid"]
             if pid and pid_alive(pid, job["pid_start"]):
                 log(f"job {job['id']}: survivor from previous daemon, killing group {pid}")
@@ -100,8 +109,63 @@ class Worker(threading.Thread):
             self.store.finish(job["id"], "lost", None, "daemon restarted while job was running")
             self.store.add_event("alert", "job_lost", f"job {job['id']} lost: daemon restarted",
                                  {"job": job["id"]})
+        # Reap only after every stale job is marked lost, so none of them looks like a live neighbour.
+        for job in stale:
             self.reap_after(job, job.get("snapshot") or {"models": {}, "containers": [], "docker": False})
             log(f"job {job['id']}: marked lost")
+
+    # -- scheduling -----------------------------------------------------
+
+    def schedule(self) -> list[int]:
+        """Start every queued job the lanes allow, in queue order. Returns the ids started."""
+        started = []
+        with self.lock:
+            busy = dict(self.active)
+            for job in self.store.queued():
+                kind = job["kind"]
+                if kind == "bench":
+                    # Barrier: a bench starts only on an empty box, and nothing queued behind it starts first.
+                    if busy or self.quarantined:
+                        break
+                    if self._start(job):
+                        started.append(job["id"])
+                    break
+                if "bench" in busy.values():
+                    break
+                if kind == "light":
+                    if sum(1 for k in busy.values() if k == "light") >= self.light_cap:
+                        continue
+                else:  # gpu, and anything unrecognized runs on the exclusive lane
+                    if "gpu" in busy.values() or self.quarantined:
+                        continue
+                    kind = "gpu"
+                if self._start(job):
+                    busy[job["id"]] = kind
+                    started.append(job["id"])
+        return started
+
+    def _start(self, job: dict) -> bool:
+        """Claim a queued job and run it in its own thread. Caller holds self.lock."""
+        if not self.store.claim(job["id"]):
+            return False  # cancelled or started elsewhere
+        self.active[job["id"]] = job["kind"] or "gpu"
+        thread = threading.Thread(target=self._run_job, args=(job,), daemon=True,
+                                  name=f"dgxq-job-{job['id']}")
+        self.threads[job["id"]] = thread
+        thread.start()
+        return True
+
+    def _run_job(self, job: dict) -> None:
+        try:
+            self.execute(job)
+        except Exception as exc:  # never let one job stop the queue
+            log(f"job {job['id']}: worker error: {exc!r}")
+            self.store.finish(job["id"], "failed", None, f"worker error: {exc!r}")
+        finally:
+            with self.lock:
+                self.active.pop(job["id"], None)
+                self.threads.pop(job["id"], None)
+            self.wake.set()
 
     # -- main loop ----------------------------------------------------
 
@@ -109,19 +173,21 @@ class Worker(threading.Thread):
         self.reconcile()
         while not self.stopping.is_set():
             self.last_tick = time.monotonic()
-            queued = self.store.queued()
-            if not queued:
-                self.wake.wait(self.poll_s)
-                self.wake.clear()
-                continue
-            job = queued[0]
-            if not self.store.claim(job["id"]):
-                continue
             try:
-                self.execute(job)
-            except Exception as exc:  # never let one job stop the queue
-                log(f"job {job['id']}: worker error: {exc!r}")
-                self.store.finish(job["id"], "failed", None, f"worker error: {exc!r}")
+                self.schedule()
+            except Exception as exc:  # the scheduler must survive a bad row or a store hiccup
+                log(f"scheduler error: {exc!r}")
+                self.store.add_event("alert", "scheduler_error", f"scheduler error: {exc!r}")
+            self.wake.wait(self.poll_s)
+            self.wake.clear()
+        self.drain()
+
+    def drain(self, timeout: float = TERM_GRACE_S + KILL_WAIT_S) -> None:
+        """Wait for job threads after a stop. Their watchdogs have already been told to stop."""
+        with self.lock:
+            threads = list(self.threads.values())
+        for thread in threads:
+            thread.join(timeout)
 
     def stop(self) -> None:
         self.stopping.set()
@@ -139,7 +205,7 @@ class Worker(threading.Thread):
         if floor > 0:
             avail = sysinfo.mem_available_mb()
             if avail is not None and avail < floor and self.janitor is not None:
-                self.janitor.sweep(force=True)
+                self.janitor.sweep(force=True, ignore_job=job["id"])
                 avail = sysinfo.mem_available_mb()
             if avail is not None and avail < floor:
                 return False, f"memory admission: {avail:.0f} MB available, floor {floor:.0f} MB"
@@ -159,7 +225,6 @@ class Worker(threading.Thread):
 
     def execute(self, job: dict) -> None:
         job_id = job["id"]
-        self.current_id = job_id
         phases = {}
         t0 = time.monotonic()
         ok, reason = self.admit(job)
@@ -168,7 +233,6 @@ class Worker(threading.Thread):
             self.store.finish(job_id, "failed", None, reason, ended_at=self.store.clock())
             self.store.add_event("warn", "admission_refused", f"job {job_id} refused: {reason}", {"job": job_id})
             log(f"job {job_id} refused: {reason}")
-            self.current_id = None
             return
 
         snap = reaper.snapshot(self.store, job.get("ollama_url"))
@@ -237,7 +301,6 @@ class Worker(threading.Thread):
         self.store.finish(job_id, state, exit_code, reason,
                           reason_tail=tail(log_path) if state != "done" else None, ended_at=ended_at)
         log(f"job {job_id} {state} exit={exit_code} {reason or ''}".rstrip())
-        self.current_id = None
 
     def reap_after(self, job, snap) -> dict:
         try:

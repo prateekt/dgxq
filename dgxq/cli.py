@@ -88,7 +88,10 @@ def duration(seconds: float | None) -> str:
 def describe(job: dict) -> str:
     who = f"{job.get('project') or '-'}/{job.get('owner') or '-'}"
     extra = " timed" if job.get("timed") else ""
-    return f"#{job['id']} {job.get('label') or job['argv'][0]} ({who}, prio {job['priority']}{extra})"
+    kind = job.get("kind") or "gpu"
+    kind_tag = "" if kind == "gpu" else f" [{kind}]"
+    return (f"#{job['id']} {job.get('label') or job['argv'][0]}{kind_tag}"
+            f" ({who}, prio {job['priority']}{extra})")
 
 
 # -- commands ----------------------------------------------------------
@@ -111,6 +114,9 @@ def cmd_submit(args, wait: bool = False) -> int:
         die("no command given. Usage: dgxq submit [options] -- <command>")
     if args.shell or len(command) == 1 and re.search(r"\s", command[0]):
         command = ["bash", "-lc", " ".join(command)]
+    if args.bench and args.no_gpu:
+        die("--bench and --no-gpu are different lanes; pick one")
+    kind = "bench" if args.bench else "light" if args.no_gpu else "gpu"
     local = is_local(base_url())
     cwd = args.cwd or (os.getcwd() if local else None)
     env = {}
@@ -132,13 +138,17 @@ def cmd_submit(args, wait: bool = False) -> int:
         "priority": args.priority,
         "timeout": args.timeout,
         "timed": args.timed,
+        "kind": kind,
         "model": args.model,
         "ollama_url": args.ollama_url,
     }
     job = api("POST", "/v1/jobs", body)
     status = api("GET", "/v1/status")
-    ahead = len(status["queued"]) - 1 + (1 if status["running"] else 0)
+    ahead = len(status["queued"]) - 1 + len(status.get("running_all") or [])
     print(f"dgxq: queued {describe(job)}; {max(ahead, 0)} ahead", file=sys.stderr)
+    if kind == "bench":
+        print("dgxq: bench runs alone: waits for the box to empty, blocks other lanes until done",
+              file=sys.stderr)
     if wait or args.wait:
         return follow(job["id"], show_logs=True)
     print(job["id"])
@@ -178,7 +188,8 @@ def follow(job_id: int, show_logs: bool) -> int:
         if job["state"] in ("done", "failed", "cancelled", "lost"):
             job = api("GET", f"/v1/jobs/{job_id}")
             summary = (f"dgxq: #{job_id} {job['state']} exit={job['exit_code']} "
-                       f"queue_wait={duration(job['queue_wait_s'])} run={duration(job['run_s'])}")
+                       f"queue_wait={duration(job['queue_wait_s'])} run={duration(job['run_s'])}"
+                       f" isolation={job.get('isolation', 'shared')}")
             if job.get("reason"):
                 summary += f" ({job['reason']})"
             print(summary, file=sys.stderr)
@@ -223,11 +234,11 @@ def cmd_status(args) -> int:
         return 0
     daemon = data["daemon"]
     print(f"dgxq {daemon['version']} on {daemon['host']}, up {duration(time.time() - daemon['started_at'])}")
-    running = data["running"]
-    if running:
-        print(f"RUNNING  {describe(running)} running {duration(running['run_s'])}")
-    else:
-        print("RUNNING  none (GPU slot free)")
+    running = data.get("running_all") or ([data["running"]] if data["running"] else [])
+    if not running:
+        print("RUNNING  none (box is empty)")
+    for job in running:
+        print(f"RUNNING  {describe(job)} running {duration(job['run_s'])} lane={job.get('kind') or 'gpu'}")
     for job in data["queued"]:
         print(f"QUEUED   {describe(job)} position {job['position']} waiting {duration(job['queue_wait_s'])}")
     for job in data["recent"]:
@@ -255,7 +266,13 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--owner", help="who submitted it (default: user@host)")
         p.add_argument("--priority", type=int, default=0, help="higher runs first (default 0)")
         p.add_argument("--timeout", type=float, help="kill the job after this many seconds")
-        p.add_argument("--timed", action="store_true", help="sample nvidia-smi power during the job")
+        p.add_argument("--timed", action="store_true",
+                       help="sample nvidia-smi power during the job (labelled shared unless --bench)")
+        lane = p.add_mutually_exclusive_group()
+        lane.add_argument("--bench", action="store_true",
+                          help="strict benchmark: runs alone on an empty box, implies --timed, result isolation=strict")
+        lane.add_argument("--no-gpu", action="store_true",
+                          help="non-GPU work (for example pytest): may run alongside a GPU job, never alongside a bench")
         p.add_argument("--model", help="Ollama model the job needs; its loaded state is recorded and restored")
         p.add_argument("--ollama-url", help="Ollama base URL on the Spark (default http://127.0.0.1:11434)")
         p.add_argument("--cwd", help="working directory on the Spark (default: current directory when local)")
