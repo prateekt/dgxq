@@ -317,6 +317,7 @@ class Worker(threading.Thread):
         while not self.stopping.is_set():
             self.last_tick = time.monotonic()
             try:
+                self.store.expire_leases()
                 self.schedule()
             except Exception as exc:  # the scheduler must survive a bad row or a store hiccup
                 log(f"scheduler error: {exc!r}")
