@@ -32,6 +32,7 @@ dgxq run --no-gpu -l <label> --cwd <dir-on-spark> -- <command>
 - `--bench-wait SECONDS` sets how long a bench waits for a quiet box (default 10 minutes).
 - Read power with `dgxq show <id>`: `avg_power_w`, `max_power_w`, `avg_busy_power_w`, and the bench verdict. Report tokens per second, busy watts, and tokens per second per watt, and keep queue wait separate from run time.
 - Use `--model <name>` when a job needs an Ollama model. The job records whether it was loaded at start and unloads it afterwards if it found it unloaded.
+- Nothing outlives a job. When it ends, however it ends, dgxq stops every process it started (even daemonised ones), unloads the models it loaded, and stops containers it started or restarted. Do not launch a server from a job and expect it to stay up. To keep a model warm, use `--keep-warm` or `dgxq pin`. A `gpu` job also starts after idle models are unloaded, so it gets the GPU memory to itself. If something is left anyway, a `residue_left` alert appears in `dgxq events`.
 - Check the queue with `dgxq status`. Cancel with `dgxq cancel <id>`.
 
 ## Check the box before you start

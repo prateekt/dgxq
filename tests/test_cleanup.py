@@ -57,9 +57,11 @@ class ReaperTest(OllamaBase):
         self.assertEqual(self.fake.resident, {})
 
     def test_model_resident_before_job_is_left_alone(self):
+        # The reaper never unloads what was resident before the job. (A GPU job additionally starts on a clean
+        # slate; see test_residue.CleanSlateTest. A light job has no GPU claim, so it leaves everything alone.)
         self.fake.resident["small:1b"] = 2**30
         self.start()
-        job = self.done(self.submit(["sleep", "0.2"]))
+        job = self.done(self.submit(["sleep", "0.2"], kind="light"))
         self.assertEqual(job["metrics"]["reaper"]["unloaded"], [])
         self.assertIn("small:1b", self.fake.resident)
 

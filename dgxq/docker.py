@@ -47,7 +47,7 @@ def _epoch(text: str) -> float | None:
     frac = (frac or "0")[:6].ljust(6, "0")
     try:
         return datetime.fromisoformat(f"{base}.{frac}{(zone or 'Z').replace('Z', '+00:00')}").timestamp()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):  # "0001-01-01" is what Docker writes for never started
         return None
 
 
@@ -70,6 +70,7 @@ def inspect(ids) -> list[dict]:
             "name": (item.get("Name") or "").lstrip("/"),
             "image": (item.get("Config") or {}).get("Image", ""),
             "created": _epoch(item.get("Created", "")),
+            "started": _epoch((item.get("State") or {}).get("StartedAt", "")),
             "running": bool((item.get("State") or {}).get("Running")),
             "health": ((item.get("State") or {}).get("Health") or {}).get("Status", "none"),
             "ip": (item.get("NetworkSettings") or {}).get("IPAddress", ""),
