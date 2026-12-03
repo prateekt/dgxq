@@ -92,6 +92,7 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock
         self._lock = threading.RLock()
+        self.on_event = None  # optional callback(event dict), e.g. the webhook notifier; never inside the lock
         self._db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
@@ -449,10 +450,18 @@ class Store:
 
     def add_event(self, severity, kind, message, data=None):
         with self._lock:
+            ts = self.clock()
             cur = self._db.execute(
                 "INSERT INTO events(ts,severity,kind,message,data) VALUES(?,?,?,?,?)",
-                (self.clock(), severity, kind, message, json.dumps(data) if data is not None else None))
-            return int(cur.lastrowid)
+                (ts, severity, kind, message, json.dumps(data) if data is not None else None))
+            event_id = int(cur.lastrowid)
+        if self.on_event is not None:
+            try:
+                self.on_event({"id": event_id, "ts": ts, "severity": severity, "kind": kind,
+                               "message": message, "data": data})
+            except Exception:  # a notifier must never break the write that triggered it
+                pass
+        return event_id
 
     def events(self, since=0, limit=100):
         with self._lock:

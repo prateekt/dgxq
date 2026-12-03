@@ -21,6 +21,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import ergonomics
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -250,6 +251,14 @@ class Worker(threading.Thread):
             busy = dict(self.active)
             for job in self.store.queued():
                 kind = job["kind"]
+                if job["after_ids"]:
+                    state, why = ergonomics.dependency_state(self.store, job)
+                    if state == "blocked":
+                        self.store.finish(job["id"], "cancelled", None, why, ended_at=self.store.clock())
+                        self.store.add_event("warn", "dependency_blocked", f"job {job['id']}: {why}")
+                        continue
+                    if state == "waiting":
+                        continue
                 if kind in ("bench", "gpu") and boot_quarantined:
                     continue  # crash loop: GPU and bench wait for `dgxq ack-boot`; light work still runs
                 if kind == "bench":
@@ -359,6 +368,10 @@ class Worker(threading.Thread):
         free = sysinfo.free_disk_mb(self.log_dir)
         if min_free > 0 and free is not None and free < min_free:
             return False, f"disk admission: {free:.0f} MB free, need {min_free:.0f} MB"
+        if job["model"]:
+            fit = self._fit_check(job)
+            if fit:
+                return False, fit
         if job["check_only"]:
             cwd = job["cwd"]
             if cwd and not Path(cwd).is_dir():
@@ -368,6 +381,24 @@ class Worker(threading.Thread):
         return True, None
 
     # -- one job --------------------------------------------------------
+
+    @staticmethod
+    def _fit_check(job) -> str | None:
+        """Refuse a model that cannot fit in what is available now. A model already resident needs no room."""
+        model = job["model"]
+        for url in ollama.endpoints(job.get("ollama_url")):
+            if ollama.is_loaded(url, model):
+                return None
+            size = ollama.model_size(url, model)
+            if size is None:
+                continue
+            avail = sysinfo.mem_available_mb()
+            if avail is None:
+                return None
+            need = size / (1024 * 1024)
+            if need > avail:
+                return f"model {model} needs {need:.0f} MB, {avail:.0f} MB available"
+        return None
 
     @staticmethod
     def _resident_summary() -> str:

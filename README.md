@@ -59,6 +59,18 @@ dgxq ack-boot           # clear a crash-loop quarantine after checking the host 
 - Owner tokens: `dgxq owner add NAME` prints a token once. Hand it to that owner as `DGXQ_TOKEN`. It can submit (always as NAME), heartbeat and cancel only its own jobs. `dgxq owner list` and `dgxq owner revoke NAME` manage them. Only the admin token manages owners.
 - Every change (any non-GET request) is appended to `audit.jsonl` with who, what, and the outcome.
 
+### Agent ergonomics
+
+- `--after ID[,ID]` (repeatable): start only after those jobs finish. If one ends failed or cancelled, the dependent job is cancelled with the reason. A missing id blocks the job too.
+- `--json` on `submit`, `cancel`, `heartbeat`, `list`, `search`, and `artifacts` prints stable JSON for agents to parse.
+- `dgxq list [--state S] [--match TEXT] [-n N]` and `dgxq search TEXT`: find jobs by state, label, command, or project.
+- ETA: `dgxq status` shows `eta ~` for each queued job, from the median run time of the same label in history (or the same lane when there is no history).
+- Artifacts: a job writes results into `$DGXQ_JOB_DIR`. `dgxq artifacts ID` lists the files and sizes. Retention removes them with the job directory.
+- Retries: reads, heartbeats, cancels, and submits that carry `--idem` are retried with backoff when the daemon is briefly unreachable (`DGXQ_RETRIES`, default 3).
+- Exit codes: 0 done, 1 failed, 124 timed out, 125 lost, 130 cancelled. Client conditions: 2 usage, 66 no such job, 69 daemon unreachable, 70 daemon error, 75 rate limited or quota reached, 77 token missing or refused.
+- Memory fit: a submit with `--model` is refused by the worker when the model cannot fit in available memory. A model already resident needs no room.
+- Monitoring: `GET /metrics` (Prometheus text, needs the token) and `GET /dashboard` (HTML; enter the token in the page). Set `DGXQ_WEBHOOK_URL` to receive every alert-severity event as a JSON POST. Delivery runs on a background thread and failures are logged, not retried.
+
 ### Cleanup and retention
 
 - The janitor unloads an Ollama model that a job left resident, after `DGXQ_JANITOR_GRACE_S`, and only when no job is running. Pinned and keep-warm models are never unloaded.
