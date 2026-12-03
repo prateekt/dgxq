@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Runs before every commit: refuse likely secrets in the staged diff, then the unit tests.
+set -euo pipefail
+if git diff --cached -U0 | grep -E '^\+' | grep -E 'gho_[A-Za-z0-9]{20,}|BEGIN [A-Z ]*PRIVATE KEY|[a-f0-9]{64}' >/dev/null; then
+  echo "pre-commit: a staged line looks like a secret or a 64-char hex token. Remove it or move it to a local file." >&2
+  exit 1
+fi
+python3 -m unittest discover -s tests -q
