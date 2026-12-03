@@ -11,10 +11,12 @@ that is not pinned, and that has no keep-warm window is unloaded after a grace p
 from __future__ import annotations
 
 import os
+import signal
 import threading
 import time
 
-from . import docker, ollama
+from . import docker, ollama, sysinfo
+from .bench import is_ollama
 
 
 def grace_s() -> float:
@@ -23,6 +25,25 @@ def grace_s() -> float:
 
 def interval_s() -> float:
     return float(os.environ.get("DGXQ_JANITOR_INTERVAL_S", "15"))
+
+
+def reap_grace_s() -> float:
+    """Seconds a leftover process gets after SIGTERM before SIGKILL."""
+    return float(os.environ.get("DGXQ_REAP_GRACE_S", "5"))
+
+
+def residual_ram_mb() -> float:
+    """RAM that did not come back after a job, in MB, before it is reported as residue."""
+    return float(os.environ.get("DGXQ_RESIDUAL_RAM_MB", "4096"))
+
+
+def residue_settle_s() -> float:
+    """How long to let the kernel give memory back after an unload before judging RAM."""
+    return float(os.environ.get("DGXQ_RESIDUE_SETTLE_S", "10"))
+
+
+def clean_slate_enabled() -> bool:
+    return os.environ.get("DGXQ_CLEAN_SLATE", "1") != "0"
 
 
 def _pin_key(url, model):
@@ -73,10 +94,143 @@ def snapshot(store, job_url=None) -> dict:
     for url in ollama.endpoints(job_url):
         models[url] = ollama.resident(url)
     ids = docker.running_ids()
-    return {"ts": store.clock(), "models": models, "containers": ids or [], "docker": ids is not None}
+    apps = sysinfo.compute_apps()
+    return {"ts": store.clock(), "models": models, "containers": ids or [], "docker": ids is not None,
+            "gpu_pids": [pid for pid, _name, _mem in (apps or [])], "ram_mb": sysinfo.mem_available_mb()}
 
 
-def reap(store, job, snap, now=None) -> dict:
+# -- processes a job leaves behind ---------------------------------------------------------------------------
+
+def job_processes(run_id) -> list[int]:
+    """Every process whose environment carries this run's DGXQ_RUN_ID.
+
+    The worker puts a unique id in the job's environment. Children inherit it, and it survives setsid, nohup, and
+    reparenting to init, which is how a daemonised vLLM server or a backgrounded loader is still tied to its job.
+    Nothing else in the system has this exact id, so no other job's or person's process can match.
+    """
+    if not run_id:
+        return []
+    needle = f"DGXQ_RUN_ID={run_id}".encode()
+    try:
+        entries = list(sysinfo.proc_root().iterdir())
+    except OSError:
+        return []
+    me = os.getpid()
+    found = []
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) == me:
+            continue
+        try:
+            environ = (entry / "environ").read_bytes()
+        except OSError:
+            continue  # gone, or not ours to read
+        if needle in environ.split(b"\0"):
+            found.append(int(entry.name))
+    return sorted(found)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop_pids(pids, grace=None) -> list[int]:
+    """TERM, a grace period, then KILL. Returns the pids that were running when asked."""
+    grace = reap_grace_s() if grace is None else grace
+    live = [p for p in pids if _alive(p)]
+    for pid in live:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.monotonic() + grace
+    while time.monotonic() < end and any(_alive(p) for p in live):
+        time.sleep(0.05)
+    for pid in live:
+        if _alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)  # also ends a process that thermal guard left stopped
+            except OSError:
+                pass
+    return live
+
+
+def stop_group(pgid, grace=None) -> bool:
+    """Stop whatever is still in the job's process group after its runner exited. True if anything was."""
+    if not pgid or pgid <= 1 or pgid == os.getpgrp() or not _group_alive(pgid):
+        return False
+    grace = reap_grace_s() if grace is None else grace
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return False
+    end = time.monotonic() + grace
+    while time.monotonic() < end and _group_alive(pgid):
+        time.sleep(0.05)
+    if _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    return True
+
+
+def stop_job_processes(job, group=True) -> dict:
+    """Everything this run started that is still alive: its process group, and anything carrying its run id."""
+    run_id = (job.get("metrics") or {}).get("run_id")
+    stopped_group = stop_group(job.get("pid")) if group else False
+    pids = stop_pids(job_processes(run_id))
+    return {"pids": pids, "group": stopped_group}
+
+
+# -- a clean slate before a GPU job ---------------------------------------------------------------------------
+
+def clean_slate(store, job, now=None) -> dict:
+    """Unload every model nobody owns, so a GPU job starts with the GPU memory to itself.
+
+    Kept: the job's own declared model, models a running job declared, pinned models, and keep-warm windows.
+    Whatever else is resident is idle by definition (it came from outside the queue, or from a job whose
+    cleanup was skipped), and it would otherwise take memory from this job.
+    """
+    now = now or store.clock()
+    actions = {"unloaded": [], "unload_failed": [], "unreachable": []}
+    owned = [j["model"] for j in store.running() if j["model"] and j["id"] != job["id"]]
+    for url in ollama.endpoints(job.get("ollama_url")):
+        names = ollama.resident(url)
+        if names is None:
+            actions["unreachable"].append(url)
+            continue
+        for name in names:
+            if job.get("model") and ollama._same(name, job["model"]):
+                continue
+            if _owned(name, owned) or is_pinned(store, url, name) or keep_warm_active(store, url, name, now):
+                continue
+            if ollama.unload(url, name):
+                actions["unloaded"].append({"url": url, "model": name})
+            else:
+                actions["unload_failed"].append({"url": url, "model": name})
+                store.add_event("alert", "unload_failed",
+                                f"Could not unload {name} at {url} before job {job['id']}",
+                                {"job": job["id"], "model": name, "url": url})
+    return actions
+
+
+def reap(store, job, snap, now=None, group=True) -> dict:
     """Clean up what this job left behind. Returns a record of every action, for the job's metrics.
 
     Other jobs may be running in the other lanes. Anything one of them could own is left alone and
@@ -84,7 +238,17 @@ def reap(store, job, snap, now=None) -> dict:
     created after another running job started. The janitor or a later reap picks those up when the box is idle.
     """
     now = now or store.clock()
-    actions = {"unloaded": [], "unload_failed": [], "stopped": [], "unreachable": [], "deferred": []}
+    actions = {"unloaded": [], "unload_failed": [], "stopped": [], "unreachable": [], "deferred": [],
+               "processes_stopped": [], "group_stopped": False}
+    # Processes first: a leftover server may be what holds the model or the memory.
+    procs = stop_job_processes(job, group=group)
+    actions["processes_stopped"] = procs["pids"]
+    actions["group_stopped"] = procs["group"]
+    if procs["pids"] or procs["group"]:
+        store.add_event("warn", "processes_stopped",
+                        f"job {job['id']} left processes running; stopped "
+                        f"{len(procs['pids'])} by run id" + (" and its process group" if procs["group"] else ""),
+                        {"job": job["id"], "pids": procs["pids"]})
     others = [j for j in store.running() if j["id"] != job["id"]]
     owned = [j["model"] for j in others if j["model"]]
     before = (snap or {}).get("models", {})
@@ -114,14 +278,18 @@ def reap(store, job, snap, now=None) -> dict:
                                 {"job": job["id"], "model": name, "url": url})
     if (snap or {}).get("docker") and job.get("started_at"):
         running_now = docker.running_ids() or []
-        new = [row for row in docker.inspect(running_now)
-               if row["id"] not in (snap.get("containers") or [])
-               and row["created"] is not None and row["created"] >= job["started_at"] - 1]
+        before = set(snap.get("containers") or [])
+        # Newly running, not newly created: a stack the job restarted (compose up reusing old containers) counts.
+        # The Ollama host is never the job's to stop, even if it restarted during the run.
+        new = [row for row in docker.inspect([cid for cid in running_now if cid not in before])
+               if not (is_ollama(row["image"]) or is_ollama(row["name"]))]
         other_starts = [j["started_at"] for j in others if j.get("started_at")]
         mine, theirs = [], []
         for row in new:
-            # Created after another running job started, so it may be that job's container.
-            (theirs if any(row["created"] >= s - 1 for s in other_starts) else mine).append(row)
+            # Began after another running job started, so it may be that job's container.
+            began = row.get("started") or row["created"]
+            neighbour = any(began >= s - 1 for s in other_starts) if began is not None else bool(other_starts)
+            (theirs if neighbour else mine).append(row)
         if theirs:
             actions["deferred"].extend({"container": row["name"]} for row in theirs)
         if mine:

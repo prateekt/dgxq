@@ -19,13 +19,14 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from . import ergonomics
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
-from .bench import BenchRun
+from .bench import BenchRun, is_ollama
 from .store import Store
 
 TERM_GRACE_S = 10.0
@@ -164,6 +165,7 @@ class Worker(threading.Thread):
         self.boot = BootGuard(store)
         self.boot_report: dict = {}
         self.inherited = False
+        self.clean_notes: dict = {}  # clean-slate results from admission, merged into the job's metrics at start
         self.light_cap = max(1, int(_env_float("DGXQ_LIGHT_CONCURRENCY", 2)))
         self.lock = threading.Lock()
         self.active: dict[int, str] = {}  # job_id -> kind, for every job whose thread is alive
@@ -222,7 +224,10 @@ class Worker(threading.Thread):
             self.store.add_event("info", "job_recovered", f"job {job['id']} finished while dgxq was down: {state}",
                                  {"job": job["id"], "exit_code": code})
         for job in lost + [j for j, _ in finished]:
-            self.reap_after(job, job.get("snapshot") or {"models": {}, "containers": [], "docker": False})
+            # The group was already handled above for survivors, and after downtime the pid may belong to someone
+            # else, so reap by run id only.
+            self.reap_after(job, job.get("snapshot") or {"models": {}, "containers": [], "docker": False},
+                            group=False)
             label = "requeued" if job["id"] in requeued else (
                 "marked lost" if job in lost else "finished while down")
             log(f"job {job['id']}: {label}")
@@ -357,6 +362,15 @@ class Worker(threading.Thread):
             ok, why = sysinfo.gpu_health()
             if not ok:
                 return False, f"gpu health preflight failed: {why}"
+        # Bench jobs do their own, stricter unload in preflight and record it as part of the validity evidence.
+        if job["kind"] == "gpu" and reaper.clean_slate_enabled():
+            cleaned = reaper.clean_slate(self.store, job)
+            if cleaned["unloaded"] or cleaned["unload_failed"]:
+                self.clean_notes[job["id"]] = cleaned
+                if cleaned["unloaded"]:
+                    names = ", ".join(m["model"] for m in cleaned["unloaded"])
+                    self.store.add_event("info", "clean_slate", f"unloaded {names} before job {job['id']} started",
+                                         {"job": job["id"], **cleaned})
         floor = job["mem_floor_mb"] if job["mem_floor_mb"] is not None else _env_float("DGXQ_MEM_FLOOR_MB", 0)
         if floor > 0:
             avail = sysinfo.mem_available_mb()
@@ -423,6 +437,7 @@ class Worker(threading.Thread):
         ok, reason = self.admit(job)
         phases["admission_s"] = round(time.monotonic() - t0, 3)
         if not ok:
+            self.clean_notes.pop(job_id, None)
             self.store.finish(job_id, "failed", None, reason, ended_at=self.store.clock())
             self.store.add_event("warn", "admission_refused", f"job {job_id} refused: {reason}", {"job": job_id})
             log(f"job {job_id} refused: {reason}")
@@ -436,7 +451,11 @@ class Worker(threading.Thread):
         loaded = {}
         for url in ollama.endpoints(job.get("ollama_url")):
             loaded[url] = ollama.is_loaded(url, job["model"]) if job["model"] else None
-        metrics = {"phases": phases, "loaded_at_start": loaded}
+        run_id = f"{job_id}-{uuid.uuid4().hex[:12]}"  # unique per execution; children inherit it
+        metrics = {"phases": phases, "loaded_at_start": loaded, "run_id": run_id}
+        notes = self.clean_notes.pop(job_id, None)
+        if notes:
+            metrics["clean_slate"] = notes
         if job["model"]:
             metrics["model"] = {"name": job["model"], "loaded_at_start": loaded}
         self.store.set_metrics(job_id, metrics)
@@ -444,6 +463,7 @@ class Worker(threading.Thread):
         env = os.environ.copy()
         env.update(job["env"])
         env["DGXQ_JOB_ID"] = str(job_id)
+        env["DGXQ_RUN_ID"] = run_id
         env["DGXQ_LABEL"] = job["label"] or ""
         env["DGXQ_PROJECT"] = job["project"] or ""
         env["DGXQ_JOB_DIR"] = str(job_dir)
@@ -529,6 +549,7 @@ class Worker(threading.Thread):
         reap_t0 = time.monotonic()
         actions = self.reap_after(job, snap)
         phases["reaper_s"] = round(time.monotonic() - reap_t0, 3)
+        actions["residue"] = self._residue(job, snap, actions)
         if bench is not None:
             report = bench.finish(state, exit_code)
             paused_s = self.thermal.totals.pop(job_id, 0.0)
@@ -582,11 +603,49 @@ class Worker(threading.Thread):
                 self.threads.pop(job_id, None)
             self.wake.set()
 
-    def reap_after(self, job, snap) -> dict:
+    def _residue(self, job, snap, actions) -> dict:
+        """Check that the box really is back to how the job found it, and say so loudly when it is not.
+
+        RAM is judged only when nothing else is running (otherwise it is noise), and not when the job asked to keep
+        its model warm or pinned it. A GPU process that nobody can tie to a job is reported, never killed.
+        """
+        residue = {}
+        problems = []
+        alone = not [j for j in self.store.running() if j["id"] != job["id"]]
+        start = (snap or {}).get("ram_mb")
+        kept = bool(job["model"]) and (bool(job["keep_warm"]) or any(
+            reaper.is_pinned(self.store, url, job["model"]) for url in ollama.endpoints(job.get("ollama_url"))))
+        end = sysinfo.mem_available_mb()
+        if start is not None and end is not None and alone and not kept:
+            settle_until = time.monotonic() + reaper.residue_settle_s()
+            while start - end > reaper.residual_ram_mb() and time.monotonic() < settle_until:
+                time.sleep(0.25)  # the kernel can take a few seconds to hand memory back after an unload
+                end = sysinfo.mem_available_mb() or end
+        if start is not None and end is not None:
+            residue["ram"] = {"start_mb": round(start), "end_mb": round(end), "delta_mb": round(start - end)}
+            if alone and not kept and start - end > reaper.residual_ram_mb():
+                problems.append(f"{start - end:.0f} MB less RAM available than before the job")
+        if alone:
+            known = set((snap or {}).get("gpu_pids") or [])
+            stray = [{"pid": pid, "name": name, "mb": mem} for pid, name, mem in (sysinfo.compute_apps() or [])
+                     if pid not in known and not is_ollama(name)]
+            if stray:
+                residue["gpu_processes"] = stray
+                problems.append("GPU process(es) not from any job: "
+                                + ", ".join(f"{p['name']} (pid {p['pid']})" for p in stray))
+        if actions.get("unload_failed"):
+            problems.append("could not unload " + ", ".join(m["model"] for m in actions["unload_failed"]))
+        if problems:
+            residue["problems"] = problems
+            self.store.add_event("alert", "residue_left", f"job {job['id']} left residue: " + "; ".join(problems),
+                                 {"job": job["id"], **residue})
+        return residue
+
+    def reap_after(self, job, snap, group=True) -> dict:
         try:
             # Reload: the copy captured at queue time has no started_at, and reaping needs the real one.
             fresh = self.store.get(job["id"]) or job
-            return reaper.reap(self.store, fresh, snap)
+            return reaper.reap(self.store, fresh, snap, group=group)
         except Exception as exc:
             self.store.add_event("alert", "reap_error", f"reap failed for job {job['id']}: {exc!r}",
                                  {"job": job["id"]})

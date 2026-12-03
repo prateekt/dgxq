@@ -58,7 +58,8 @@ def main(argv):
                 "Config": {"Image": c["image"], "Labels": {
                     **c.get("labels", {}),
                     **({"com.docker.compose.project": c["project"]} if c.get("project") else {})}},
-                "State": {"Running": c["running"], "Health": {"Status": c.get("health", "none")}},
+                "State": {"Running": c["running"], "Health": {"Status": c.get("health", "none")},
+                          "StartedAt": c.get("started", c["created"])},
                 "NetworkSettings": {"IPAddress": c.get("ip", "")},
             })
         print(json.dumps(out))

@@ -352,7 +352,10 @@ class MemoryRefusalTest(QueueBase):
         self.box.set_env({"DGXQ_OLLAMA_URLS": self.fake.url})
 
     def test_refusal_names_what_is_resident_on_every_endpoint(self):
+        # An idle model would be unloaded first (clean slate); a pinned one stays and is named in the refusal.
         self.fake.resident["qwen3.5:122b"] = 80 * 2**30
+        from dgxq import reaper
+        reaper.pin(self.store, self.fake.url, "qwen3.5:122b")
         self.box.meminfo(available_mb=1000)
         job_id = self.store.submit(argv=["true"], label="m", mem_floor_mb=8000)
         ok, reason = self.worker.admit(self.store.get(job_id))

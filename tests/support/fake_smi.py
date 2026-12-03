@@ -9,7 +9,8 @@ Supported queries (only the ones dgxq uses):
   --query-compute-apps=pid,process_name,used_memory -> one line per app in state
   (no query)                                      -> health check: exit 1 if state.health is "fail"
 
-State keys: power_w, util, temp_c, throttle, apps (list of [pid, name, mem_mb]),
+State keys: power_w, util, temp_c, throttle, apps (list of [pid, name, mem_mb] or
+[pid, name, mem_mb, "live"], the last form disappears when the pid is gone),
 health ("ok" | "fail" | "hang").
 """
 
@@ -35,7 +36,15 @@ def main(argv):
         return 9
     joined = " ".join(argv)
     if "--query-compute-apps" in joined:
-        for pid, name, mem in state.get("apps", []):
+        for app in state.get("apps", []):
+            pid, name, mem = app[:3]
+            if len(app) > 3 and app[3] == "live":
+                try:  # like the real driver, a process that is gone no longer holds a GPU context
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    continue
+                except PermissionError:
+                    pass
             print(f"{pid}, {name}, {mem}")
         return 0
     if "temperature.gpu" in joined:
