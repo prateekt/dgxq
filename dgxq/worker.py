@@ -21,6 +21,8 @@ import threading
 import time
 from pathlib import Path
 
+from .bootguard import BootGuard
+from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
 from .bench import BenchRun
 from .store import Store
@@ -157,6 +159,9 @@ class Worker(threading.Thread):
         self.stopping = threading.Event()
         self.last_tick = time.monotonic()
         self.quarantined = False
+        self.thermal = ThermalGuard(store, self.log_dir.parent / "telemetry" / "thermal.jsonl")
+        self.boot = BootGuard(store)
+        self.boot_report: dict = {}
         self.light_cap = max(1, int(_env_float("DGXQ_LIGHT_CONCURRENCY", 2)))
         self.lock = threading.Lock()
         self.active: dict[int, str] = {}  # job_id -> kind, for every job whose thread is alive
@@ -186,6 +191,8 @@ class Worker(threading.Thread):
                 finished.append((job, rec))
             else:
                 lost.append(job)
+        host_reset = bool(self.boot_report.get("host_reset"))
+        requeued = set()
         for job in lost:
             pid = job["pid"]
             if pid and pid_alive(pid, job["pid_start"]):
@@ -193,9 +200,16 @@ class Worker(threading.Thread):
                 kill_group(pid, signal.SIGTERM)
                 time.sleep(1)
                 kill_group(pid, signal.SIGKILL)
-            self.store.finish(job["id"], "lost", None, "daemon restarted while job was running")
-            self.store.add_event("alert", "job_lost", f"job {job['id']} lost: daemon restarted",
-                                 {"job": job["id"]})
+            cause = "host reset while job was running" if host_reset else "daemon restarted while job was running"
+            if self._can_requeue(job):
+                self.store.requeue(job["id"], cause)
+                requeued.add(job["id"])
+                self.store.add_event("warn", "job_requeued",
+                                     f"job {job['id']} requeued after {cause} (attempt {job['attempts'] + 2} "
+                                     f"of {job['max_attempts']})", {"job": job["id"]})
+                continue
+            self.store.finish(job["id"], "lost", None, cause)
+            self.store.add_event("alert", "job_lost", f"job {job['id']} lost: {cause}", {"job": job["id"]})
         for job, rec in finished:
             code = rec.get("exit_code")
             state = "done" if code == 0 else "failed"
@@ -207,7 +221,9 @@ class Worker(threading.Thread):
                                  {"job": job["id"], "exit_code": code})
         for job in lost + [j for j, _ in finished]:
             self.reap_after(job, job.get("snapshot") or {"models": {}, "containers": [], "docker": False})
-            log(f"job {job['id']}: {'marked lost' if job in lost else 'finished while down'}")
+            label = "requeued" if job["id"] in requeued else (
+                "marked lost" if job in lost else "finished while down")
+            log(f"job {job['id']}: {label}")
         for job in adopt:
             log(f"job {job['id']}: adopting running pid {job['pid']} from previous daemon")
             self.store.add_event("info", "job_adopted", f"job {job['id']} adopted after daemon restart",
@@ -215,15 +231,24 @@ class Worker(threading.Thread):
             with self.lock:
                 self._start_thread(job, self._run_adopted, f"dgxq-adopt-{job['id']}")
 
+    def _can_requeue(self, job) -> bool:
+        """A resumable job goes back in the queue after a loss, up to max_attempts total. Bench never resumes:
+        its quiet-box precondition does not survive a restart."""
+        return (not self.stopping.is_set() and bool(job["resumable"]) and job["kind"] != "bench"
+                and job["attempts"] + 1 < job["max_attempts"])
+
     # -- scheduling -----------------------------------------------------
 
     def schedule(self) -> list[int]:
         """Start every queued job the lanes allow, in queue order. Returns the ids started."""
         started = []
+        boot_quarantined = self.boot.quarantine() is not None
         with self.lock:
             busy = dict(self.active)
             for job in self.store.queued():
                 kind = job["kind"]
+                if kind in ("bench", "gpu") and boot_quarantined:
+                    continue  # crash loop: GPU and bench wait for `dgxq ack-boot`; light work still runs
                 if kind == "bench":
                     # Barrier: a bench starts only on an empty box, and nothing queued behind it starts first.
                     if busy or self.quarantined:
@@ -274,6 +299,7 @@ class Worker(threading.Thread):
     # -- main loop ----------------------------------------------------
 
     def run(self) -> None:
+        self.boot_report = self.boot.start()
         self.reconcile()
         while not self.stopping.is_set():
             self.last_tick = time.monotonic()
@@ -285,6 +311,7 @@ class Worker(threading.Thread):
             self.wake.wait(self.poll_s)
             self.wake.clear()
         self.drain()
+        self.boot.mark_clean_stop()
 
     def drain(self, timeout: float = TERM_GRACE_S + KILL_WAIT_S) -> None:
         """Wait for job threads after a stop. Their watchdogs have already been told to stop."""
@@ -312,7 +339,8 @@ class Worker(threading.Thread):
                 self.janitor.sweep(force=True, ignore_job=job["id"])
                 avail = sysinfo.mem_available_mb()
             if avail is not None and avail < floor:
-                return False, f"memory admission: {avail:.0f} MB available, floor {floor:.0f} MB"
+                return False, (f"memory admission: {avail:.0f} MB available, floor {floor:.0f} MB; "
+                               f"resident: {self._resident_summary()}")
         min_free = _env_float("DGXQ_DISK_MIN_FREE_MB", 1024)
         free = sysinfo.free_disk_mb(self.log_dir)
         if min_free > 0 and free is not None and free < min_free:
@@ -326,6 +354,14 @@ class Worker(threading.Thread):
         return True, None
 
     # -- one job --------------------------------------------------------
+
+    @staticmethod
+    def _resident_summary() -> str:
+        parts = []
+        for url in ollama.endpoints():
+            names = ollama.resident(url)
+            parts.append(f"{url} " + ("unreachable" if names is None else (", ".join(names) or "none")))
+        return "; ".join(parts) or "no Ollama endpoints"
 
     def job_dir(self, job_id: int) -> Path:
         return self.log_dir.parent / "jobs" / str(job_id)
@@ -364,6 +400,7 @@ class Worker(threading.Thread):
         env["DGXQ_LABEL"] = job["label"] or ""
         env["DGXQ_PROJECT"] = job["project"] or ""
         env["DGXQ_JOB_DIR"] = str(job_dir)
+        env["DGXQ_ATTEMPT"] = str(job["attempts"] + 1)
         log_path = self.log_path(job_id)
         exit_path = job_dir / "exit.json"
         exit_path.unlink(missing_ok=True)
@@ -447,6 +484,11 @@ class Worker(threading.Thread):
         phases["reaper_s"] = round(time.monotonic() - reap_t0, 3)
         if bench is not None:
             report = bench.finish(state, exit_code)
+            paused_s = self.thermal.totals.pop(job_id, 0.0)
+            if paused_s > 0:
+                report["valid"] = False
+                report["invalid_reasons"] = [*report.get("invalid_reasons", []),
+                                             f"thermal_limited: paused {paused_s:.0f}s above the thermal mark"]
             report["timings"] = {**report.get("timings", {}), **{k: phases[k] for k in phases
                                                                     if k in ("preflight_s", "run_s", "reaper_s")}}
             run_info["bench"] = report
@@ -513,6 +555,7 @@ class Worker(threading.Thread):
         max_log = _env_float("DGXQ_LOG_MAX_MB", 512) * 1024 * 1024
         run_floor = _env_float("DGXQ_RUN_MEM_FLOOR_MB", 0)
         started = time.monotonic()
+        stall_hold = started  # no stall check before this time: a thermal resume restarts the idle clock
         low_mem_checks = 0
         stop_reason = None
         rc = None
@@ -521,13 +564,20 @@ class Worker(threading.Thread):
             if rc is not None:
                 break
             now = time.monotonic()
+            resumed = self.thermal.tick(job_id, proc.pid)
+            if resumed:
+                if deadline:
+                    deadline += resumed  # paused time does not count against the timeout
+                stall_hold = now + (stall_s or 0)
+            paused = self.thermal.is_paused(job_id)
             if self.store.is_cancel_requested(job_id):
                 stop_reason = ("cancelled", "cancelled by request")
-            elif deadline and now > deadline:
+            elif deadline and now > deadline and not paused:
                 stop_reason = ("failed", f"timeout after {limit:g}s")
             elif self.stopping.is_set():
                 stop_reason = ("lost", "daemon stopped while job was running")
-            elif stall_s and now - started > stall_s and self._log_idle(log_path) > stall_s:
+            elif (stall_s and not paused and now > stall_hold and now - started > stall_s
+                  and self._log_idle(log_path) > stall_s):
                 stop_reason = ("failed", f"stalled: no output for {stall_s:.0f}s")
             elif self._log_size(log_path) > max_log:
                 stop_reason = ("failed", f"log size cap exceeded ({max_log / 1048576:.0f} MB)")
@@ -538,6 +588,7 @@ class Worker(threading.Thread):
                     info["memory_watchdog"] = {"available_mb": avail, "floor_mb": run_floor}
                     stop_reason = ("failed", f"memory watchdog: {avail:.0f} MB available, floor {run_floor:.0f} MB")
             if stop_reason:
+                self.thermal.release(job_id)  # a stopped group cannot act on SIGTERM until it continues
                 self.terminate(proc)
                 rc = proc.poll()
                 break

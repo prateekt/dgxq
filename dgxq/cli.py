@@ -118,6 +118,10 @@ def cmd_submit(args, wait: bool = False) -> int:
         die("--bench and --no-gpu are different lanes; pick one")
     if not args.bench and (args.allow_noisy or args.bench_wait is not None or args.expect_count is not None):
         die("--allow-noisy, --bench-wait and --expect-count only apply to --bench jobs")
+    if args.bench and args.resumable:
+        die("--resumable does not apply to --bench jobs: a bench never resumes")
+    if args.max_attempts is not None and not args.resumable:
+        die("--max-attempts only applies with --resumable")
     require_inputs = []
     for spec in args.require_input or []:
         path, sep, digest = spec.rpartition(":")
@@ -148,6 +152,8 @@ def cmd_submit(args, wait: bool = False) -> int:
         "priority": args.priority,
         "timeout": args.timeout,
         "stall_timeout": args.stall_timeout,
+        "resumable": args.resumable,
+        "max_attempts": args.max_attempts,
         "timed": args.timed,
         "kind": kind,
         "allow_noisy": bool(args.allow_noisy),
@@ -318,6 +324,12 @@ def cmd_pins(args) -> int:
     return 0
 
 
+def cmd_ack_boot(args) -> int:
+    result = api("POST", "/v1/boot/ack", {})
+    print("quarantine cleared" if result["cleared"] else "no quarantine was active")
+    return 0
+
+
 def cmd_serve(args) -> int:
     from .server import serve
     bind = [a.strip() for a in (args.bind or os.environ.get("DGXQ_BIND") or "127.0.0.1").split(",") if a.strip()]
@@ -355,6 +367,11 @@ def build_parser() -> argparse.ArgumentParser:
                        help="bench only: result.json in $DGXQ_JOB_DIR must report this count, or the bench is invalid")
         p.add_argument("--require-input", action="append", metavar="PATH[:SHA256]",
                        help="refuse the job unless this file exists (and matches the sha256 when given); repeatable")
+        p.add_argument("--resumable", action="store_true",
+                       help="if the job is lost to a daemon restart or host reset, requeue it at the front "
+                            "(the job must checkpoint itself; read $DGXQ_ATTEMPT)")
+        p.add_argument("--max-attempts", type=int, default=None, dest="max_attempts",
+                       help="total attempts for a resumable job (default 3)")
         p.add_argument("--ollama-url", help="Ollama base URL on the Spark (default http://127.0.0.1:11434)")
         p.add_argument("--cwd", help="working directory on the Spark (default: current directory when local)")
         p.add_argument("-e", "--env", action="append", help="KEY=VALUE for the job, repeatable")
@@ -411,6 +428,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("pins", help="list pinned models")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_pins)
+
+    p = sub.add_parser("ack-boot", help="clear a crash-loop quarantine after checking the host by hand")
+    p.set_defaults(func=cmd_ack_boot)
 
     p = sub.add_parser("serve", help="run the daemon (used by systemd)")
     p.add_argument("--bind", help="comma separated addresses (default 127.0.0.1)")
