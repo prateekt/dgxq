@@ -1,0 +1,108 @@
+"""Is the DGX free? One answer for agents and people: a state, an exit code, a one-line brief, and wait-for-free.
+
+Precedence, first match wins:
+  held     a person set a hold (dgxq hold). Nothing new starts, whatever the GPU is doing.
+  busy     a gpu or bench job from the queue is running.
+  foreign  a GPU compute process that is not from the queue or Ollama (a stray trainer, another stack).
+  unknown  nvidia-smi could not be read, so nobody can say the GPU is free.
+  free     none of the above. Light (no-GPU) jobs do not make the box busy.
+"""
+
+from __future__ import annotations
+
+import time
+
+from . import sysinfo
+from .bench import is_ollama, pgrp_of
+
+EXIT_FREE = 0
+EXIT_BUSY = 20
+EXIT_FOREIGN = 21
+EXIT_UNKNOWN = 23
+EXIT_HELD = 22
+EXIT_WAIT_TIMEOUT = 124
+
+EXIT_CODES = {"free": EXIT_FREE, "busy": EXIT_BUSY, "foreign": EXIT_FOREIGN,
+              "unknown": EXIT_UNKNOWN, "held": EXIT_HELD}
+
+
+def _age(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    if seconds < 90:
+        return f"{seconds}s"
+    if seconds < 90 * 60:
+        return f"{seconds // 60}m"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def report(store, now: float | None = None) -> dict:
+    now = store.clock() if now is None else now
+    running = store.running()
+    gpu_jobs = [j for j in running if (j.get("kind") or "gpu") in ("gpu", "bench")]
+    light_jobs = [j for j in running if (j.get("kind") or "gpu") == "light"]
+    queued = store.queued()
+    hold = store.hold(now)
+
+    own_pids = {j["pid"] for j in running if j.get("pid")}
+    own_pgids = {pgrp_of(pid) for pid in own_pids} - {None}
+    apps = sysinfo.compute_apps()
+    foreign = []
+    if apps is not None:
+        for pid, name, _mem in apps:
+            if is_ollama(name) or pid in own_pids or pgrp_of(pid) in own_pgids:
+                continue
+            foreign.append({"pid": pid, "name": name})
+
+    if hold is not None:
+        state = "held"
+    elif gpu_jobs:
+        state = "busy"
+    elif foreign:
+        state = "foreign"
+    elif apps is None:
+        state = "unknown"
+    else:
+        state = "free"
+
+    busy_jobs = [{"id": j["id"], "label": j["label"], "owner": j["owner"], "kind": j.get("kind") or "gpu",
+                  "run_s": j.get("run_s")} for j in gpu_jobs]
+    result = {
+        "state": state,
+        "exit_code": EXIT_CODES[state],
+        "hold": hold,
+        "gpu_jobs": busy_jobs,
+        "light_running": len(light_jobs),
+        "queued": len(queued),
+        "foreign": foreign,
+        "gpu_readable": apps is not None,
+        "checked_at": now,
+    }
+    result["brief"] = brief(result, now)
+    return result
+
+
+def brief(rep: dict, now: float | None = None) -> str:
+    """One line for an agent or a glance: 'free', or the thing that is in the way, then the queue depth."""
+    now = time.time() if now is None else now
+    parts = []
+    state = rep["state"]
+    if state == "free":
+        parts.append("free")
+    elif state == "held":
+        held = rep["hold"]
+        parts.append(f"HELD until {time.strftime('%a %H:%M', time.localtime(held['until']))}"
+                     f" ({_age(held['until'] - now)} left): {held['reason']}")
+    elif state == "busy":
+        job = rep["gpu_jobs"][0]
+        more = f" +{len(rep['gpu_jobs']) - 1} more" if len(rep["gpu_jobs"]) > 1 else ""
+        parts.append(f"BUSY #{job['id']} {job['label']!r} ({job['owner'] or 'anon'}, {job['kind']}, "
+                     f"{_age(job['run_s'] or 0)}){more}")
+    elif state == "foreign":
+        names = ", ".join(f"{f['name']} (pid {f['pid']})" for f in rep["foreign"])
+        parts.append(f"FOREIGN GPU use: {names}")
+    else:
+        parts.append("UNKNOWN: nvidia-smi unreadable")
+    if rep["light_running"]:
+        parts.append(f"{rep['light_running']} light job(s) running")
+    parts.append(f"{rep['queued']} queued")
+    return " | ".join(parts)
