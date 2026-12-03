@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .store import TERMINAL, Store
+from .reaper import Janitor
 from .worker import Worker, log
 
 MAX_BODY = 1 << 20
@@ -204,8 +205,10 @@ def start_listener(addr: str, port: int, ctx: Context) -> None:
 def serve(bind: list[str], port: int) -> None:
     home = home_dir()
     store = Store(home / "queue.db")
-    worker = Worker(store, home / "logs")
+    janitor = Janitor(store)
+    worker = Worker(store, home / "logs", janitor=janitor)
     ctx = Context(store, worker, load_or_create_token(), bind)
+    janitor.start()
     worker.start()
     for addr in bind:
         start_listener(addr, port, ctx)
