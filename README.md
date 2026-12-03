@@ -65,6 +65,10 @@ The token never goes in a repo, a rule, or chat.
 - dgxq never changes a power cap. For timed jobs it records what `nvidia-smi` reports for the power limit.
 - Anyone running Docker or Ollama directly bypasses the queue. The API executes commands, so keep it on loopback and the tailnet only.
 
+## Agent skill and rule
+
+The canonical agent-facing text is versioned here: `agent/skills/dgx-queue/SKILL.md` (installed to `~/.cursor/skills/dgx-queue` on deploy) and `agent/rules/local-power-benchmarks.mdc` (proposed text for the plato repo's `.cursor/rules/local-power-benchmarks.mdc`; the plato repo only references it).
+
 ## Tests
 
 `python3 -m unittest discover -s tests` runs the unit, integration, bench, lane, resilience, cleanup and housekeeping tests against a sandbox (fake `/proc`, `/sys`, `nvidia-smi`, `docker`, and an in-process Ollama). Nothing touches a real GPU or a real Ollama.

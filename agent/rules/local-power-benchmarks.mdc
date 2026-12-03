@@ -1,0 +1,18 @@
+---
+description: Local Akube power, runtime, RAM and performance benchmarks on the DGX Spark must run as strict bench jobs through dgxq
+alwaysApply: false
+---
+
+# Local Akube power benchmarks
+
+A local Akube benchmark result includes power. Speed or quality alone is not a finished run.
+
+Local means the privacy stack or a Spark bench (`docker-compose.privacy.yaml`, project `plato-privacy`, `editor/spark_bench.py`, Ollama on the DGX). Do not use `docker-compose-dev.yaml` or `akube_dev_stack.sh` on the DGX. Do not restart the Docker daemon. Leave unrelated containers running.
+
+- Submit every power, runtime, RAM, or performance benchmark on the DGX with `--bench`: `dgxq run --bench -l <label> --cwd <dir on the Spark> -- <command>`. A bench runs alone. Nothing else starts while it is queued or running, and the result carries a validity verdict. Read `dgxq show <id>` before you report a number. A result marked `valid: false` is not a finished run.
+- Pass `--require-input` for each dataset and `--expect-count` for the item count of the full set, so a partial or wrong dataset cannot produce a valid number.
+- Privacy pytest or any other GPU-free check runs with `--no-gpu`. Only a run that truly does not touch the GPU may use it. Anything that loads a model uses the default GPU lane.
+- The `--bench` power fields supplement the script's own power fields and do not replace them. `editor/spark_bench.py` stores `avg_power_w`, `max_power_w`, and `avg_busy_power_w` (utilization at least 50). An Ollama decode run uses `infrastructure/privacy/measure_tokens_per_joule.py`.
+- Report tokens per second, busy watts, and tokens per second per watt with the benchmark. Record queue wait separately from run time. For a 122B run, also record stack-up unloaded, model-resident idle, and the decode.
+- GB10 has no system power rail and refuses `nvidia-smi -pl`. Record that refusal. Do not leave a power cap set.
+- Restore the model to unloaded if the run found it unloaded. Stop privacy containers only when this run started them.
