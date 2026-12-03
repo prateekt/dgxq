@@ -265,6 +265,7 @@ class Handler(BaseHTTPRequestHandler):
                     "running_all": running,
                     "lanes": store.lanes(),
                     "control": store.control_state(),
+                    "hold": store.hold(),
                     "queued": self._queued_with_eta(),
                     "recent": store.recent(5),
                     "daemon": {"version": __version__, "host": socket.gethostname(),
@@ -297,6 +298,25 @@ class Handler(BaseHTTPRequestHandler):
                 if target is None:
                     raise ValueError("action must be pause, drain or resume")
                 return self.send_json(200, {"control": store.set_control(target)})
+            if method == "POST" and path == "/v1/hold":
+                name, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "holds need the admin token"})
+                body = self.read_json()
+                if body.get("action") == "release":
+                    return self.send_json(200, {"released": store.release_hold()})
+                seconds = float(body.get("seconds") or 0)
+                if not 0 < seconds <= 7 * 86400:
+                    raise ValueError("hold seconds must be more than 0 and at most 7 days")
+                return self.send_json(200, {"hold": store.set_hold(body.get("reason"), seconds, by=name)})
+            if method == "POST" and path == "/v1/stop-all":
+                _, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "stop-all needs the admin token"})
+                body = self.read_json()
+                timeout = min(300.0, max(0.0, float(body.get("timeout") or 45)))
+                return self.send_json(200, stop_all(store, self.ctx.janitor,
+                                                    cleanup=bool(body.get("cleanup")), timeout=timeout))
             if method == "POST" and path == "/v1/boot/ack":
                 return self.send_json(200, {"cleared": self.ctx.worker.boot.ack()})
             if method == "GET" and path == "/v1/doctor":
@@ -396,6 +416,23 @@ class Handler(BaseHTTPRequestHandler):
             "state": job["state"],
             "terminal": job["state"] in TERMINAL,
         })
+
+
+def stop_all(store, janitor=None, cleanup: bool = False, timeout: float = 45.0) -> dict:
+    """Cancel every queued job and every running job. With cleanup, wait up to timeout for running jobs to
+    finish stopping, then run one janitor sweep (unload models, stop stray containers) if the box is empty."""
+    cancelled = [j["id"] for j in store.queued() if store.request_cancel(j["id"], force=True) == "cancelled"]
+    cancelling = [j["id"] for j in store.running() if store.request_cancel(j["id"], force=True) == "cancelling"]
+    report = {"cancelled": cancelled, "cancelling": cancelling, "running_left": [], "cleanup": None}
+    store.add_event("warn", "stop_all", f"stop-all: {len(cancelled)} queued and {len(cancelling)} running cancelled")
+    if cleanup:
+        end = time.time() + timeout
+        while store.running() and time.time() < end:
+            time.sleep(0.2)
+        report["running_left"] = [j["id"] for j in store.running()]
+        if janitor is not None and not report["running_left"]:
+            report["cleanup"] = janitor.sweep(force=True)
+    return report
 
 
 def supervise_once(ctx: Context, janitor=None) -> bool:

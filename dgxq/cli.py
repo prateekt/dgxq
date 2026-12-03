@@ -354,6 +354,53 @@ def cmd_cancel(args) -> int:
     return 0
 
 
+_DURATION_UNITS = {"": 60.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def parse_duration(text: str) -> float:
+    """'45s', '90m', '3h', '2d' in seconds. A bare number is minutes."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*", text or "")
+    if not match:
+        raise argparse.ArgumentTypeError(f"expected a duration like 45s, 90m, 3h or 2d, got {text!r}")
+    seconds = float(match.group(1)) * _DURATION_UNITS[match.group(2)]
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("duration must be more than zero")
+    return seconds
+
+
+def cmd_hold(args) -> int:
+    if args.release:
+        released = api("POST", "/v1/hold", {"action": "release"})["released"]
+        print("hold released" if released else "no hold was set")
+        return 0
+    if args.duration is None or not args.reason:
+        die("hold needs --for DURATION and --reason TEXT (or --release)", EX_USAGE)
+    held = api("POST", "/v1/hold", {"action": "set", "seconds": args.duration, "reason": args.reason})["hold"]
+    print(f"box held until {time.strftime('%a %H:%M', time.localtime(held['until']))}: {held['reason']}")
+    print("agent starts wait behind the hold; queued jobs are kept. Release with: dgxq hold --release")
+    return 0
+
+
+def cmd_stop_all(args) -> int:
+    report = api("POST", "/v1/stop-all", {"cleanup": args.cleanup, "timeout": args.timeout})
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"cancelled queued: {', '.join('#%d' % i for i in report['cancelled']) or 'none'}")
+    print(f"cancelling running: {', '.join('#%d' % i for i in report['cancelling']) or 'none'}")
+    if args.cleanup:
+        if report["running_left"]:
+            print(f"still running after {args.timeout:g}s: {', '.join('#%d' % i for i in report['running_left'])}")
+            return 1
+        cleanup = report["cleanup"] or {}
+        if not cleanup:
+            print("cleanup skipped (the box was not empty)")
+        else:
+            print(f"cleanup: unloaded {len(cleanup.get('unloaded', []))} model(s), "
+                  f"stopped {len(cleanup.get('stopped', []))} container(s)")
+    return 0
+
+
 def cmd_list(args) -> int:
     query = [f"limit={args.limit}"]
     if args.state:
@@ -390,6 +437,10 @@ def cmd_status(args) -> int:
         return 0
     daemon = data["daemon"]
     print(f"dgxq {daemon['version']} on {daemon['host']}, up {duration(time.time() - daemon['started_at'])}")
+    held = data.get("hold")
+    if held:
+        print(f"HOLD     {held['reason']} (until {time.strftime('%H:%M', time.localtime(held['until']))}, "
+              f"{duration(held['until'] - time.time())} left; by {held.get('by') or 'admin'})")
     running = data.get("running_all") or ([data["running"]] if data["running"] else [])
     if not running:
         print("RUNNING  none (box is empty)")
@@ -623,6 +674,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("action", choices=("add", "list", "revoke"))
     p.add_argument("name", nargs="?")
     p.set_defaults(func=cmd_owner)
+
+    p = sub.add_parser("hold", help="a person has the box: agent starts wait, queued jobs are kept")
+    p.add_argument("--for", dest="duration", type=parse_duration, metavar="DURATION",
+                   help="how long, e.g. 45m, 3h, 2d (a bare number is minutes)")
+    p.add_argument("--reason", help="shown in status to anyone who asks for the box")
+    p.add_argument("--release", action="store_true", help="end the hold now")
+    p.set_defaults(func=cmd_hold)
+
+    p = sub.add_parser("stop-all", help="cancel every queued and running job")
+    p.add_argument("--cleanup", action="store_true",
+                   help="wait for running jobs to stop, then unload models and stop stray containers")
+    p.add_argument("--timeout", type=float, default=45.0, help="seconds to wait for running jobs (default 45)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_stop_all)
 
     p = sub.add_parser("ack-boot", help="clear a crash-loop quarantine after checking the host by hand")
     p.set_defaults(func=cmd_ack_boot)
