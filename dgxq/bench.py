@@ -89,6 +89,29 @@ def check_inputs(specs) -> tuple[bool, str | None, list]:
     return True, None, details
 
 
+def other_stacks() -> list[str]:
+    """Running containers that belong to another stack. An Ollama container is the model host, not a stack.
+
+    Compose projects named in DGXQ_BENCH_ALLOW_PROJECTS (comma separated) are the stack under test and allowed.
+    """
+    allowed = {p.strip() for p in os.environ.get("DGXQ_BENCH_ALLOW_PROJECTS", "").split(",") if p.strip()}
+    try:
+        rows = docker.inspect(docker.running_ids() or [])
+    except Exception:  # listing is a check; an unreadable docker reports nothing rather than failing a bench
+        return []
+    found = []
+    for row in rows:
+        if not row.get("running") or is_ollama(row.get("image", "")) or is_ollama(row.get("name", "")):
+            continue
+        project = row.get("project")
+        if project and project in allowed:
+            continue
+        if not project and row.get("name") in allowed:
+            continue
+        found.append(f"other stack running: {row.get('name')} (compose project {project or 'none'})")
+    return found
+
+
 def quiet_check(own_pgid=None, max_load=None) -> list[str]:
     """Reasons the box is not quiet. An empty list means quiet."""
     limit = _env_float("DGXQ_BENCH_MAX_LOAD", MAX_LOAD_PER_CPU) if max_load is None else max_load
@@ -104,6 +127,7 @@ def quiet_check(own_pgid=None, max_load=None) -> list[str]:
     load = sysinfo.load_per_cpu()
     if load is not None and load > limit:
         offenders.append(f"CPU load {load:.2f} per core above {limit:.2f}")
+    offenders.extend(other_stacks())
     return offenders
 
 

@@ -106,6 +106,20 @@ def validate_submission(body: dict) -> dict:
     if stall is not None and (isinstance(stall, bool) or not isinstance(stall, (int, float)) or stall <= 0):
         raise ValueError("stall_timeout must be a positive number of seconds")
     clean["stall_timeout"] = stall
+    resumable = body.get("resumable", False)
+    if not isinstance(resumable, bool):
+        raise ValueError("resumable must be true or false")
+    max_attempts = body.get("max_attempts")
+    if max_attempts is None:
+        max_attempts = 3 if resumable else 1
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or not 1 <= max_attempts <= 10:
+        raise ValueError("max_attempts must be a whole number from 1 to 10")
+    if max_attempts > 1 and not resumable:
+        raise ValueError("max_attempts above 1 only applies to resumable jobs")
+    if resumable and clean["kind"] == "bench":
+        raise ValueError("bench jobs are never resumed: their quiet-box precondition does not survive a restart")
+    clean["resumable"] = resumable
+    clean["max_attempts"] = max_attempts
     for key in ("project", "owner", "label", "model", "ollama_url"):
         value = body.get(key)
         if value is not None and not isinstance(value, str):
@@ -178,6 +192,8 @@ class Handler(BaseHTTPRequestHandler):
                 job_id = store.submit(**validate_submission(self.read_json()))
                 self.ctx.worker.wake.set()
                 return self.send_json(201, store.get(job_id))
+            if method == "POST" and path == "/v1/boot/ack":
+                return self.send_json(200, {"cleared": self.ctx.worker.boot.ack()})
             if method == "GET" and path == "/v1/doctor":
                 from . import doctor
                 return self.send_json(200, doctor.report(store, self.ctx.home or home_dir(),

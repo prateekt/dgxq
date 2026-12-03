@@ -10,7 +10,7 @@ import os
 import time
 from pathlib import Path
 
-from . import ollama, reaper, sysinfo
+from . import guardrails, ollama, reaper, sysinfo
 from .bench import is_ollama
 
 MIN_FREE_DISK_MB = 1024
@@ -32,6 +32,19 @@ def report(store, home, worker=None, janitor=None) -> dict:
         checks.append(_check("gpu_lane", not worker.quarantined,
                              "quarantined: a job ignored SIGKILL; refusing GPU jobs until restart"
                              if worker.quarantined else "not quarantined"))
+        boot_q = worker.boot.quarantine()
+        checks.append(_check("boot", boot_q is None,
+                             "crash loop: unclean host resets; GPU and bench refused until `dgxq ack-boot`"
+                             if boot_q else "no unclean-boot quarantine"))
+        temp = worker.thermal.read()
+        if temp is None:
+            checks.append(_check("thermal", False, "unreadable: thermal guard inactive"))
+        else:
+            paused = sorted(worker.thermal.paused)
+            checks.append(_check("thermal", temp < worker.thermal.high and not paused,
+                                 f"{temp:.0f} C (pause above {worker.thermal.high:g}, resume below "
+                                 f"{worker.thermal.low:g})" + (f"; paused jobs {paused}" if paused else ""),
+                                 temp_c=temp))
     if janitor is not None:
         checks.append(_check("janitor", janitor.last_error is None,
                              janitor.last_error or "last sweep ok"))
@@ -79,5 +92,6 @@ def report(store, home, worker=None, janitor=None) -> dict:
         "resident": resident,
         "pins": [{"url": u, "model": m} for u, m in reaper.pins(store)],
         "holds": active_holds,
+        "recommendations": guardrails.recommendations(),
         "generated_at": store.clock(),
     }

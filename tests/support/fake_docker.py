@@ -55,7 +55,9 @@ def main(argv):
                 "Id": c["id"],
                 "Name": "/" + c["name"],
                 "Created": c["created"],
-                "Config": {"Image": c["image"], "Labels": c.get("labels", {})},
+                "Config": {"Image": c["image"], "Labels": {
+                    **c.get("labels", {}),
+                    **({"com.docker.compose.project": c["project"]} if c.get("project") else {})}},
                 "State": {"Running": c["running"], "Health": {"Status": c.get("health", "none")}},
                 "NetworkSettings": {"IPAddress": c.get("ip", "")},
             })

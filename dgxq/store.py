@@ -202,6 +202,15 @@ class Store:
                 (self.clock(), job_id))
             return cur.rowcount == 1
 
+    def requeue(self, job_id, reason) -> bool:
+        """Put a running job back at the front of the queue for another attempt (resumable jobs only)."""
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE jobs SET state='queued', front=1, attempts=attempts+1, pid=NULL, pid_start=NULL, "
+                "started_at=NULL, run_started_at=NULL, exit_file=NULL, ended_at=NULL, reason=? "
+                "WHERE id=? AND state='running'", (reason, job_id))
+            return cur.rowcount == 1
+
     def set_pid(self, job_id, pid, pid_start=None):
         self.update(job_id, pid=pid, pid_start=pid_start)
 

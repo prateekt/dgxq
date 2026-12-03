@@ -43,6 +43,15 @@ dgxq pins
 - A job's reaper also stops containers it created, and defers anything another running job may own.
 - Retention runs from the janitor every `DGXQ_HOUSEKEEPING_S` (default 3600). Logs and job directories of finished jobs older than `DGXQ_LOG_RETENTION_DAYS` (default 14) are removed. Finished job rows and events older than `DGXQ_DB_RETENTION_DAYS` (default 90) are removed. Queued and running jobs are never removed.
 
+### Host safety
+
+- Thermal guard: above `DGXQ_THERMAL_HIGH_C` (default 90) every running job's process group is stopped (SIGSTOP). It resumes below `DGXQ_THERMAL_LOW_C` (default 75). Paused time does not count against the timeout or the stall watchdog, and it is recorded in `metrics.thermal`. A bench that paused is marked invalid. Every reading is appended with fsync to `telemetry/thermal.jsonl`. A missing sensor never pauses anything, and it is reported as an event.
+- Unclean boot: if the boot id changed and the previous daemon did not stop cleanly, the host was reset. Two such resets in 24 hours quarantine the GPU and bench lanes (light work still runs) until an operator checks the host and runs `dgxq ack-boot`.
+- Resumable jobs: `--resumable --max-attempts N` (default 3 when resumable) requeues a job at the front if a daemon restart or host reset loses it. The job reads `$DGXQ_ATTEMPT` and must checkpoint itself. Bench jobs are never resumed.
+- Stack refusal: a bench refuses to run while another compose stack or a standalone container is running, unless it is named in `DGXQ_BENCH_ALLOW_PROJECTS` (comma separated). Ollama containers are the model host and do not count.
+- Memory refusal names everything resident on every Ollama endpoint, so it is clear what to unload.
+- `dgxq doctor` shows the boot and thermal state and the host guardrail recommendations (advice only; dgxq never applies them).
+
 ### Fairness
 
 Queue order is: jobs marked `front` first; then priority, which rises by one level for every `DGXQ_AGING_S` seconds a job waits; then owner round-robin, where the owner with fewer starts in the last 24 hours goes first; then submission order.

@@ -1,0 +1,33 @@
+"""Crash-safe JSON lines. An append is flushed and fsynced before it returns. A reader skips a torn last line,
+so a kill -9 in the middle of a write never makes the file unreadable."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+
+def append_jsonl(path, record: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, sort_keys=True) + "\n"
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def read_jsonl(path) -> list[dict]:
+    path = Path(path)
+    if not path.exists():
+        return []
+    rows = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            continue  # a torn or partial line from a crash: ignore it
+        if isinstance(value, dict):
+            rows.append(value)
+    return rows
