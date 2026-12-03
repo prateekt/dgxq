@@ -1,0 +1,194 @@
+"""Cleanup: the reaper runs when a job ends, the janitor runs on a timer.
+
+Reaper (per job, on every end path): unload models that were not resident before the job started,
+and stop containers created after the job started. Anything the job already found running is left
+alone, because someone else put it there.
+
+Janitor (strict policy): while no bench is running, any resident model that no running job owns,
+that is not pinned, and that has no keep-warm window is unloaded after a grace period.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+from . import docker, ollama
+
+
+def grace_s() -> float:
+    return float(os.environ.get("DGXQ_JANITOR_GRACE_S", "120"))
+
+
+def interval_s() -> float:
+    return float(os.environ.get("DGXQ_JANITOR_INTERVAL_S", "15"))
+
+
+def _pin_key(url, model):
+    return f"pin|{url}|{model}"
+
+
+def _warm_key(url, model):
+    return f"keepwarm|{url}|{model}"
+
+
+def pin(store, url, model):
+    store.kv_set(_pin_key(url, model), "1")
+
+
+def unpin(store, url, model):
+    store.kv_del(_pin_key(url, model))
+
+
+def pins(store):
+    return [k.split("|", 2)[1:] for k in store.kv_prefix("pin|")]
+
+
+def is_pinned(store, url, model) -> bool:
+    return store.kv_get(_pin_key(url, model)) is not None
+
+
+def set_keep_warm(store, url, model, until):
+    store.kv_set(_warm_key(url, model), str(until))
+
+
+def keep_warm_active(store, url, model, now) -> bool:
+    value = store.kv_get(_warm_key(url, model))
+    return value is not None and float(value) > now
+
+
+def owned_models(store, exclude_job=None) -> list[str]:
+    """Model names a running job declared. These are never unloaded out from under that job."""
+    return [j["model"] for j in store.running() if j["model"] and j["id"] != exclude_job]
+
+
+def _owned(name, owned) -> bool:
+    return any(ollama._same(name, o) or ollama._same(o, name) for o in owned)
+
+
+def snapshot(store, job_url=None) -> dict:
+    """What was resident before a job started. Stored on the job so reaping is based on facts."""
+    models = {}
+    for url in ollama.endpoints(job_url):
+        models[url] = ollama.resident(url)
+    ids = docker.running_ids()
+    return {"ts": store.clock(), "models": models, "containers": ids or [], "docker": ids is not None}
+
+
+def reap(store, job, snap, now=None) -> dict:
+    """Clean up what this job left behind. Returns a record of every action, for the job's metrics."""
+    now = now or store.clock()
+    actions = {"unloaded": [], "unload_failed": [], "stopped": [], "unreachable": []}
+    owned = owned_models(store, exclude_job=job["id"])
+    before = (snap or {}).get("models", {})
+    for url in ollama.endpoints(job.get("ollama_url")):
+        names = ollama.resident(url)
+        if names is None:
+            actions["unreachable"].append(url)
+            store.add_event("warn", "endpoint_unreachable", f"Ollama at {url} did not answer during reap",
+                            {"job": job["id"], "url": url})
+            continue
+        known = set(before.get(url) or [])
+        for name in names:
+            if name in known or _owned(name, owned) or is_pinned(store, url, name):
+                continue
+            if keep_warm_active(store, url, name, now):
+                continue
+            if ollama.unload(url, name):
+                actions["unloaded"].append({"url": url, "model": name})
+            else:
+                actions["unload_failed"].append({"url": url, "model": name})
+                store.add_event("alert", "unload_failed",
+                                f"Could not unload {name} at {url} after job {job['id']}",
+                                {"job": job["id"], "model": name, "url": url})
+    if (snap or {}).get("docker") and job.get("started_at"):
+        running_now = docker.running_ids() or []
+        new = [row for row in docker.inspect(running_now)
+               if row["id"] not in (snap.get("containers") or [])
+               and row["created"] is not None and row["created"] >= job["started_at"] - 1]
+        if new:
+            docker.stop([row["id"] for row in new])
+            actions["stopped"] = [row["name"] for row in new]
+    return actions
+
+
+class Janitor(threading.Thread):
+    """Unloads idle models on a timer. Pauses while a bench runs, because a bench owns the box."""
+
+    def __init__(self, store, interval=None):
+        super().__init__(daemon=True, name="dgxq-janitor")
+        self.store = store
+        self.interval = interval if interval is not None else interval_s()
+        self.idle_since: dict = {}
+        self.stopping = threading.Event()
+        self.last_error = None
+
+    def run(self):
+        while not self.stopping.is_set():
+            try:
+                self.sweep()
+                self.last_error = None
+            except Exception as exc:  # the janitor must never die quietly
+                self.last_error = repr(exc)
+                self.store.add_event("alert", "janitor_error", f"janitor sweep failed: {exc!r}")
+            self.stopping.wait(self.interval)
+
+    def stop(self):
+        self.stopping.set()
+
+    def sweep(self, force=False) -> dict:
+        now = self.store.clock()
+        report = {"unloaded": [], "unload_failed": [], "unreachable": [], "skipped": []}
+        running = self.store.running()
+        if not force and any(j["kind"] == "bench" for j in running):
+            report["skipped"].append("bench running")
+            return report
+        reserved = any(h["owner"] for h in self.store.active_holds())
+        if reserved and not force:
+            report["skipped"].append("reservation active")
+            return report
+        owned = [j["model"] for j in running if j["model"]]
+        seen = set()
+        for url in ollama.endpoints():
+            names = ollama.resident(url)
+            if names is None:
+                report["unreachable"].append(url)
+                continue
+            for name in names:
+                key = (url, name)
+                seen.add(key)
+                if _owned(name, owned) or is_pinned(self.store, url, name):
+                    self.idle_since.pop(key, None)
+                    continue
+                if keep_warm_active(self.store, url, name, now):
+                    self.idle_since.pop(key, None)
+                    continue
+                first = self.idle_since.setdefault(key, now)
+                if not force and now - first < grace_s():
+                    continue
+                if ollama.unload(url, name):
+                    report["unloaded"].append({"url": url, "model": name})
+                    self.store.add_event("info", "janitor_unload", f"Unloaded idle {name} at {url}",
+                                         {"url": url, "model": name})
+                else:
+                    report["unload_failed"].append({"url": url, "model": name})
+                    self.store.add_event("alert", "unload_failed",
+                                         f"Janitor could not unload {name} at {url}",
+                                         {"url": url, "model": name})
+                self.idle_since.pop(key, None)
+        for key in list(self.idle_since):
+            if key not in seen:
+                self.idle_since.pop(key, None)
+        return report
+
+
+def wait_until_gone(url, model, timeout=60.0) -> bool:
+    """Poll until a model is no longer resident. Used by bench preflight."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        names = ollama.resident(url)
+        if names is not None and not any(ollama._same(n, model) for n in names):
+            return True
+        time.sleep(0.5)
+    return False

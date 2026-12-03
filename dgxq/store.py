@@ -1,4 +1,8 @@
-"""SQLite job store for dgxq."""
+"""SQLite job store for dgxq.
+
+Schema version is kept in PRAGMA user_version. Version 1 (the first release) is upgraded in place by
+adding the new columns, so an existing queue.db keeps its history.
+"""
 
 from __future__ import annotations
 
@@ -9,162 +13,349 @@ import time
 from pathlib import Path
 
 TERMINAL = ("done", "failed", "cancelled", "lost")
+SCHEMA_VERSION = 2
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS jobs (
+JOB_COLUMNS = {
+    "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
+    "argv": "TEXT", "cwd": "TEXT", "env": "TEXT", "timeout": "REAL", "timed": "INTEGER NOT NULL DEFAULT 0",
+    "model": "TEXT", "ollama_url": "TEXT", "state": "TEXT", "reason": "TEXT", "exit_code": "INTEGER",
+    "pid": "INTEGER", "pid_start": "TEXT", "cancel_requested": "INTEGER NOT NULL DEFAULT 0",
+    "queued_at": "REAL", "started_at": "REAL", "ended_at": "REAL", "metrics": "TEXT",
+    # version 2
+    "kind": "TEXT NOT NULL DEFAULT 'gpu'",
+    "keep_warm": "REAL NOT NULL DEFAULT 0",
+    "mem_floor_mb": "INTEGER",
+    "stall_timeout": "REAL",
+    "snapshot": "TEXT",
+    "reason_tail": "TEXT",
+    "after_ids": "TEXT",
+    "idem_key": "TEXT",
+    "resumable": "INTEGER NOT NULL DEFAULT 0",
+    "attempts": "INTEGER NOT NULL DEFAULT 0",
+    "max_attempts": "INTEGER NOT NULL DEFAULT 1",
+    "front": "INTEGER NOT NULL DEFAULT 0",
+    "max_wait": "REAL",
+    "heartbeat_at": "REAL",
+    "lease": "INTEGER NOT NULL DEFAULT 0",
+    "needs_stack": "TEXT",
+    "check_only": "INTEGER NOT NULL DEFAULT 0",
+    "require_inputs": "TEXT",
+    "expect_count": "INTEGER",
+    "progress": "TEXT",
+    "boot_id": "TEXT",
+    "tag": "TEXT",
+    "paused_s": "REAL NOT NULL DEFAULT 0",
+    "job_dir": "TEXT",
+}
+
+EVENTS_SQL = """
+CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project TEXT,
+    ts REAL NOT NULL,
+    severity TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    data TEXT
+);
+CREATE TABLE IF NOT EXISTS holds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     owner TEXT,
-    label TEXT,
-    priority INTEGER NOT NULL DEFAULT 0,
-    argv TEXT NOT NULL,
-    cwd TEXT,
-    env TEXT,
-    timeout REAL,
-    timed INTEGER NOT NULL DEFAULT 0,
-    model TEXT,
-    ollama_url TEXT,
-    state TEXT NOT NULL,
     reason TEXT,
-    exit_code INTEGER,
-    pid INTEGER,
-    pid_start TEXT,
-    cancel_requested INTEGER NOT NULL DEFAULT 0,
-    queued_at REAL NOT NULL,
-    started_at REAL,
-    ended_at REAL,
-    metrics TEXT
+    created_at REAL NOT NULL,
+    until REAL NOT NULL,
+    released INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, priority, id);
 """
 
+JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress")
+
 
 class Store:
-    def __init__(self, path: str | Path):
+    def __init__(self, path, clock=time.time):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.clock = clock
         self._lock = threading.RLock()
         self._db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.executescript(SCHEMA)
+        self._migrate()
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+    # -- schema --------------------------------------------------------
+
+    def _migrate(self):
+        with self._lock:
+            version = self._db.execute("PRAGMA user_version").fetchone()[0]
+            exists = self._db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone()
+            if not exists:
+                cols = ",\n".join(
+                    f"    {name} {kind}" for name, kind in JOB_COLUMNS.items())
+                self._db.executescript(
+                    "CREATE TABLE jobs (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n" + cols + "\n);")
+            else:
+                have = {row["name"] for row in self._db.execute("PRAGMA table_info(jobs)")}
+                for name, kind in JOB_COLUMNS.items():
+                    if name not in have:
+                        self._db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+            self._db.executescript(EVENTS_SQL)
+            if version != SCHEMA_VERSION:
+                self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def integrity_ok(self) -> bool:
+        with self._lock:
+            return self._db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
 
     # -- views ---------------------------------------------------------
 
-    @staticmethod
-    def view(row: sqlite3.Row | None) -> dict | None:
+    def view(self, row):
         if row is None:
             return None
         job = dict(row)
-        job["argv"] = json.loads(job["argv"])
-        job["env"] = json.loads(job["env"]) if job["env"] else {}
-        job["metrics"] = json.loads(job["metrics"]) if job["metrics"] else {}
+        for field in JSON_FIELDS:
+            value = job.get(field)
+            default = {} if field in ("env", "metrics", "snapshot", "progress") else []
+            job[field] = json.loads(value) if value else default
         job["timed"] = bool(job["timed"])
         job["cancel_requested"] = bool(job["cancel_requested"])
-        now = time.time()
+        job["resumable"] = bool(job["resumable"])
+        job["lease"] = bool(job["lease"])
+        job["check_only"] = bool(job["check_only"])
+        now = self.clock()
         job["queue_wait_s"] = round((job["started_at"] or now) - job["queued_at"], 3)
-        if job["started_at"]:
-            job["run_s"] = round((job["ended_at"] or now) - job["started_at"], 3)
-        else:
-            job["run_s"] = None
+        job["run_s"] = round((job["ended_at"] or now) - job["started_at"], 3) if job["started_at"] else None
         return job
 
-    # -- writes --------------------------------------------------------
+    # -- jobs: writes -------------------------------------------------
 
-    def submit(self, *, argv, project=None, owner=None, label=None, priority=0, cwd=None,
-               env=None, timeout=None, timed=False, model=None, ollama_url=None) -> int:
+    def submit(self, *, argv, **fields) -> int:
+        allowed = set(JOB_COLUMNS) - {"state", "queued_at", "started_at", "ended_at", "pid", "pid_start",
+                                      "exit_code", "reason", "metrics", "cancel_requested", "snapshot",
+                                      "reason_tail", "progress", "paused_s", "attempts", "job_dir"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"unknown job fields: {sorted(unknown)}")
+        row = {
+            "argv": json.dumps(list(argv)),
+            "state": "queued",
+            "queued_at": self.clock(),
+        }
+        for key, value in fields.items():
+            if key in JSON_FIELDS:
+                value = json.dumps(value)
+            elif key in ("timed", "resumable", "lease", "check_only"):
+                value = 1 if value else 0
+            row[key] = value
+        row.setdefault("env", json.dumps({}))
         with self._lock:
-            cur = self._db.execute(
-                "INSERT INTO jobs (project, owner, label, priority, argv, cwd, env, timeout, timed,"
-                " model, ollama_url, state, queued_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'queued',?)",
-                (project, owner, label, int(priority), json.dumps(list(argv)), cwd,
-                 json.dumps(env or {}), timeout, 1 if timed else 0, model, ollama_url, time.time()),
-            )
+            names = ",".join(row)
+            marks = ",".join("?" for _ in row)
+            cur = self._db.execute(f"INSERT INTO jobs ({names}) VALUES ({marks})", list(row.values()))
             return int(cur.lastrowid)
 
-    def claim(self, job_id: int) -> bool:
-        """Move a queued job to running. False if it was cancelled in the meantime."""
+    def update(self, job_id, **fields):
+        if not fields:
+            return
+        for key, value in list(fields.items()):
+            if key in JSON_FIELDS:
+                fields[key] = json.dumps(value)
+            elif key in ("timed", "resumable", "lease", "check_only", "cancel_requested"):
+                fields[key] = 1 if value else 0
+        sets = ",".join(f"{key}=?" for key in fields)
+        with self._lock:
+            self._db.execute(f"UPDATE jobs SET {sets} WHERE id=?", [*fields.values(), job_id])
+
+    def claim(self, job_id) -> bool:
+        """Move a queued job to running. False if it was cancelled or started elsewhere."""
         with self._lock:
             cur = self._db.execute(
                 "UPDATE jobs SET state='running', started_at=? WHERE id=? AND state='queued'",
-                (time.time(), job_id),
-            )
+                (self.clock(), job_id))
             return cur.rowcount == 1
 
-    def set_pid(self, job_id: int, pid: int, pid_start: str | None) -> None:
-        with self._lock:
-            self._db.execute("UPDATE jobs SET pid=?, pid_start=? WHERE id=?", (pid, pid_start, job_id))
+    def set_pid(self, job_id, pid, pid_start=None):
+        self.update(job_id, pid=pid, pid_start=pid_start)
 
-    def set_metrics(self, job_id: int, metrics: dict) -> None:
-        with self._lock:
-            self._db.execute("UPDATE jobs SET metrics=? WHERE id=?", (json.dumps(metrics), job_id))
+    def set_metrics(self, job_id, metrics):
+        self.update(job_id, metrics=metrics)
 
-    def finish(self, job_id: int, state: str, exit_code: int | None, reason: str | None = None) -> None:
+    def merge_metrics(self, job_id, **parts):
+        with self._lock:
+            job = self.get(job_id)
+            metrics = dict(job["metrics"]) if job else {}
+            for key, value in parts.items():
+                if isinstance(value, dict) and isinstance(metrics.get(key), dict):
+                    metrics[key] = {**metrics[key], **value}
+                else:
+                    metrics[key] = value
+            self.update(job_id, metrics=metrics)
+
+    def finish(self, job_id, state, exit_code, reason=None, reason_tail=None, ended_at=None):
         with self._lock:
             self._db.execute(
-                "UPDATE jobs SET state=?, exit_code=?, reason=?, ended_at=? WHERE id=?",
-                (state, exit_code, reason, time.time(), job_id),
-            )
+                "UPDATE jobs SET state=?, exit_code=?, reason=?, reason_tail=?, ended_at=? WHERE id=?",
+                (state, exit_code, reason, reason_tail, ended_at or self.clock(), job_id))
 
-    def request_cancel(self, job_id: int) -> str | None:
-        """Returns the resulting state, 'cancelling' for a running job, or None if unknown."""
+    def request_cancel(self, job_id, owner=None, force=False):
+        """Return the resulting state. Raises PermissionError when another owner's job is cancelled without force."""
         with self._lock:
-            row = self._db.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = self._db.execute("SELECT state, owner FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 return None
+            if owner is not None and not force and row["owner"] not in (None, owner):
+                raise PermissionError(f"job {job_id} belongs to {row['owner']}; use --force to cancel it")
             if row["state"] == "queued":
                 self._db.execute(
-                    "UPDATE jobs SET state='cancelled', reason='cancelled while queued', ended_at=?"
-                    " WHERE id=? AND state='queued'",
-                    (time.time(), job_id),
-                )
+                    "UPDATE jobs SET state='cancelled', reason=COALESCE(reason,'cancelled while queued'),"
+                    " ended_at=? WHERE id=? AND state='queued'", (self.clock(), job_id))
                 return "cancelled"
             if row["state"] == "running":
                 self._db.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
                 return "cancelling"
             return row["state"]
 
-    # -- reads ---------------------------------------------------------
+    def is_cancel_requested(self, job_id) -> bool:
+        with self._lock:
+            row = self._db.execute("SELECT cancel_requested FROM jobs WHERE id=?", (job_id,)).fetchone()
+            return bool(row and row["cancel_requested"])
 
-    def get(self, job_id: int) -> dict | None:
+    def heartbeat(self, job_id):
+        self.update(job_id, heartbeat_at=self.clock())
+
+    # -- jobs: reads --------------------------------------------------
+
+    def get(self, job_id):
         with self._lock:
             return self.view(self._db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
 
-    def next_queued(self) -> dict | None:
-        with self._lock:
-            row = self._db.execute(
-                "SELECT * FROM jobs WHERE state='queued' ORDER BY priority DESC, id ASC LIMIT 1"
-            ).fetchone()
-            return self.view(row)
-
-    def running(self) -> list[dict]:
+    def running(self):
         with self._lock:
             rows = self._db.execute("SELECT * FROM jobs WHERE state='running' ORDER BY id").fetchall()
             return [self.view(r) for r in rows]
 
-    def queued(self) -> list[dict]:
+    def queued(self):
         with self._lock:
             rows = self._db.execute(
-                "SELECT * FROM jobs WHERE state='queued' ORDER BY priority DESC, id ASC"
-            ).fetchall()
+                "SELECT * FROM jobs WHERE state='queued' ORDER BY front DESC, priority DESC, id ASC").fetchall()
             jobs = [self.view(r) for r in rows]
         for position, job in enumerate(jobs, start=1):
             job["position"] = position
         return jobs
 
-    def recent(self, limit: int = 10, project: str | None = None) -> list[dict]:
-        marks = ",".join("?" for _ in TERMINAL)
+    def recent(self, limit=10, project=None, owner=None, states=TERMINAL):
+        marks = ",".join("?" for _ in states)
         sql = f"SELECT * FROM jobs WHERE state IN ({marks})"
-        args: list = list(TERMINAL)
+        args = list(states)
         if project:
             sql += " AND project=?"
             args.append(project)
+        if owner:
+            sql += " AND owner=?"
+            args.append(owner)
         sql += " ORDER BY id DESC LIMIT ?"
         args.append(int(limit))
         with self._lock:
             return [self.view(r) for r in self._db.execute(sql, args).fetchall()]
 
-    def is_cancel_requested(self, job_id: int) -> bool:
+    def since(self, ts):
         with self._lock:
-            row = self._db.execute("SELECT cancel_requested FROM jobs WHERE id=?", (job_id,)).fetchone()
-            return bool(row and row["cancel_requested"])
+            rows = self._db.execute("SELECT * FROM jobs WHERE queued_at>=? ORDER BY id", (ts,)).fetchall()
+            return [self.view(r) for r in rows]
+
+    def count_queued_by_owner(self, owner) -> int:
+        with self._lock:
+            return self._db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE state='queued' AND owner IS ?", (owner,)).fetchone()[0]
+
+    def submits_since(self, owner, ts) -> int:
+        with self._lock:
+            return self._db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE owner IS ? AND queued_at>=?", (owner, ts)).fetchone()[0]
+
+    def find_idem(self, owner, key, since_ts):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM jobs WHERE owner IS ? AND idem_key=? AND queued_at>=? ORDER BY id DESC LIMIT 1",
+                (owner, key, since_ts)).fetchone()
+            return self.view(row)
+
+    def starts_by_owner(self, since_ts) -> dict:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT owner, COUNT(*) AS n FROM jobs WHERE started_at>=? GROUP BY owner", (since_ts,)).fetchall()
+            return {row["owner"]: row["n"] for row in rows}
+
+    def all_jobs(self):
+        with self._lock:
+            return [self.view(r) for r in self._db.execute("SELECT * FROM jobs ORDER BY id").fetchall()]
+
+    # -- key/value --------------------------------------------------
+
+    def kv_get(self, key, default=None):
+        with self._lock:
+            row = self._db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def kv_set(self, key, value):
+        with self._lock:
+            self._db.execute("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                             (key, None if value is None else str(value)))
+
+    def kv_del(self, key):
+        with self._lock:
+            self._db.execute("DELETE FROM kv WHERE key=?", (key,))
+
+    def kv_prefix(self, prefix):
+        with self._lock:
+            rows = self._db.execute("SELECT key, value FROM kv WHERE key LIKE ?", (prefix + "%",)).fetchall()
+            return {row["key"]: row["value"] for row in rows}
+
+    # -- events and holds ------------------------------------------
+
+    def add_event(self, severity, kind, message, data=None):
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO events(ts,severity,kind,message,data) VALUES(?,?,?,?,?)",
+                (self.clock(), severity, kind, message, json.dumps(data) if data is not None else None))
+            return int(cur.lastrowid)
+
+    def events(self, since=0, limit=100):
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM events WHERE ts>=? ORDER BY id DESC LIMIT ?", (since, int(limit))).fetchall()
+            out = []
+            for row in rows:
+                item = dict(row)
+                item["data"] = json.loads(item["data"]) if item["data"] else None
+                out.append(item)
+            return out
+
+    def create_hold(self, owner, reason, until):
+        with self._lock:
+            cur = self._db.execute("INSERT INTO holds(owner,reason,created_at,until) VALUES(?,?,?,?)",
+                                   (owner, reason, self.clock(), until))
+            return int(cur.lastrowid)
+
+    def active_holds(self):
+        now = self.clock()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM holds WHERE released=0 AND until>? ORDER BY id", (now,)).fetchall()
+            return [dict(r) for r in rows]
+
+    def release_holds(self, owner=None):
+        with self._lock:
+            if owner is None:
+                cur = self._db.execute("UPDATE holds SET released=1 WHERE released=0")
+            else:
+                cur = self._db.execute("UPDATE holds SET released=1 WHERE released=0 AND owner IS ?", (owner,))
+            return cur.rowcount

@@ -1,34 +1,105 @@
-"""Minimal Ollama probes so a job can restore the model state it found."""
+"""Ollama endpoints: discovery, residency, verified unload, and warm-up.
+
+An endpoint that cannot be reached is reported as None, never as "not loaded", so callers cannot
+mistake an outage for a clean state.
+"""
 
 from __future__ import annotations
 
 import json
+import os
+import time
+import urllib.error
 import urllib.request
 
 DEFAULT_URL = "http://127.0.0.1:11434"
 
 
-def _match(name: str, wanted: str) -> bool:
-    return name == wanted or name.split(":")[0] == wanted or name == f"{wanted}:latest"
+def endpoints(extra=None) -> list[str]:
+    """Configured endpoints (DGXQ_OLLAMA_URLS, comma separated; empty string means none), plus extra."""
+    if "DGXQ_OLLAMA_URLS" in os.environ:
+        configured = [u.strip().rstrip("/") for u in os.environ["DGXQ_OLLAMA_URLS"].split(",") if u.strip()]
+    else:
+        configured = [DEFAULT_URL]
+    out = []
+    for url in [*configured, *([extra] if extra else [])]:
+        url = url.rstrip("/")
+        if url not in out:
+            out.append(url)
+    return out
 
 
-def is_loaded(url: str, model: str) -> bool | None:
-    """True or False if Ollama answered, None if it could not be reached."""
+def _call(url, path, payload=None, timeout=10.0):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url.rstrip("/") + path, data=data,
+                                 headers={"Content-Type": "application/json"},
+                                 method="POST" if payload is not None else "GET")
     try:
-        with urllib.request.urlopen(url.rstrip("/") + "/api/ps", timeout=5) as resp:
-            data = json.load(resp)
-    except Exception:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.load(resp)
+    except (urllib.error.URLError, OSError, ValueError):
         return None
-    return any(_match(m.get("name", ""), model) or _match(m.get("model", ""), model)
-               for m in data.get("models", []))
 
 
-def unload(url: str, model: str) -> bool:
-    body = json.dumps({"model": model, "keep_alive": 0}).encode()
-    req = urllib.request.Request(url.rstrip("/") + "/api/generate", data=body,
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=60):
+def _same(name, wanted) -> bool:
+    """A name matches exactly, or a bare name matches its ':latest' tag."""
+    if name == wanted:
+        return True
+    if ":" not in wanted:
+        return name == f"{wanted}:latest"
+    return False
+
+
+def resident(url) -> list[str] | None:
+    """Names of resident models, or None when the endpoint does not answer."""
+    data = _call(url, "/api/ps", timeout=5.0)
+    if data is None:
+        return None
+    return [m.get("name") or m.get("model") or "" for m in data.get("models", [])]
+
+
+def available(url) -> dict | None:
+    """name -> size bytes for models installed on the endpoint, or None when unreachable."""
+    data = _call(url, "/api/tags", timeout=10.0)
+    if data is None:
+        return None
+    return {m.get("name", ""): int(m.get("size") or 0) for m in data.get("models", [])}
+
+
+def is_loaded(url, model) -> bool | None:
+    names = resident(url)
+    if names is None:
+        return None
+    return any(_same(n, model) for n in names)
+
+
+def unload(url, model, retries=3, pause=1.0) -> bool:
+    """Ask Ollama to unload a model (keep_alive 0) and verify it is gone. Returns True when verified."""
+    for _ in range(retries):
+        _call(url, "/api/generate", {"model": model, "keep_alive": 0}, timeout=60.0)
+        names = resident(url)
+        if names is not None and not any(_same(n, model) for n in names):
             return True
-    except Exception:
-        return False
+        time.sleep(pause)
+    return False
+
+
+def warm(url, model, timeout=900.0) -> bool:
+    """Load a model and keep it resident (keep_alive -1) without generating text."""
+    data = _call(url, "/api/generate", {"model": model, "prompt": "", "keep_alive": -1}, timeout=timeout)
+    return data is not None
+
+
+def version(url) -> str | None:
+    data = _call(url, "/api/version", timeout=5.0)
+    return None if data is None else data.get("version")
+
+
+def model_size(url, model) -> int | None:
+    names = available(url)
+    if names is None:
+        return None
+    for name, size in names.items():
+        if _same(name, model):
+            return size
+    return None
