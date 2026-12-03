@@ -1,0 +1,13 @@
+[Unit]
+Description=dgxq shared DGX job queue
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/dgxq/env
+ExecStart=/usr/bin/python3 __REPO__/bin/dgxq serve
+Restart=always
+RestartSec=3
+TimeoutStopSec=35
+
+[Install]
+WantedBy=default.target

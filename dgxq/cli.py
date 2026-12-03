@@ -1,0 +1,306 @@
+"""dgxq command line client and daemon entry point."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
+
+DEFAULT_URL = "http://127.0.0.1:7878"
+FORWARD_ENV = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "LD_LIBRARY_PATH",
+               "PYTHONPATH", "HF_HOME", "CUDA_VISIBLE_DEVICES", "OLLAMA_HOST")
+
+
+def config_dir() -> Path:
+    return Path(os.environ.get("DGXQ_CONFIG_DIR") or Path.home() / ".config" / "dgxq")
+
+
+def base_url() -> str:
+    if os.environ.get("DGXQ_URL"):
+        return os.environ["DGXQ_URL"].rstrip("/")
+    path = config_dir() / "url"
+    if path.exists():
+        return path.read_text().strip().rstrip("/")
+    return DEFAULT_URL
+
+
+def is_local(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def token() -> str:
+    if os.environ.get("DGXQ_TOKEN"):
+        return os.environ["DGXQ_TOKEN"].strip()
+    path = Path(os.environ.get("DGXQ_TOKEN_FILE") or config_dir() / "token")
+    if not path.exists():
+        die(f"no token: set DGXQ_TOKEN or create {path}")
+    return path.read_text().strip()
+
+
+def die(message: str, code: int = 2) -> "None":
+    print(f"dgxq: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def api(method: str, path: str, body: dict | None = None) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        base_url() + path, data=data, method=method,
+        headers={"Authorization": f"Bearer {token()}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.load(exc).get("error", "")
+        except Exception:
+            detail = ""
+        die(f"{method} {path}: HTTP {exc.code} {detail}".strip())
+    except (urllib.error.URLError, OSError) as exc:
+        die(f"cannot reach {base_url()}: {getattr(exc, 'reason', exc)}")
+
+
+def duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    seconds = int(seconds)
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def describe(job: dict) -> str:
+    who = f"{job.get('project') or '-'}/{job.get('owner') or '-'}"
+    extra = " timed" if job.get("timed") else ""
+    return f"#{job['id']} {job.get('label') or job['argv'][0]} ({who}, prio {job['priority']}{extra})"
+
+
+# -- commands ----------------------------------------------------------
+
+
+def default_project(cwd: str) -> str:
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    return os.path.basename(top or cwd) or "unknown"
+
+
+def cmd_submit(args, wait: bool = False) -> int:
+    command = list(args.command)
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        die("no command given. Usage: dgxq submit [options] -- <command>")
+    if args.shell or len(command) == 1 and re.search(r"\s", command[0]):
+        command = ["bash", "-lc", " ".join(command)]
+    local = is_local(base_url())
+    cwd = args.cwd or (os.getcwd() if local else None)
+    env = {}
+    if local:
+        env.update({k: os.environ[k] for k in FORWARD_ENV if k in os.environ})
+    for item in args.env or []:
+        key, sep, value = item.partition("=")
+        if not sep:
+            die(f"bad -e value {item!r}, expected KEY=VALUE")
+        env[key] = value
+    body = {
+        "argv": command,
+        "cwd": cwd,
+        "env": env,
+        "label": args.label or (command[2].split()[0] if command[:2] == ["bash", "-lc"] and command[2].split()
+                                else os.path.basename(command[0])),
+        "project": args.project or os.environ.get("DGXQ_PROJECT") or (default_project(cwd) if cwd else None),
+        "owner": args.owner or os.environ.get("DGXQ_OWNER") or f"{getpass.getuser()}@{socket.gethostname()}",
+        "priority": args.priority,
+        "timeout": args.timeout,
+        "timed": args.timed,
+        "model": args.model,
+        "ollama_url": args.ollama_url,
+    }
+    job = api("POST", "/v1/jobs", body)
+    status = api("GET", "/v1/status")
+    ahead = len(status["queued"]) - 1 + (1 if status["running"] else 0)
+    print(f"dgxq: queued {describe(job)}; {max(ahead, 0)} ahead", file=sys.stderr)
+    if wait or args.wait:
+        return follow(job["id"], show_logs=True)
+    print(job["id"])
+    return 0
+
+
+def exit_code_for(job: dict) -> int:
+    state = job["state"]
+    if state == "done":
+        return 0
+    if state == "cancelled":
+        return 130
+    if state == "lost":
+        return 125
+    code = job.get("exit_code")
+    if code is None:
+        return 1
+    return 128 - code if code < 0 else code or 1
+
+
+def follow(job_id: int, show_logs: bool) -> int:
+    offset = 0
+    announced = False
+    while True:
+        job = api("GET", f"/v1/jobs/{job_id}")
+        if job["state"] != "queued" and not announced:
+            print(f"dgxq: #{job_id} started after {duration(job['queue_wait_s'])} in queue",
+                  file=sys.stderr)
+            announced = True
+        drained = False
+        while show_logs and job["state"] != "queued" and not drained:
+            chunk = api("GET", f"/v1/jobs/{job_id}/logs?offset={offset}")
+            sys.stdout.write(chunk["data"])
+            sys.stdout.flush()
+            drained = chunk["next"] == offset
+            offset = chunk["next"]
+        if job["state"] in ("done", "failed", "cancelled", "lost"):
+            job = api("GET", f"/v1/jobs/{job_id}")
+            summary = (f"dgxq: #{job_id} {job['state']} exit={job['exit_code']} "
+                       f"queue_wait={duration(job['queue_wait_s'])} run={duration(job['run_s'])}")
+            if job.get("reason"):
+                summary += f" ({job['reason']})"
+            print(summary, file=sys.stderr)
+            power = job.get("metrics", {}).get("power")
+            if power:
+                print("dgxq: power " + json.dumps(power), file=sys.stderr)
+            return exit_code_for(job)
+        time.sleep(1.0)
+
+
+def cmd_wait(args) -> int:
+    return follow(args.id, show_logs=not args.quiet)
+
+
+def cmd_logs(args) -> int:
+    if args.follow:
+        return follow(args.id, show_logs=True)
+    offset = 0
+    while True:
+        chunk = api("GET", f"/v1/jobs/{args.id}/logs?offset={offset}")
+        sys.stdout.write(chunk["data"])
+        if chunk["next"] == offset:
+            return 0
+        offset = chunk["next"]
+
+
+def cmd_show(args) -> int:
+    print(json.dumps(api("GET", f"/v1/jobs/{args.id}"), indent=2))
+    return 0
+
+
+def cmd_cancel(args) -> int:
+    result = api("POST", f"/v1/jobs/{args.id}/cancel")
+    print(f"#{result['id']}: {result['state']}")
+    return 0
+
+
+def cmd_status(args) -> int:
+    data = api("GET", "/v1/status")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    daemon = data["daemon"]
+    print(f"dgxq {daemon['version']} on {daemon['host']}, up {duration(time.time() - daemon['started_at'])}")
+    running = data["running"]
+    if running:
+        print(f"RUNNING  {describe(running)} running {duration(running['run_s'])}")
+    else:
+        print("RUNNING  none (GPU slot free)")
+    for job in data["queued"]:
+        print(f"QUEUED   {describe(job)} position {job['position']} waiting {duration(job['queue_wait_s'])}")
+    for job in data["recent"]:
+        print(f"{job['state'].upper():8} {describe(job)} run {duration(job['run_s'])}"
+              f" wait {duration(job['queue_wait_s'])} exit {job['exit_code']}")
+    return 0
+
+
+def cmd_serve(args) -> int:
+    from .server import serve
+    bind = [a.strip() for a in (args.bind or os.environ.get("DGXQ_BIND") or "127.0.0.1").split(",") if a.strip()]
+    port = int(args.port or os.environ.get("DGXQ_PORT") or 7878)
+    serve(bind, port)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="dgxq", description="Shared job queue for the DGX Spark.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def add_submit(name: str, help_text: str):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("-l", "--label", help="short name for the job")
+        p.add_argument("--project", help="project name (default: git repo or directory name)")
+        p.add_argument("--owner", help="who submitted it (default: user@host)")
+        p.add_argument("--priority", type=int, default=0, help="higher runs first (default 0)")
+        p.add_argument("--timeout", type=float, help="kill the job after this many seconds")
+        p.add_argument("--timed", action="store_true", help="sample nvidia-smi power during the job")
+        p.add_argument("--model", help="Ollama model the job needs; its loaded state is recorded and restored")
+        p.add_argument("--ollama-url", help="Ollama base URL on the Spark (default http://127.0.0.1:11434)")
+        p.add_argument("--cwd", help="working directory on the Spark (default: current directory when local)")
+        p.add_argument("-e", "--env", action="append", help="KEY=VALUE for the job, repeatable")
+        p.add_argument("--shell", action="store_true", help="run the command through bash -lc")
+        p.add_argument("--wait", action="store_true", help="stream logs and exit with the job's exit code")
+        p.add_argument("command", nargs=argparse.REMAINDER, help="-- command and arguments")
+        return p
+
+    add_submit("submit", "queue a job and print its id").set_defaults(func=cmd_submit)
+    add_submit("run", "queue a job, stream its output, exit with its exit code").set_defaults(
+        func=lambda a: cmd_submit(a, wait=True))
+
+    p = sub.add_parser("wait", help="wait for a job and stream its output")
+    p.add_argument("id", type=int)
+    p.add_argument("-q", "--quiet", action="store_true", help="do not stream output")
+    p.set_defaults(func=cmd_wait)
+
+    p = sub.add_parser("logs", help="print a job's output")
+    p.add_argument("id", type=int)
+    p.add_argument("-f", "--follow", action="store_true")
+    p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("show", help="print a job record as JSON, including power metrics")
+    p.add_argument("id", type=int)
+    p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("cancel", help="cancel a queued or running job")
+    p.add_argument("id", type=int)
+    p.set_defaults(func=cmd_cancel)
+
+    p = sub.add_parser("status", help="show the running job, the queue, and recent jobs")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("serve", help="run the daemon (used by systemd)")
+    p.add_argument("--bind", help="comma separated addresses (default 127.0.0.1)")
+    p.add_argument("--port", help="port (default 7878)")
+    p.set_defaults(func=cmd_serve)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args) or 0
+    except KeyboardInterrupt:
+        return 130

@@ -1,0 +1,223 @@
+"""dgxq daemon: HTTP API over the job store, plus the single-slot worker."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from . import __version__
+from .store import TERMINAL, Store
+from .worker import Worker, log
+
+MAX_BODY = 1 << 20
+MAX_LOG_CHUNK = 1 << 20
+ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def home_dir() -> Path:
+    return Path(os.environ.get("DGXQ_HOME") or Path.home() / ".local" / "state" / "dgxq")
+
+
+def token_path() -> Path:
+    return Path(os.environ.get("DGXQ_TOKEN_FILE") or Path.home() / ".config" / "dgxq" / "token")
+
+
+def load_or_create_token() -> str:
+    path = token_path()
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(secrets.token_hex(32) + "\n")
+    return path.read_text().strip()
+
+
+class Context:
+    def __init__(self, store: Store, worker: Worker, token: str, bind: list[str]):
+        self.store = store
+        self.worker = worker
+        self.token = token
+        self.bind = bind
+        self.started_at = time.time()
+
+
+def validate_submission(body: dict) -> dict:
+    argv = body.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+        raise ValueError("argv must be a non-empty list of strings")
+    env = body.get("env") or {}
+    if not isinstance(env, dict) or not all(
+        isinstance(k, str) and ENV_KEY.match(k) and isinstance(v, str) for k, v in env.items()
+    ):
+        raise ValueError("env must map valid names to strings")
+    cwd = body.get("cwd")
+    if cwd is not None and not isinstance(cwd, str):
+        raise ValueError("cwd must be a string")
+    timeout = body.get("timeout")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ValueError("timeout must be a positive number of seconds")
+    try:
+        priority = int(body.get("priority") or 0)
+    except (TypeError, ValueError):
+        raise ValueError("priority must be an integer") from None
+    clean = {"argv": argv, "env": env, "cwd": cwd, "timeout": timeout, "priority": priority,
+             "timed": bool(body.get("timed"))}
+    for key in ("project", "owner", "label", "model", "ollama_url"):
+        value = body.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{key} must be a string")
+        clean[key] = value
+    return clean
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "dgxq/" + __version__
+
+    @property
+    def ctx(self) -> Context:
+        return self.server.ctx  # type: ignore[attr-defined]
+
+    def log_message(self, fmt, *args):  # keep the journal quiet
+        pass
+
+    def send_json(self, code: int, payload) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authorized(self) -> bool:
+        header = self.headers.get("Authorization", "")
+        supplied = header[7:] if header.startswith("Bearer ") else ""
+        return hmac.compare_digest(supplied.encode(), self.ctx.token.encode())
+
+    def read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise ValueError("request body too large")
+        data = json.loads(self.rfile.read(length) or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("body must be a JSON object")
+        return data
+
+    def do_GET(self) -> None:
+        self.route("GET")
+
+    def do_POST(self) -> None:
+        self.route("POST")
+
+    def route(self, method: str) -> None:
+        url = urlparse(self.path)
+        path = url.path.rstrip("/") or "/"
+        query = parse_qs(url.query)
+        if method == "GET" and path == "/healthz":
+            return self.send_json(200, {"ok": True, "version": __version__})
+        if not self.authorized():
+            return self.send_json(401, {"error": "unauthorized"})
+        store = self.ctx.store
+        try:
+            if method == "GET" and path == "/v1/status":
+                return self.send_json(200, {
+                    "running": next(iter(store.running()), None),
+                    "queued": store.queued(),
+                    "recent": store.recent(5),
+                    "daemon": {"version": __version__, "host": socket.gethostname(),
+                               "bind": self.ctx.bind, "started_at": self.ctx.started_at},
+                })
+            if method == "POST" and path == "/v1/jobs":
+                job_id = store.submit(**validate_submission(self.read_json()))
+                self.ctx.worker.wake.set()
+                return self.send_json(201, store.get(job_id))
+            if method == "GET" and path == "/v1/jobs":
+                limit = int(query.get("limit", ["20"])[0])
+                project = query.get("project", [None])[0]
+                return self.send_json(200, {"jobs": store.recent(limit, project)})
+            match = re.fullmatch(r"/v1/jobs/(\d+)(/logs|/cancel)?", path)
+            if match:
+                job_id = int(match.group(1))
+                job = store.get(job_id)
+                if job is None:
+                    return self.send_json(404, {"error": f"no job {job_id}"})
+                if match.group(2) is None and method == "GET":
+                    return self.send_json(200, job)
+                if match.group(2) == "/logs" and method == "GET":
+                    return self.send_logs(job, int(query.get("offset", ["0"])[0]))
+                if match.group(2) == "/cancel" and method == "POST":
+                    state = store.request_cancel(job_id)
+                    self.ctx.worker.wake.set()
+                    return self.send_json(200, {"id": job_id, "state": state})
+            return self.send_json(404, {"error": "not found"})
+        except (ValueError, json.JSONDecodeError) as exc:
+            return self.send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            log(f"{method} {self.path}: {exc!r}")
+            return self.send_json(500, {"error": "internal error"})
+
+    def send_logs(self, job: dict, offset: int) -> None:
+        path = self.ctx.worker.log_path(job["id"])
+        data = b""
+        if path.exists():
+            with open(path, "rb") as handle:
+                handle.seek(max(offset, 0))
+                data = handle.read(MAX_LOG_CHUNK)
+        self.send_json(200, {
+            "data": data.decode("utf-8", errors="replace"),
+            "next": max(offset, 0) + len(data),
+            "state": job["state"],
+            "terminal": job["state"] in TERMINAL,
+        })
+
+
+def start_listener(addr: str, port: int, ctx: Context) -> None:
+    """Bind in the background and retry, so a tailnet address that appears late still works."""
+    def run() -> None:
+        while True:
+            try:
+                server = ThreadingHTTPServer((addr, port), Handler)
+            except OSError as exc:
+                log(f"cannot bind {addr}:{port} ({exc}); retrying in 5s")
+                time.sleep(5)
+                continue
+            server.daemon_threads = True
+            server.ctx = ctx  # type: ignore[attr-defined]
+            log(f"listening on {addr}:{port}")
+            server.serve_forever()
+            return
+
+    threading.Thread(target=run, daemon=True, name=f"dgxq-http-{addr}").start()
+
+
+def serve(bind: list[str], port: int) -> None:
+    home = home_dir()
+    store = Store(home / "queue.db")
+    worker = Worker(store, home / "logs")
+    ctx = Context(store, worker, load_or_create_token(), bind)
+    worker.start()
+    for addr in bind:
+        start_listener(addr, port, ctx)
+
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    log(f"dgxq {__version__} up, state in {home}")
+    stop.wait()
+    log("stopping")
+    worker.stop()
+    worker.join(timeout=TERM_GRACE_FOR_STOP)
+
+
+TERM_GRACE_FOR_STOP = 25
