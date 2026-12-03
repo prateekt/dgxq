@@ -21,6 +21,7 @@ from .reaper import Janitor
 from .worker import Worker, log
 
 MAX_BODY = 1 << 20
+KINDS = ("gpu", "bench", "light")
 MAX_LOG_CHUNK = 1 << 20
 ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -72,8 +73,12 @@ def validate_submission(body: dict) -> dict:
         priority = int(body.get("priority") or 0)
     except (TypeError, ValueError):
         raise ValueError("priority must be an integer") from None
+    kind = body.get("kind") or "gpu"
+    if kind not in KINDS:
+        raise ValueError(f"kind must be one of {', '.join(KINDS)}")
+    # A bench is always timed: its power numbers are the point of running it.
     clean = {"argv": argv, "env": env, "cwd": cwd, "timeout": timeout, "priority": priority,
-             "timed": bool(body.get("timed"))}
+             "timed": bool(body.get("timed")) or kind == "bench", "kind": kind}
     for key in ("project", "owner", "label", "model", "ollama_url"):
         value = body.get(key)
         if value is not None and not isinstance(value, str):
@@ -132,8 +137,11 @@ class Handler(BaseHTTPRequestHandler):
         store = self.ctx.store
         try:
             if method == "GET" and path == "/v1/status":
+                running = store.running()
                 return self.send_json(200, {
-                    "running": next(iter(store.running()), None),
+                    "running": next(iter(running), None),
+                    "running_all": running,
+                    "lanes": store.lanes(),
                     "queued": store.queued(),
                     "recent": store.recent(5),
                     "daemon": {"version": __version__, "host": socket.gethostname(),

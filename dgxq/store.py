@@ -130,6 +130,8 @@ class Store:
         job["resumable"] = bool(job["resumable"])
         job["lease"] = bool(job["lease"])
         job["check_only"] = bool(job["check_only"])
+        # strict: nothing else ran on the box while this job ran. shared: other lanes may have run alongside.
+        job["isolation"] = "strict" if job["kind"] == "bench" else "shared"
         now = self.clock()
         job["queue_wait_s"] = round((job["started_at"] or now) - job["queued_at"], 3)
         job["run_s"] = round((job["ended_at"] or now) - job["started_at"], 3) if job["started_at"] else None
@@ -144,6 +146,11 @@ class Store:
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"unknown job fields: {sorted(unknown)}")
+        kind = fields.get("kind") or "gpu"
+        if kind not in ("gpu", "bench", "light"):
+            raise ValueError(f"unknown kind {kind!r}")
+        if kind == "bench":
+            fields["timed"] = True  # a bench is always power-sampled, whatever entry point submitted it
         row = {
             "argv": json.dumps(list(argv)),
             "state": "queued",
@@ -241,6 +248,15 @@ class Store:
         with self._lock:
             rows = self._db.execute("SELECT * FROM jobs WHERE state='running' ORDER BY id").fetchall()
             return [self.view(r) for r in rows]
+
+    def lanes(self) -> dict:
+        """Occupancy of each lane, from the store, so it is right even when the worker is busy."""
+        running = self.running()
+        return {
+            "gpu": next((j for j in running if j["kind"] == "gpu"), None),
+            "light": [j for j in running if j["kind"] == "light"],
+            "bench": next((j for j in running if j["kind"] == "bench"), None),
+        }
 
     def queued(self):
         with self._lock:

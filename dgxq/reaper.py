@@ -77,10 +77,16 @@ def snapshot(store, job_url=None) -> dict:
 
 
 def reap(store, job, snap, now=None) -> dict:
-    """Clean up what this job left behind. Returns a record of every action, for the job's metrics."""
+    """Clean up what this job left behind. Returns a record of every action, for the job's metrics.
+
+    Other jobs may be running in the other lanes. Anything one of them could own is left alone and
+    recorded under "deferred": an undeclared model that appeared during a shared run, or a container
+    created after another running job started. The janitor or a later reap picks those up when the box is idle.
+    """
     now = now or store.clock()
-    actions = {"unloaded": [], "unload_failed": [], "stopped": [], "unreachable": []}
-    owned = owned_models(store, exclude_job=job["id"])
+    actions = {"unloaded": [], "unload_failed": [], "stopped": [], "unreachable": [], "deferred": []}
+    others = [j for j in store.running() if j["id"] != job["id"]]
+    owned = [j["model"] for j in others if j["model"]]
     before = (snap or {}).get("models", {})
     for url in ollama.endpoints(job.get("ollama_url")):
         names = ollama.resident(url)
@@ -95,6 +101,10 @@ def reap(store, job, snap, now=None) -> dict:
                 continue
             if keep_warm_active(store, url, name, now):
                 continue
+            declared = bool(job.get("model")) and ollama._same(name, job["model"])
+            if others and not declared:
+                actions["deferred"].append({"url": url, "model": name})
+                continue
             if ollama.unload(url, name):
                 actions["unloaded"].append({"url": url, "model": name})
             else:
@@ -107,9 +117,16 @@ def reap(store, job, snap, now=None) -> dict:
         new = [row for row in docker.inspect(running_now)
                if row["id"] not in (snap.get("containers") or [])
                and row["created"] is not None and row["created"] >= job["started_at"] - 1]
-        if new:
-            docker.stop([row["id"] for row in new])
-            actions["stopped"] = [row["name"] for row in new]
+        other_starts = [j["started_at"] for j in others if j.get("started_at")]
+        mine, theirs = [], []
+        for row in new:
+            # Created after another running job started, so it may be that job's container.
+            (theirs if any(row["created"] >= s - 1 for s in other_starts) else mine).append(row)
+        if theirs:
+            actions["deferred"].extend({"container": row["name"]} for row in theirs)
+        if mine:
+            docker.stop([row["id"] for row in mine])
+            actions["stopped"] = [row["name"] for row in mine]
     return actions
 
 
@@ -137,12 +154,21 @@ class Janitor(threading.Thread):
     def stop(self):
         self.stopping.set()
 
-    def sweep(self, force=False) -> dict:
+    def sweep(self, force=False, ignore_job=None) -> dict:
+        """One pass. Runs only while no job is running, so it cannot unload a model a job is using.
+
+        ignore_job is the job asking for memory during its own admission; it does not count as running.
+        """
         now = self.store.clock()
         report = {"unloaded": [], "unload_failed": [], "unreachable": [], "skipped": []}
-        running = self.store.running()
-        if not force and any(j["kind"] == "bench" for j in running):
+        running = [j for j in self.store.running() if j["id"] != ignore_job]
+        if any(j["kind"] == "bench" for j in running):
             report["skipped"].append("bench running")
+            self.idle_since.clear()
+            return report
+        if running:
+            report["skipped"].append("jobs running")
+            self.idle_since.clear()
             return report
         reserved = any(h["owner"] for h in self.store.active_holds())
         if reserved and not force:
