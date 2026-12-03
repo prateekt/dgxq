@@ -23,6 +23,19 @@ def _days(name: str, default: float) -> float:
         return default
 
 
+def backup_daily(store: Store, home: Path, now: float) -> str | None:
+    """One backup per UTC day, keeping the newest DGXQ_BACKUP_KEEP (default 7)."""
+    backups = home / "backups"
+    name = time.strftime("queue-%Y%m%d.db", time.gmtime(now))
+    if (backups / name).exists():
+        return None
+    store.backup(backups / name)
+    keep = int(_days("DGXQ_BACKUP_KEEP", 7))
+    for old in sorted(backups.glob("queue-*.db"))[:-keep] if keep > 0 else []:
+        old.unlink(missing_ok=True)
+    return name
+
+
 def run(store: Store, home, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     home = Path(home)
@@ -56,6 +69,7 @@ def run(store: Store, home, now: float | None = None) -> dict:
                 shutil.rmtree(path, ignore_errors=True)
                 report["job_dirs_removed"] += 1
 
+    report["backup"] = backup_daily(store, home, now)
     pruned = store.prune(row_cutoff)
     report["rows_removed"] = pruned["jobs"]
     report["events_removed"] = pruned["events"]

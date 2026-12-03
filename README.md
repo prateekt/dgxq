@@ -37,6 +37,19 @@ dgxq pins
 
 `doctor`, `events`, `pins` and `status` take `--json`. `show` always prints JSON.
 
+### Controls and self-protection
+
+```bash
+dgxq pause              # stop starting new jobs; running jobs continue
+dgxq drain --wait       # stop starting new jobs and block until the box is empty (use before a deploy)
+dgxq resume             # start new jobs again
+dgxq ack-boot           # clear a crash-loop quarantine after checking the host by hand
+```
+
+- The supervisor restarts the worker thread if it dies and hands it the running jobs, so a crash in the scheduler does not orphan a GPU job.
+- `/healthz` reports `worker_alive`, `last_tick_age_s` and the queue control state, and returns 503 when the worker is not ticking. The systemd unit uses `Type=notify` and `WatchdogSec=120`, so systemd restarts a daemon that stops reporting.
+- The database is backed up once a day to `backups/` (newest `DGXQ_BACKUP_KEEP`, default 7). If `queue.db` fails its integrity check at start, it is moved aside and the newest backup is restored, with an event recording what happened.
+
 ### Cleanup and retention
 
 - The janitor unloads an Ollama model that a job left resident, after `DGXQ_JANITOR_GRACE_S`, and only when no job is running. Pinned and keep-warm models are never unloaded.

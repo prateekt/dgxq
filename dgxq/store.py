@@ -99,6 +99,43 @@ class Store:
         with self._lock:
             self._db.close()
 
+    def backup(self, dest) -> Path:
+        """Consistent copy of the whole database, written to a temp file, checked, then renamed into place."""
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".tmp")
+        tmp.unlink(missing_ok=True)
+        with self._lock:
+            target = sqlite3.connect(str(tmp))
+            try:
+                self._db.backup(target)
+            finally:
+                target.close()
+        check = sqlite3.connect(str(tmp))
+        try:
+            ok = check.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        finally:
+            check.close()
+        if not ok:
+            tmp.unlink(missing_ok=True)
+            raise sqlite3.DatabaseError(f"backup to {dest} failed its integrity check")
+        tmp.replace(dest)
+        return dest
+
+    # -- control: open, paused (no new starts), draining (no new starts; running jobs finish) --
+
+    CONTROL_STATES = ("open", "paused", "draining")
+
+    def control_state(self) -> str:
+        return self.kv_get("control", "open")
+
+    def set_control(self, state: str) -> str:
+        if state not in self.CONTROL_STATES:
+            raise ValueError(f"control must be one of {', '.join(self.CONTROL_STATES)}")
+        self.kv_set("control", state)
+        self.add_event("info", "control", f"queue control set to {state}")
+        return state
+
     # -- schema --------------------------------------------------------
 
     def _migrate(self):

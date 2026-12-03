@@ -45,6 +45,8 @@ def report(store, home, worker=None, janitor=None) -> dict:
                                  f"{temp:.0f} C (pause above {worker.thermal.high:g}, resume below "
                                  f"{worker.thermal.low:g})" + (f"; paused jobs {paused}" if paused else ""),
                                  temp_c=temp))
+    control = store.control_state()
+    checks.append(_check("control", control == "open", f"queue {control}"))
     if janitor is not None:
         checks.append(_check("janitor", janitor.last_error is None,
                              janitor.last_error or "last sweep ok"))

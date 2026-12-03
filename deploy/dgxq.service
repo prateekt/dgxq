@@ -2,7 +2,10 @@
 Description=dgxq shared DGX job queue
 
 [Service]
-Type=simple
+# notify: the daemon reports READY, and sends WATCHDOG=1 while its worker is alive and ticking.
+Type=notify
+NotifyAccess=main
+WatchdogSec=120
 EnvironmentFile=%h/.config/dgxq/env
 ExecStart=/usr/bin/python3 __REPO__/bin/dgxq serve
 Restart=always

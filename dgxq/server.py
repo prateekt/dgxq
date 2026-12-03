@@ -17,7 +17,8 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .store import TERMINAL, Store
-from . import ollama, reaper
+from . import ollama, reaper, sdnotify
+from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
 
@@ -172,7 +173,12 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path.rstrip("/") or "/"
         query = parse_qs(url.query)
         if method == "GET" and path == "/healthz":
-            return self.send_json(200, {"ok": True, "version": __version__})
+            worker = self.ctx.worker
+            tick_age = time.monotonic() - worker.last_tick
+            alive = worker.is_alive()
+            return self.send_json(200 if alive and tick_age < 60 else 503, {
+                "ok": alive and tick_age < 60, "version": __version__, "worker_alive": alive,
+                "last_tick_age_s": round(tick_age, 1), "control": self.ctx.store.control_state()})
         if not self.authorized():
             return self.send_json(401, {"error": "unauthorized"})
         store = self.ctx.store
@@ -183,6 +189,7 @@ class Handler(BaseHTTPRequestHandler):
                     "running": next(iter(running), None),
                     "running_all": running,
                     "lanes": store.lanes(),
+                    "control": store.control_state(),
                     "queued": store.queued(),
                     "recent": store.recent(5),
                     "daemon": {"version": __version__, "host": socket.gethostname(),
@@ -192,6 +199,12 @@ class Handler(BaseHTTPRequestHandler):
                 job_id = store.submit(**validate_submission(self.read_json()))
                 self.ctx.worker.wake.set()
                 return self.send_json(201, store.get(job_id))
+            if method == "POST" and path == "/v1/control":
+                action = self.read_json().get("action")
+                target = {"pause": "paused", "drain": "draining", "resume": "open"}.get(action)
+                if target is None:
+                    raise ValueError("action must be pause, drain or resume")
+                return self.send_json(200, {"control": store.set_control(target)})
             if method == "POST" and path == "/v1/boot/ack":
                 return self.send_json(200, {"cleared": self.ctx.worker.boot.ack()})
             if method == "GET" and path == "/v1/doctor":
@@ -259,6 +272,25 @@ class Handler(BaseHTTPRequestHandler):
         })
 
 
+def supervise_once(ctx: Context, janitor=None) -> bool:
+    """If a started worker thread has died, replace it with a new worker that inherits the running jobs.
+
+    Returns True when a restart happened. A worker that was never started, or one that is stopping, is left alone.
+    """
+    old = ctx.worker
+    if old.ident is None or old.is_alive() or old.stopping.is_set():
+        return False
+    new = Worker(ctx.store, ctx.home / "logs", janitor=janitor if janitor is not None else ctx.janitor)
+    new.inherit_from(old)
+    ctx.worker = new
+    ctx.store.add_event("alert", "worker_restarted",
+                        "worker thread died; a new worker took over its running jobs",
+                        {"running": sorted(old.active)})
+    log("worker thread died: restarted, keeping running jobs " + str(sorted(old.active)))
+    new.start()
+    return True
+
+
 def start_listener(addr: str, port: int, ctx: Context) -> None:
     """Bind in the background and retry, so a tailnet address that appears late still works."""
     def run() -> None:
@@ -280,10 +312,12 @@ def start_listener(addr: str, port: int, ctx: Context) -> None:
 
 def serve(bind: list[str], port: int) -> None:
     home = home_dir()
-    store = Store(home / "queue.db")
+    store, recovery = open_store(home)
     janitor = Janitor(store, home=home)
     worker = Worker(store, home / "logs", janitor=janitor)
     ctx = Context(store, worker, load_or_create_token(), bind, janitor=janitor, home=home)
+    if recovery.get("recovered"):
+        log(f"queue database was corrupt; recovered (moved aside: {recovery['moved_aside']})")
     janitor.start()
     worker.start()
     for addr in bind:
@@ -292,11 +326,28 @@ def serve(bind: list[str], port: int) -> None:
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
+
+    def supervise() -> None:
+        # Keeps the worker alive and tells systemd we are healthy. A hung daemon stops sending WATCHDOG=1,
+        # so systemd restarts it (WatchdogSec in deploy/dgxq.service).
+        while not stop.is_set():
+            try:
+                supervise_once(ctx)
+                current = ctx.worker
+                if current.is_alive() and time.monotonic() - current.last_tick < 60:
+                    sdnotify.notify("WATCHDOG=1")
+            except Exception as exc:  # the supervisor must not die quietly either
+                log(f"supervisor error: {exc!r}")
+            stop.wait(5)
+
+    threading.Thread(target=supervise, daemon=True, name="dgxq-supervisor").start()
+    sdnotify.notify("READY=1")
     log(f"dgxq {__version__} up, state in {home}")
     stop.wait()
     log("stopping")
-    worker.stop()
-    worker.join(timeout=TERM_GRACE_FOR_STOP)
+    sdnotify.notify("STOPPING=1")
+    ctx.worker.stop()
+    ctx.worker.join(timeout=TERM_GRACE_FOR_STOP)
 
 
 TERM_GRACE_FOR_STOP = 25
