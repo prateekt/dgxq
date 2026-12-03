@@ -124,9 +124,11 @@ class HttpTest(QueueBase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             call("GET", "/v1/status", auth="wrong")
         self.assertEqual(caught.exception.code, 401)
+        caught.exception.close()
         with self.assertRaises(urllib.error.HTTPError) as caught:
             call("POST", "/v1/jobs", {"argv": []})
         self.assertEqual(caught.exception.code, 400)
+        caught.exception.close()
 
         job = call("POST", "/v1/jobs", {"argv": ["echo", "hello"], "label": "hi"})
         self.done(job["id"])
