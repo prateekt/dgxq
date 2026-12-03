@@ -147,6 +147,7 @@ def cmd_submit(args, wait: bool = False) -> int:
         "owner": args.owner or os.environ.get("DGXQ_OWNER") or f"{getpass.getuser()}@{socket.gethostname()}",
         "priority": args.priority,
         "timeout": args.timeout,
+        "stall_timeout": args.stall_timeout,
         "timed": args.timed,
         "kind": kind,
         "allow_noisy": bool(args.allow_noisy),
@@ -262,6 +263,9 @@ def cmd_status(args) -> int:
     for job in data["recent"]:
         print(f"{job['state'].upper():8} {describe(job)} run {duration(job['run_s'])}"
               f" wait {duration(job['queue_wait_s'])} exit {job['exit_code']}")
+        if job["state"] == "failed" and job.get("reason_tail"):
+            last = job["reason_tail"].strip().splitlines()[-1:] or [""]
+            print(f"         last output: {last[0][:160]}")
     return 0
 
 
@@ -283,7 +287,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--project", help="project name (default: git repo or directory name)")
         p.add_argument("--owner", help="who submitted it (default: user@host)")
         p.add_argument("--priority", type=int, default=0, help="higher runs first (default 0)")
-        p.add_argument("--timeout", type=float, help="kill the job after this many seconds")
+        p.add_argument("--timeout", type=float, help="kill the job after this many seconds (default per lane)")
+        p.add_argument("--stall-timeout", type=float, dest="stall_timeout",
+                       help="kill the job when its log has been silent this many seconds")
         p.add_argument("--timed", action="store_true",
                        help="sample nvidia-smi power during the job (labelled shared unless --bench)")
         lane = p.add_mutually_exclusive_group()

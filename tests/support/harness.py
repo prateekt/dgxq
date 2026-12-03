@@ -53,6 +53,8 @@ class Sandbox:
             "DGXQ_LEASE_S": "600",
             "DGXQ_SETUP_FAIL_S": "3",
             "DGXQ_GPU_PREFLIGHT": "1",
+            # The host's own load average must not decide a test's bench verdict; the CPU check is unit-tested.
+            "DGXQ_BENCH_MAX_LOAD": "1000",
         })
         self.meminfo(available_mb=64 * 1024)
         self.boot("boot-test-0001")

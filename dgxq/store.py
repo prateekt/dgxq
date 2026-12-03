@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -50,6 +50,8 @@ JOB_COLUMNS = {
     "run_started_at": "REAL",
     "allow_noisy": "INTEGER NOT NULL DEFAULT 0",
     "bench_wait": "REAL",
+    # version 4
+    "exit_file": "TEXT",
 }
 
 EVENTS_SQL = """
@@ -150,7 +152,7 @@ class Store:
         allowed = set(JOB_COLUMNS) - {"state", "queued_at", "started_at", "ended_at", "pid", "pid_start",
                                       "exit_code", "reason", "metrics", "cancel_requested", "snapshot",
                                       "reason_tail", "progress", "paused_s", "attempts", "job_dir",
-                                      "run_started_at"}
+                                      "run_started_at", "exit_file"}
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"unknown job fields: {sorted(unknown)}")
