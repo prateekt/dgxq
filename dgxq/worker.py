@@ -20,7 +20,8 @@ import threading
 import time
 from pathlib import Path
 
-from . import docker, ollama, power, reaper, sysinfo
+from . import ollama, power, reaper, sysinfo
+from .bench import BenchRun
 from .store import Store
 
 TERM_GRACE_S = 10.0
@@ -223,6 +224,12 @@ class Worker(threading.Thread):
 
     # -- one job --------------------------------------------------------
 
+    def job_dir(self, job_id: int) -> Path:
+        return self.log_dir.parent / "jobs" / str(job_id)
+
+    def _stop_wanted(self, job_id: int) -> bool:
+        return self.store.is_cancel_requested(job_id) or self.stopping.is_set()
+
     def execute(self, job: dict) -> None:
         job_id = job["id"]
         phases = {}
@@ -235,6 +242,9 @@ class Worker(threading.Thread):
             log(f"job {job_id} refused: {reason}")
             return
 
+        job_dir = self.job_dir(job_id)
+        job_dir.mkdir(parents=True, exist_ok=True)
+        self.store.update(job_id, job_dir=str(job_dir))
         snap = reaper.snapshot(self.store, job.get("ollama_url"))
         self.store.update(job_id, snapshot=snap)
         loaded = {}
@@ -250,41 +260,65 @@ class Worker(threading.Thread):
         env["DGXQ_JOB_ID"] = str(job_id)
         env["DGXQ_LABEL"] = job["label"] or ""
         env["DGXQ_PROJECT"] = job["project"] or ""
+        env["DGXQ_JOB_DIR"] = str(job_dir)
         log_path = self.log_path(job_id)
 
         state, reason, exit_code = "failed", "worker error", None
         run_info = {}
         proc = None
         sampler = None
-        run_started = time.monotonic()
+        bench = None
         ended_at = None
-        if job["timed"]:
+        run_s = 0.0
+        if job["kind"] == "bench":
+            bench = BenchRun(self.store, job, job_dir, lambda: self._stop_wanted(job_id))
+            bench.start()
+            t_pre = time.monotonic()
+            try:
+                pre_ok, pre_reason = bench.preflight()
+            except Exception as exc:  # a broken preflight fails the job cleanly, it never leaves a recorder running
+                pre_ok, pre_reason = False, f"bench preflight error: {exc!r}"
+            phases["preflight_s"] = round(time.monotonic() - t_pre, 3)
+            if not pre_ok:
+                state = "cancelled" if self.store.is_cancel_requested(job_id) else "failed"
+                reason = pre_reason
+                ended_at = self.store.clock()
+        elif job["timed"]:
             run_info["power_limit_query"] = power.power_limit_probe()
             run_info["power_cap_changed_by_dgxq"] = False
             sampler = power.PowerSampler()
             sampler.start()
-        try:
-            with open(log_path, "ab") as logfile:
-                try:
-                    proc = subprocess.Popen(
-                        job["argv"], cwd=job["cwd"] or None, env=env, stdin=subprocess.DEVNULL,
-                        stdout=logfile, stderr=subprocess.STDOUT, start_new_session=True)
-                except OSError as exc:
-                    logfile.write(f"dgxq: cannot start job: {exc}\n".encode())
-                    exit_code, state, reason = 127, "failed", f"cannot start: {exc}"
-            if proc is not None:
-                self.store.set_pid(job_id, proc.pid, proc_start(proc.pid))
-                log(f"job {job_id} started pid {proc.pid}: {job['label']}")
-                exit_code, state, reason = self.wait_for(job, proc, run_info)
-        finally:
-            # The job's end is when its process ends. Unload and reap time are recorded separately.
-            ended_at = self.store.clock()
-            if proc is not None and proc.poll() is None:
-                self.terminate(proc)
-            if sampler is not None:
-                run_info["power"] = sampler.finish()
-        run_s = time.monotonic() - run_started
-        phases["run_s"] = round(run_s, 3)
+
+        if ended_at is None:
+            run_started = time.monotonic()
+            try:
+                with open(log_path, "ab") as logfile:
+                    try:
+                        proc = subprocess.Popen(
+                            job["argv"], cwd=job["cwd"] or None, env=env, stdin=subprocess.DEVNULL,
+                            stdout=logfile, stderr=subprocess.STDOUT, start_new_session=True)
+                    except OSError as exc:
+                        logfile.write(f"dgxq: cannot start job: {exc}\n".encode())
+                        exit_code, state, reason = 127, "failed", f"cannot start: {exc}"
+                if proc is not None:
+                    self.store.set_pid(job_id, proc.pid, proc_start(proc.pid))
+                    self.store.update(job_id, run_started_at=self.store.clock())
+                    if bench is not None:
+                        bench.begin_run(proc.pid)
+                    log(f"job {job_id} started pid {proc.pid}: {job['label']}")
+                    exit_code, state, reason = self.wait_for(job, proc, run_info)
+            finally:
+                # The job's end is when its process ends. Unload and reap time are recorded separately.
+                ended_at = self.store.clock()
+                if proc is not None and proc.poll() is None:
+                    self.terminate(proc)
+                if sampler is not None:
+                    run_info["power"] = sampler.finish()
+            run_s = time.monotonic() - run_started
+            phases["run_s"] = round(run_s, 3)
+
+        if bench is not None:
+            bench.close()
 
         if job["keep_warm"] and job["model"]:
             until = self.store.clock() + job["keep_warm"]
@@ -294,6 +328,14 @@ class Worker(threading.Thread):
         reap_t0 = time.monotonic()
         actions = self.reap_after(job, snap)
         phases["reaper_s"] = round(time.monotonic() - reap_t0, 3)
+        if bench is not None:
+            report = bench.finish(state, exit_code)
+            report["timings"] = {**report.get("timings", {}), **{k: phases[k] for k in phases
+                                                                    if k in ("preflight_s", "run_s", "reaper_s")}}
+            run_info["bench"] = report
+            run_info["power"] = bench.power_view()
+            log(f"job {job_id} bench valid={report['valid']}"
+                + ("" if report["valid"] else f": {'; '.join(report['invalid_reasons'])}"))
         self.store.merge_metrics(job_id, reaper=actions, phases=phases, **run_info)
 
         if state == "failed" and exit_code not in (None, 0) and run_s < _env_float("DGXQ_SETUP_FAIL_S", 3):
