@@ -525,10 +525,13 @@ class Worker(threading.Thread):
             finally:
                 # The job's end is when its process ends. Unload and reap time are recorded separately.
                 ended_at = self.store.clock()
-                if proc is not None and proc.poll() is None:
+                if proc is not None and proc.poll() is None and state != "handoff":
                     self.terminate(proc)
                 if sampler is not None:
                     run_info["power"] = sampler.finish()
+            if state == "handoff":
+                self._handed_off(job_id, proc.pid)
+                return
             run_s = time.monotonic() - run_started
             phases["run_s"] = round(run_s, 3)
 
@@ -571,6 +574,12 @@ class Worker(threading.Thread):
                           reason_tail=tail(log_path) if state != "done" else None, ended_at=ended_at)
         log(f"job {job_id} {state} exit={exit_code} {reason or ''}".rstrip())
 
+    def _handed_off(self, job_id: int, pid) -> None:
+        """The daemon is stopping and the job keeps running; the next daemon adopts it."""
+        log(f"job {job_id}: daemon stopping, leaving pid {pid} running for the next daemon to adopt")
+        self.store.add_event("info", "job_handed_off", f"job {job_id} left running across a daemon stop",
+                             {"job": job_id, "pid": pid})
+
     def _run_adopted(self, job: dict) -> None:
         """Wait for a job a previous daemon started, then finish it like any other job."""
         job_id = job["id"]
@@ -580,6 +589,9 @@ class Worker(threading.Thread):
         try:
             proc = AdoptedProc(job["pid"], job["pid_start"], job.get("exit_file"))
             exit_code, state, reason = self.wait_for(job, proc, info)
+            if state == "handoff":
+                self._handed_off(job_id, job["pid"])
+                return
             ended_at = self.store.clock()
             if not proc.exit_known and state != "cancelled":
                 if self.store.is_cancel_requested(job_id):
@@ -680,8 +692,13 @@ class Worker(threading.Thread):
                 stop_reason = ("cancelled", "cancelled by request")
             elif deadline and now > deadline and not paused:
                 stop_reason = ("failed", f"timeout after {limit:g}s")
+            elif self.stopping.is_set() and job["kind"] != "bench":
+                # A restart or deploy is not a reason to kill a job. The runner records its exit, so the next daemon
+                # adopts the process. The job stays `running` in the store; nothing is reaped until it really ends.
+                self.thermal.release(job_id)  # a thermally paused job must not stay frozen with nobody watching
+                return None, "handoff", None
             elif self.stopping.is_set():
-                stop_reason = ("lost", "daemon stopped while job was running")
+                stop_reason = ("lost", "daemon stopped while a bench was running (a bench cannot be adopted)")
             elif (stall_s and not paused and now > stall_hold and now - started > stall_s
                   and self._log_idle(log_path) > stall_s):
                 stop_reason = ("failed", f"stalled: no output for {stall_s:.0f}s")

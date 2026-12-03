@@ -112,6 +112,43 @@ class AdoptionTest(QueueBase):
         self.worker = Worker(self.store, Path(self.box.home) / "logs", poll_s=0.05)
         self.start()
 
+    def stop_daemon_gracefully(self):
+        """What `systemctl restart` does: SIGTERM, the daemon stops cleanly and exits."""
+        self.worker.stop()
+        self.worker.join(timeout=30)
+        self.assertFalse(self.worker.is_alive())
+
+    def test_graceful_stop_leaves_the_job_running_and_the_next_daemon_finishes_it(self):
+        # Found on the real Spark: a normal restart killed the running job and marked it lost.
+        self.start()
+        job_id = self.submit(["sh", "-c", "sleep 2; echo survived; exit 0"], kind="gpu", label="restart-me")
+        job = wait_for(lambda: (j := self.store.get(job_id))["state"] == "running" and j["pid"] and j)
+        pid = job["pid"]
+        self.stop_daemon_gracefully()
+        after = self.store.get(job_id)
+        self.assertEqual(after["state"], "running", {k: after.get(k) for k in ("state", "reason")})
+        self.assertTrue(pid_alive(pid, after["pid_start"]), "the job process must survive the daemon stopping")
+        self.assertIn("job_handed_off", [e["kind"] for e in self.store.events()])
+        self.assertNotIn("reaper", after["metrics"], "a job that is still running must not be reaped")
+        self.restart_daemon()
+        final = self.done(job_id, timeout=30)
+        self.assertEqual(final["state"], "done", {k: final.get(k) for k in ("state", "reason", "exit_code")})
+        self.assertEqual(final["exit_code"], 0)
+        self.assertTrue(final["metrics"]["phases"]["adopted"])
+        self.assertIn("survived", Path(self.box.home, "logs", f"{job_id}.log").read_text())
+
+    def test_a_job_can_be_handed_over_twice(self):
+        self.start()
+        job_id = self.submit(["sh", "-c", "sleep 3; exit 0"], kind="gpu", label="two-restarts")
+        wait_for(lambda: (j := self.store.get(job_id))["state"] == "running" and j["pid"])
+        self.stop_daemon_gracefully()
+        self.restart_daemon()
+        wait_for(lambda: "job_adopted" in [e["kind"] for e in self.store.events()])
+        self.stop_daemon_gracefully()
+        self.assertEqual(self.store.get(job_id)["state"], "running")
+        self.restart_daemon()
+        self.assertEqual(self.done(job_id, timeout=30)["state"], "done")
+
     def test_live_job_is_adopted_and_finished_from_its_exit_record(self):
         job_id, pid = self.queue_running(["sh", "-c", "sleep 1.2; exit 0"])
         self.assertTrue(pid_alive(pid, self.store.get(job_id)["pid_start"]))

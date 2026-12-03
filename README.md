@@ -131,7 +131,7 @@ The token never goes in a repo, a rule, or chat.
 ## Notes
 
 - Jobs run as the daemon's user in their own process group. Cancel and timeout stop the whole group. However a job ends, everything it started is stopped, including daemonised processes and containers (see "Nothing outlives a job").
-- If the daemon restarts, a running job keeps going and is adopted again. If the host resets, the job is recorded as `lost`, or requeued when it was submitted with `--resumable`.
+- If the daemon restarts, whether it stops cleanly (`systemctl restart`, a deploy) or is killed, a running job keeps going and the new daemon adopts it. A `--bench` job is the exception: its quiet-box precondition does not survive a restart, so it ends as `lost` and `valid: false`. If the host resets, the job is recorded as `lost`, or requeued when it was submitted with `--resumable`.
 - dgxq never changes a power cap. For timed jobs it records what `nvidia-smi` reports for the power limit.
 - Anyone running Docker or Ollama directly bypasses the queue. The API executes commands, so keep it on loopback and the tailnet only.
 

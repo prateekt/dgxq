@@ -108,6 +108,18 @@ class BenchTest(BenchBase):
         # A refused run was not "allowed by --allow-noisy"; saying so would mislead.
         self.assertFalse(any("allow-noisy" in r for r in bench["invalid_reasons"]), bench["invalid_reasons"])
 
+    def test_a_bench_cannot_be_handed_over_so_a_stop_ends_it_as_lost_and_invalid(self):
+        # Unlike a normal job, a bench's quiet-box precondition does not survive a restart.
+        self.start()
+        job_id = self.bench(["sleep", "30"])
+        wait_for(lambda: self.store.get(job_id)["pid"])
+        self.worker.stop()
+        self.worker.join(timeout=30)
+        job = self.store.get(job_id)
+        self.assertEqual(job["state"], "lost", {k: job.get(k) for k in ("state", "reason")})
+        self.assertIn("bench", job["reason"])
+        self.assertFalse(job["metrics"]["bench"]["valid"])
+
     def test_ollama_gpu_process_is_not_an_intruder(self):
         self.set_apps([[77, "ollama_runner", 9000]])
         self.start()

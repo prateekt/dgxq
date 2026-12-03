@@ -109,7 +109,7 @@ Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a
 
 ## Read the result
 
-- Exit code of `run`, `wait`: 0 done. A failed job returns the job's own exit code (or 1). 124 timed out, 125 lost (daemon restart or host reset), 130 cancelled.
+- Exit code of `run`, `wait`: 0 done. A failed job returns the job's own exit code (or 1). 124 timed out, 125 lost (host reset, or a `--bench` run that a daemon restart interrupted; other jobs survive a daemon restart), 130 cancelled.
 - Client codes: 2 usage, 66 no such job, 69 daemon unreachable, 70 daemon error, 75 rate limited or over quota, 77 token missing or not allowed, 78 daemon older than this client.
 - `dgxq show <id>`: read `state`, `reason`, and `metrics`. For a bench, read `valid` and the reasons before reporting. Power fields: `avg_power_w`, `max_power_w`, `avg_busy_power_w`.
 - Report, with every local benchmark: tokens per second, busy watts, and tokens per second per watt. Keep queue wait separate from run time. For a 122B model, record stack up unloaded, model resident idle, and the decode.
@@ -151,7 +151,7 @@ So:
 | job stays `queued` | `dgxq status` shows why: held, paused or draining, a bench ahead, thermal guard, or a crash-loop quarantine (needs the user: `ack-boot`) |
 | bench `valid: false` | read the reasons in `dgxq show`. Fix the cause (foreign GPU user, throttle, swap) and rerun. Do not report it |
 | `residue_left` alert | `dgxq events`. Report it to the user with the job id |
-| job `lost` (125) | daemon restart or host reset. Resubmit, or use `--resumable` for long jobs |
+| job `lost` (125) | host reset, or a `--bench` run interrupted by a daemon restart (other jobs are adopted and carry on). Resubmit, or use `--resumable` for long jobs |
 | job fails in seconds | setup failure: check `dgxq logs <id>` for cwd, venv, or binary problems |
 
 ## Where dgxq is
