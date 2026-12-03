@@ -21,7 +21,11 @@ case "${1:-}" in
     [ -e "$repo/BROKEN" ] && { echo "connection refused" >&2; exit 69; }
     ver="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$repo/dgxq/__init__.py")"
     echo "dgxq $ver on test, up 1s"
-    [ -f "$HOME/running.txt" ] && cat "$HOME/running.txt"
+    # the real clients print a RUNNING line either way: the job, or "none" (old: GPU slot free, new: box is empty)
+    if [ -s "$HOME/running.txt" ]; then cat "$HOME/running.txt"
+    elif [ -e "$repo/OLD_CLIENT" ]; then echo "RUNNING  none (GPU slot free)"
+    else echo "RUNNING  none (box is empty)"; fi
+    echo "DONE     #30 something-old (x) run 14s wait 0s exit 0"
     exit 0 ;;
   free)
     [ -e "$repo/OLD_CLIENT" ] && { echo "dgxq: error: invalid choice: 'free'" >&2; exit 2; }
@@ -147,6 +151,22 @@ class StageTest(DeployBase):
         self.assertEqual(dry.returncode, 0)
         self.assertIn("would copy: bin/dgxq", dry.stdout)
         self.assertFalse((self.home / "dgxq.next").exists())
+
+    def test_an_idle_box_is_not_counted_as_a_running_job(self):
+        """`RUNNING  none (...)` is how both real clients say the box is empty."""
+        for old_client in (True, False):
+            with self.subTest(old_client=old_client):
+                shutil.rmtree(self.home / "dgxq", ignore_errors=True)
+                shutil.rmtree(self.home / "dgxq.next", ignore_errors=True)
+                live = self.home / "dgxq"
+                self.tree(live, "0.1.0", old_client=old_client)
+                subprocess.run(["bash", str(live / "deploy/install.sh")], env=self.env, check=True,
+                               capture_output=True)
+                shown = subprocess.run([str(self.home / ".local/bin/dgxq"), "status"], env=self.env,
+                                       capture_output=True, text=True).stdout
+                self.assertIn("RUNNING  none", shown)
+                out = self.push(self.source_repo(f"0.2.{int(old_client)}"))
+                self.assertEqual(out.returncode, 0, out.stderr)
 
     def test_a_running_job_blocks_even_staging(self):
         self.live_old_tree()

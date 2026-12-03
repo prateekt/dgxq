@@ -102,26 +102,31 @@ class DependencyPropertyTest(QueueBase):
                 state.append("done")
         return state
 
-    def test_random_dependency_graphs_end_where_the_rules_say(self):
+    def check_graph(self, seed: int) -> None:
+        """Run one seeded graph and compare every job's outcome with what the rules say it must be."""
         self.start()
-        for seed in SEEDS:  # one store is enough: each graph only refers to the ids it created
-            with self.subTest(seed=seed):
-                jobs = self.graph(seed)
-                ids = []
-                for index, job in enumerate(jobs):
-                    cmd = ["false"] if job["fails"] else ["true"]
-                    after = [ids[d] for d in job["deps"]] or None
-                    ids.append(self.store.submit(argv=cmd, label=f"g{index}", after_ids=after))
-                self.worker.wake.set()
-                finished = [wait_for(lambda i=i: self.store.get(i)["state"] in TERMINAL and self.store.get(i),
-                                     timeout=60) for i in ids]
-                got = [j["state"] for j in finished]
-                self.assertEqual(got, self.expected(jobs), f"seed {seed}")
-                for job, row in zip(jobs, finished):
-                    for dep in job["deps"]:
-                        dep_row = finished[dep]
-                        if row["state"] == "done":
-                            self.assertGreaterEqual(row["started_at"], dep_row["ended_at"], f"seed {seed}")
+        jobs = self.graph(seed)
+        ids = []
+        for index, job in enumerate(jobs):
+            cmd = ["false"] if job["fails"] else ["true"]
+            after = [ids[d] for d in job["deps"]] or None
+            ids.append(self.store.submit(argv=cmd, label=f"g{index}", after_ids=after))
+        self.worker.wake.set()
+        finished = [wait_for(lambda i=i: self.store.get(i)["state"] in TERMINAL and self.store.get(i),
+                             timeout=60) for i in ids]
+        got = [j["state"] for j in finished]
+        self.assertEqual(got, self.expected(jobs), f"seed {seed}")
+        for job, row in zip(jobs, finished):
+            for dep in job["deps"]:
+                dep_row = finished[dep]
+                if row["state"] == "done":
+                    self.assertGreaterEqual(row["started_at"], dep_row["ended_at"], f"seed {seed}")
+
+
+# One test per seed, so the seeds run side by side. A failing seed stays in SEEDS as a regression.
+for _seed in SEEDS:
+    setattr(DependencyPropertyTest, f"test_random_dependency_graph_seed_{_seed}",
+            lambda self, seed=_seed: self.check_graph(seed))
 
 
 class MultiAgentSoakTest(QueueBase):

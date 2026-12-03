@@ -144,14 +144,26 @@ class LeaseTest(QueueBase):
         self.assertEqual(done["state"], "cancelled")
 
     def test_a_running_job_with_heartbeats_finishes(self):
+        # The lease runs from submit, so the client must beat from submit too: a slow start under load must not
+        # let it lapse. The job outlives the lease, so it only finishes if the beats really renew it.
         self.start()
-        job = self.store.submit(argv=["sh", "-c", "sleep 2; echo ok"], label="beats", lease_s=1.2)
+        job = self.store.submit(argv=["sh", "-c", "sleep 3; echo ok"], label="beats", lease_s=2.0)
+        self.store.heartbeat(job)
+        stop = threading.Event()
+
+        def beat():
+            while not stop.wait(0.4):
+                self.store.heartbeat(job)
+
+        beater = threading.Thread(target=beat, daemon=True)
+        beater.start()
+        self.addCleanup(beater.join, 5)
+        self.addCleanup(stop.set)
         self.worker.wake.set()
-        wait_for(lambda: self.store.get(job)["state"] == "running")
-        for _ in range(5):
-            self.store.heartbeat(job)
-            time.sleep(0.5)
-        self.assertEqual(self.done(job, timeout=30)["state"], "done")
+        done = self.done(job, timeout=30)
+        stop.set()
+        self.assertEqual(done["state"], "done", done["reason"])
+        self.assertGreater(done["run_s"], 2.0, "it ran longer than one lease, so the beats are what kept it alive")
 
 
 

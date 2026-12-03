@@ -46,6 +46,12 @@ class Sandbox:
             "DGXQ_THERMAL_HIGH_C": "90",
             "DGXQ_THERMAL_LOW_C": "75",
             "DGXQ_BASELINE_S": "0",
+            # Production waits up to 10 s for the kernel to give memory back and 5 s for SIGTERM before SIGKILL.
+            # Tests that exercise those windows set their own; the rest must not sit through them.
+            "DGXQ_RESIDUE_SETTLE_S": "0.2",
+            # Production samples power once a second; tests that count samples set their own interval.
+            "DGXQ_BENCH_SAMPLE_S": "0.1",
+            "DGXQ_REAP_GRACE_S": "0.5",
             "DGXQ_BENCH_WAIT_S": "2",
             "DGXQ_JANITOR_GRACE_S": "0",
             "DGXQ_JANITOR_INTERVAL_S": "0.2",
