@@ -246,6 +246,8 @@ class Worker(threading.Thread):
         started = []
         if self.store.control_state() != "open":
             return started  # paused or draining: running jobs keep going, nothing new starts
+        if self.store.hold() is not None:
+            return started  # a person has the box: agents queue behind the hold
         boot_quarantined = self.boot.quarantine() is not None
         with self.lock:
             busy = dict(self.active)

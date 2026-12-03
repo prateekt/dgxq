@@ -139,6 +139,33 @@ class Store:
         self.add_event("info", "control", f"queue control set to {state}")
         return state
 
+    # -- hold: a person has the box. No new starts until it expires or is released. Queueing still works. --
+
+    def hold(self, now: float | None = None) -> dict | None:
+        raw = self.kv_get("hold")
+        if not raw:
+            return None
+        held = json.loads(raw)
+        now = self.clock() if now is None else now
+        return held if held["until"] > now else None
+
+    def set_hold(self, reason: str, seconds: float, by: str | None = None) -> dict:
+        reason = (reason or "").strip()
+        if not reason:
+            raise ValueError("a hold needs a reason, shown to everyone who asks for the box")
+        now = self.clock()
+        held = {"reason": reason[:200], "since": now, "until": now + float(seconds), "by": by}
+        self.kv_set("hold", json.dumps(held))
+        self.add_event("warn", "hold", f"box held until {held['until']:.0f} by {by or 'admin'}: {held['reason']}")
+        return held
+
+    def release_hold(self) -> bool:
+        had = self.hold() is not None
+        self.kv_del("hold")
+        if had:
+            self.add_event("info", "hold", "hold released")
+        return had
+
     # -- schema --------------------------------------------------------
 
     def _migrate(self):
