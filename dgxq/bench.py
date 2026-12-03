@@ -91,7 +91,7 @@ def check_inputs(specs) -> tuple[bool, str | None, list]:
 
 def quiet_check(own_pgid=None, max_load=None) -> list[str]:
     """Reasons the box is not quiet. An empty list means quiet."""
-    limit = MAX_LOAD_PER_CPU if max_load is None else max_load
+    limit = _env_float("DGXQ_BENCH_MAX_LOAD", MAX_LOAD_PER_CPU) if max_load is None else max_load
     offenders = []
     apps = sysinfo.compute_apps()
     if apps is None:

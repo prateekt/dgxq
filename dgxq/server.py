@@ -99,6 +99,10 @@ def validate_submission(body: dict) -> dict:
     if not isinstance(inputs, list) or not all(isinstance(i, str) and i for i in inputs):
         raise ValueError("require_inputs must be a list of 'path' or 'path:sha256' strings")
     clean["require_inputs"] = inputs
+    stall = body.get("stall_timeout")
+    if stall is not None and (isinstance(stall, bool) or not isinstance(stall, (int, float)) or stall <= 0):
+        raise ValueError("stall_timeout must be a positive number of seconds")
+    clean["stall_timeout"] = stall
     for key in ("project", "owner", "label", "model", "ollama_url"):
         value = body.get(key)
         if value is not None and not isinstance(value, str):

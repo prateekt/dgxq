@@ -127,7 +127,7 @@ class LanesTest(QueueBase):
             if rng.random() < 0.4:
                 time.sleep(rng.choice([0.02, 0.1]))
         jobs = [self.done(i, timeout=60) for i in ids]
-        self.assertTrue(all(j["state"] == "done" for j in jobs), [j["state"] for j in jobs])
+        self.assertTrue(all(j["state"] == "done" for j in jobs), [j["reason"] for j in jobs])
         check_invariants(self, jobs)
 
     def test_status_reports_lane_occupancy(self):

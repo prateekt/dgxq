@@ -31,7 +31,12 @@ class QueueBase(unittest.TestCase):
 
     def start(self):
         self.worker.start()
-        self.addCleanup(self.worker.stop)
+        self.addCleanup(self._stop_worker)
+
+    def _stop_worker(self):
+        # Stop and wait, so no job thread is still writing to the store when it closes.
+        self.worker.stop()
+        self.worker.join(timeout=60)
 
     def submit(self, argv, **kw):
         kw.setdefault("label", "t")

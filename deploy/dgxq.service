@@ -8,6 +8,11 @@ ExecStart=/usr/bin/python3 __REPO__/bin/dgxq serve
 Restart=always
 RestartSec=3
 TimeoutStopSec=35
+# Only the daemon is stopped on restart. Jobs run through runner.py as orphans of their own session,
+# so a restarted daemon adopts a running job instead of killing it.
+KillMode=process
+# Keep the daemon alive if memory gets tight; jobs are the first thing the kernel should reclaim.
+OOMScoreAdjust=-900
 
 [Install]
 WantedBy=default.target

@@ -12,6 +12,7 @@ size, memory watchdog), and a reaper pass when it ends, whatever the outcome.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -27,6 +28,8 @@ from .store import Store
 TERM_GRACE_S = 10.0
 KILL_WAIT_S = 15.0
 TAIL_LINES = 20
+RUNNER = Path(__file__).with_name("runner.py")
+DEFAULT_TIMEOUT_S = {"bench": 14400.0, "light": 3600.0, "gpu": 0.0}  # 0 means no limit
 
 
 def log(message: str) -> None:
@@ -49,6 +52,14 @@ def proc_start(pid: int) -> str | None:
     return stat.rsplit(")", 1)[1].split()[19]
 
 
+def proc_state(pid: int) -> str | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return stat.rsplit(")", 1)[1].split()[0]
+
+
 def pid_alive(pid: int, start: str | None) -> bool:
     try:
         os.kill(pid, 0)
@@ -56,8 +67,67 @@ def pid_alive(pid: int, start: str | None) -> bool:
         return False
     except PermissionError:
         return True
+    if proc_state(pid) == "Z":  # exited, not yet reaped by its parent: as good as gone
+        return False
     current = proc_start(pid)
     return start is None or current is None or current == start
+
+
+def read_exit(path) -> dict | None:
+    """The record runner.py left for a job, or None if it has not finished (or never wrote one)."""
+    if not path:
+        return None
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def default_timeout(kind: str) -> float | None:
+    """Seconds, or None for no limit. A job's own --timeout always wins over this."""
+    name = {"bench": "DGXQ_TIMEOUT_BENCH_S", "light": "DGXQ_TIMEOUT_LIGHT_S", "gpu": "DGXQ_TIMEOUT_GPU_S"}.get(kind)
+    value = _env_float(name, DEFAULT_TIMEOUT_S.get(kind, 0.0)) if name else 0.0
+    return value or None
+
+
+class AdoptedProc:
+    """A job process that an earlier daemon started. It is not our child, so its status comes from the exit file.
+
+    poll() returns the exit code once the process is gone. If the process ended without leaving a record
+    (killed with the runner, or the host rebooted), the code is -1 and exit_known is False.
+    """
+
+    def __init__(self, pid: int, start: str | None, exit_file: str | None):
+        self.pid = pid
+        self.start = start
+        self.exit_file = exit_file
+        self.returncode = None
+        self.exit_known = False
+        self.record: dict = {}
+
+    def poll(self):
+        if self.returncode is not None:
+            return self.returncode
+        if pid_alive(self.pid, self.start):
+            return None
+        rec = read_exit(self.exit_file)
+        if rec is not None and rec.get("exit_code") is not None:
+            self.exit_known = True
+            self.record = rec
+            self.returncode = int(rec["exit_code"])
+        else:
+            self.returncode = -1
+        return self.returncode
+
+    def wait(self, timeout=None):
+        end = None if timeout is None else time.monotonic() + timeout
+        while True:
+            rc = self.poll()
+            if rc is not None:
+                return rc
+            if end is not None and time.monotonic() >= end:
+                raise subprocess.TimeoutExpired(f"pid {self.pid}", timeout)
+            time.sleep(0.2)
 
 
 def kill_group(pgid: int, sig: int) -> None:
@@ -98,9 +168,25 @@ class Worker(threading.Thread):
     # -- recovery -----------------------------------------------------
 
     def reconcile(self) -> None:
-        """A job left running by a previous daemon is lost. Stop any survivor, then reap what it left."""
+        """Recover jobs a previous daemon left running.
+
+        - Still running, started through the runner, not a bench: adopt it and wait for its exit record.
+        - Finished while the daemon was down: finish it from its exit record.
+        - Anything else (old-style process, bench, no record): stop any survivor and mark it lost.
+        Reaping happens after every decision, so no stale job looks like a live neighbour.
+        """
         stale = self.store.running()
+        adopt, finished, lost = [], [], []
         for job in stale:
+            alive = bool(job["pid"]) and pid_alive(job["pid"], job["pid_start"])
+            rec = read_exit(job.get("exit_file"))
+            if alive and job.get("exit_file") and job["kind"] != "bench":
+                adopt.append(job)
+            elif not alive and rec is not None and rec.get("exit_code") is not None:
+                finished.append((job, rec))
+            else:
+                lost.append(job)
+        for job in lost:
             pid = job["pid"]
             if pid and pid_alive(pid, job["pid_start"]):
                 log(f"job {job['id']}: survivor from previous daemon, killing group {pid}")
@@ -110,10 +196,24 @@ class Worker(threading.Thread):
             self.store.finish(job["id"], "lost", None, "daemon restarted while job was running")
             self.store.add_event("alert", "job_lost", f"job {job['id']} lost: daemon restarted",
                                  {"job": job["id"]})
-        # Reap only after every stale job is marked lost, so none of them looks like a live neighbour.
-        for job in stale:
+        for job, rec in finished:
+            code = rec.get("exit_code")
+            state = "done" if code == 0 else "failed"
+            reason = rec.get("error") or "finished while dgxq was down"
+            self.store.finish(job["id"], state, code, None if code == 0 else reason,
+                              reason_tail=tail(self.log_path(job["id"])) if code else None,
+                              ended_at=self.store.clock())
+            self.store.add_event("info", "job_recovered", f"job {job['id']} finished while dgxq was down: {state}",
+                                 {"job": job["id"], "exit_code": code})
+        for job in lost + [j for j, _ in finished]:
             self.reap_after(job, job.get("snapshot") or {"models": {}, "containers": [], "docker": False})
-            log(f"job {job['id']}: marked lost")
+            log(f"job {job['id']}: {'marked lost' if job in lost else 'finished while down'}")
+        for job in adopt:
+            log(f"job {job['id']}: adopting running pid {job['pid']} from previous daemon")
+            self.store.add_event("info", "job_adopted", f"job {job['id']} adopted after daemon restart",
+                                 {"job": job["id"]})
+            with self.lock:
+                self._start_thread(job, self._run_adopted, f"dgxq-adopt-{job['id']}")
 
     # -- scheduling -----------------------------------------------------
 
@@ -149,12 +249,15 @@ class Worker(threading.Thread):
         """Claim a queued job and run it in its own thread. Caller holds self.lock."""
         if not self.store.claim(job["id"]):
             return False  # cancelled or started elsewhere
+        self._start_thread(job, self._run_job, f"dgxq-job-{job['id']}")
+        return True
+
+    def _start_thread(self, job: dict, target, name: str) -> None:
+        """Register a job as active and run target(job) in its own thread. Caller holds self.lock."""
         self.active[job["id"]] = job["kind"] or "gpu"
-        thread = threading.Thread(target=self._run_job, args=(job,), daemon=True,
-                                  name=f"dgxq-job-{job['id']}")
+        thread = threading.Thread(target=target, args=(job,), daemon=True, name=name)
         self.threads[job["id"]] = thread
         thread.start()
-        return True
 
     def _run_job(self, job: dict) -> None:
         try:
@@ -262,6 +365,9 @@ class Worker(threading.Thread):
         env["DGXQ_PROJECT"] = job["project"] or ""
         env["DGXQ_JOB_DIR"] = str(job_dir)
         log_path = self.log_path(job_id)
+        exit_path = job_dir / "exit.json"
+        exit_path.unlink(missing_ok=True)
+        self.store.update(job_id, exit_file=str(exit_path))
 
         state, reason, exit_code = "failed", "worker error", None
         run_info = {}
@@ -294,8 +400,10 @@ class Worker(threading.Thread):
             try:
                 with open(log_path, "ab") as logfile:
                     try:
+                        # The runner records the exit status, so a restarted daemon can adopt this job.
                         proc = subprocess.Popen(
-                            job["argv"], cwd=job["cwd"] or None, env=env, stdin=subprocess.DEVNULL,
+                            [sys.executable, str(RUNNER), str(exit_path), "--", *job["argv"]],
+                            cwd=job["cwd"] or None, env=env, stdin=subprocess.DEVNULL,
                             stdout=logfile, stderr=subprocess.STDOUT, start_new_session=True)
                     except OSError as exc:
                         logfile.write(f"dgxq: cannot start job: {exc}\n".encode())
@@ -307,6 +415,9 @@ class Worker(threading.Thread):
                         bench.begin_run(proc.pid)
                     log(f"job {job_id} started pid {proc.pid}: {job['label']}")
                     exit_code, state, reason = self.wait_for(job, proc, run_info)
+                    rec = read_exit(exit_path)
+                    if rec and rec.get("error") and state == "failed":
+                        reason = rec["error"]
             finally:
                 # The job's end is when its process ends. Unload and reap time are recorded separately.
                 ended_at = self.store.clock()
@@ -319,8 +430,14 @@ class Worker(threading.Thread):
 
         if bench is not None:
             bench.close()
+        self._finalize(job, snap, state, reason, exit_code, ended_at, phases, run_info, bench, run_s,
+                       log_path, keep_warm=True)
 
-        if job["keep_warm"] and job["model"]:
+    def _finalize(self, job, snap, state, reason, exit_code, ended_at, phases, run_info, bench, run_s,
+                  log_path, keep_warm: bool) -> None:
+        """The one end path for every job: keep-warm, reap, verdict, finish. Used by normal and adopted jobs."""
+        job_id = job["id"]
+        if keep_warm and job["keep_warm"] and job["model"]:
             until = self.store.clock() + job["keep_warm"]
             for url in ollama.endpoints(job.get("ollama_url")):
                 reaper.set_keep_warm(self.store, url, job["model"], until)
@@ -344,6 +461,38 @@ class Worker(threading.Thread):
                           reason_tail=tail(log_path) if state != "done" else None, ended_at=ended_at)
         log(f"job {job_id} {state} exit={exit_code} {reason or ''}".rstrip())
 
+    def _run_adopted(self, job: dict) -> None:
+        """Wait for a job a previous daemon started, then finish it like any other job."""
+        job_id = job["id"]
+        t0 = time.monotonic()
+        phases = {"adopted": True}
+        info = {}
+        try:
+            proc = AdoptedProc(job["pid"], job["pid_start"], job.get("exit_file"))
+            exit_code, state, reason = self.wait_for(job, proc, info)
+            ended_at = self.store.clock()
+            if not proc.exit_known and state != "cancelled":
+                if self.store.is_cancel_requested(job_id):
+                    state, reason = "cancelled", "cancelled by request"
+                else:
+                    state, reason = "lost", "daemon restarted; the job ended while dgxq was down and left no exit record"
+                exit_code = None
+            elif state == "failed" and proc.record.get("error"):
+                reason = proc.record["error"]
+            run_s = time.monotonic() - t0
+            phases["run_s"] = round(run_s, 3)
+            self._finalize(job, job.get("snapshot") or {"models": {}, "containers": [], "docker": False},
+                           state, reason, exit_code, ended_at, phases, info, None, run_s,
+                           self.log_path(job_id), keep_warm=False)
+        except Exception as exc:
+            log(f"job {job_id}: adopted job error: {exc!r}")
+            self.store.finish(job_id, "lost", None, f"adopted job error: {exc!r}")
+        finally:
+            with self.lock:
+                self.active.pop(job_id, None)
+                self.threads.pop(job_id, None)
+            self.wake.set()
+
     def reap_after(self, job, snap) -> dict:
         try:
             # Reload: the copy captured at queue time has no started_at, and reaping needs the real one.
@@ -357,7 +506,8 @@ class Worker(threading.Thread):
     def wait_for(self, job: dict, proc: subprocess.Popen, info: dict):
         """Monitor a running job until it exits or a watchdog stops it. Returns (exit_code, state, reason)."""
         job_id = job["id"]
-        deadline = time.monotonic() + job["timeout"] if job["timeout"] else None
+        limit = job["timeout"] or default_timeout(job["kind"])
+        deadline = time.monotonic() + limit if limit else None
         stall_s = job["stall_timeout"]
         log_path = self.log_path(job_id)
         max_log = _env_float("DGXQ_LOG_MAX_MB", 512) * 1024 * 1024
@@ -374,7 +524,7 @@ class Worker(threading.Thread):
             if self.store.is_cancel_requested(job_id):
                 stop_reason = ("cancelled", "cancelled by request")
             elif deadline and now > deadline:
-                stop_reason = ("failed", f"timeout after {job['timeout']}s")
+                stop_reason = ("failed", f"timeout after {limit:g}s")
             elif self.stopping.is_set():
                 stop_reason = ("lost", "daemon stopped while job was running")
             elif stall_s and now - started > stall_s and self._log_idle(log_path) > stall_s:
