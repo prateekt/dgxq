@@ -1,0 +1,38 @@
+---
+description: All DGX Spark work goes through the dgxq queue. Read the dgx-queue skill before the first DGX action.
+alwaysApply: true
+---
+
+# DGX Spark: everything goes through dgxq
+
+`dgxq` is the shared job queue for the DGX Spark (host spark-a75c, GB10 GPU, Ollama). It is the standard way Cursor agents use the DGX. It applies to every project and every task that touches the Spark: benchmarks, power runs, model loads, inference, training, evals, model pulls, and tests that run there.
+
+## Read the skill first
+
+Before your first DGX action in a conversation, read `~/.cursor/skills/dgx-queue/SKILL.md`. It has the full command reference, the exit codes, the benchmark reporting requirements, and troubleshooting. If that file is missing, read `~/Desktop/cursor_proj/dgxq/agent/skills/dgx-queue/SKILL.md`. If neither exists, stop and tell the user. Do not guess the flags.
+
+## Cheat sheet
+
+```bash
+dgxq status --brief                                             # free | busy | held, and how many are queued
+dgxq run --bench -l <label> --cwd <dir on Spark> -- <command>   # any reported power, runtime, RAM, or performance number
+dgxq run         -l <label> --cwd <dir on Spark> -- <command>   # GPU work: model loads, inference, training, evals
+dgxq run --no-gpu -l <label> --cwd <dir on Spark> -- <command>  # pulls, lints, unit tests that do not use the GPU
+dgxq show <id>                                                  # result, power, and the bench validity verdict
+```
+
+## Always
+
+- Submit GPU, model, and benchmark work with `dgxq run` or `dgxq submit`. Always set `-l <label>`.
+- Use `--bench` for any number you will report. Read `dgxq show <id>` first and never report a result marked `valid: false`.
+- Run `dgxq status --brief` before you start. If the box is held, a person has it. Tell the user.
+- Cancel only your own jobs.
+
+## Never
+
+- Run `ollama`, `docker compose up`, or a GPU `python` script on the Spark directly, or over a bare `ssh`.
+- Run verification, destructive, or kill tests on the Spark unless the user says it is time, and never while a benchmark is running.
+- `dgxq stop-all`, `pause`, `drain`, or `ack-boot` unless the user asked.
+- Restart the Docker daemon, or stop containers you did not start.
+- Print, paste, or commit credentials (`dgx_creds`, `api_keys.rtf`, `~/.config/dgxq/token`). Do not echo a credentials file to check its format.
+- Work around a refusal. If `dgxq` is missing, the daemon is unreachable (exit 69), or it is older than your flags (exit 78), stop and tell the user. Do not run the work directly.

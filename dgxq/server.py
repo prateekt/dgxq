@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__
+from . import CAPABILITIES, __version__
 from .store import TERMINAL, Store
 from . import auth, durable, ergonomics, ollama, reaper, sdnotify, webhook
 from .recovery import open_store
@@ -133,6 +133,10 @@ def validate_submission(body: dict) -> dict:
             isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in after)):
         raise ValueError("after_ids must be a list of up to 20 job ids")
     clean["after_ids"] = after or None
+    keep = body.get("keep_warm")
+    if keep is not None and (isinstance(keep, bool) or not isinstance(keep, (int, float)) or not 0 <= keep <= 86400):
+        raise ValueError("keep_warm must be between 0 and 86400 seconds")
+    clean["keep_warm"] = float(keep or 0)
     resumable = body.get("resumable", False)
     if not isinstance(resumable, bool):
         raise ValueError("resumable must be true or false")
@@ -268,7 +272,8 @@ class Handler(BaseHTTPRequestHandler):
                     "hold": store.hold(),
                     "queued": self._queued_with_eta(),
                     "recent": store.recent(5),
-                    "daemon": {"version": __version__, "host": socket.gethostname(),
+                    "daemon": {"version": __version__, "capabilities": list(CAPABILITIES),
+                               "host": socket.gethostname(),
                                "bind": self.ctx.bind, "started_at": self.ctx.started_at},
                 })
             if method == "POST" and path == "/v1/jobs":

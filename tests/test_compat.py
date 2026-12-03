@@ -1,0 +1,84 @@
+"""An older daemon silently ignores fields it does not know. The client must refuse, before queueing, any flag whose
+guarantee the daemon cannot give, and say why. Otherwise --bench on an old daemon runs as a plain GPU job and the
+number looks like a strict benchmark when it is not."""
+
+import json
+import unittest
+from unittest import mock
+
+from dgxq import CAPABILITIES, __version__, cli
+from test_ergonomics import HttpQueue
+
+OLD_DAEMON = {"daemon": {"version": "0.1.0", "host": "spark"}, "queued": [], "running_all": []}
+
+
+class OldDaemonTest(HttpQueue):
+    def run_against_old(self, *argv):
+        posted = []
+
+        def fake_api(method, path, body=None):
+            if method == "POST":
+                posted.append(path)
+                return {"id": 1, "label": "x", "state": "queued", "kind": "gpu", "priority": 0, "owner": "a@b",
+                        "project": "p", "model": None, "timed": True}
+            return OLD_DAEMON
+
+        with mock.patch.object(cli, "api", side_effect=fake_api):
+            code, out, err = self.run_cli(*argv)
+        return code, err, posted
+
+    def test_every_feature_flag_is_refused_and_nothing_is_queued(self):
+        cases = [("--bench",), ("--no-gpu",), ("--after", "1"), ("--idem", "k"), ("--lease", "30"),
+                 ("--max-wait", "30"), ("--resumable",), ("--require-input", "/x"), ("--stall-timeout", "5"),
+                 ("--model", "m", "--keep-warm", "60")]
+        for flags in cases:
+            with self.subTest(flags=flags):
+                code, err, posted = self.run_against_old("submit", *flags, "-l", "x", "--", "true")
+                self.assertEqual(code, cli.EX_CONFIG)
+                self.assertIn("does not support", err)
+                self.assertIn("0.1.0", err)
+                self.assertEqual(posted, [], "nothing may be queued")
+
+    def test_bench_refusal_explains_the_silent_downgrade(self):
+        code, err, posted = self.run_against_old("submit", "--bench", "-l", "x", "--", "true")
+        self.assertIn("no isolation and no power sampling", err)
+        self.assertIn("rollout", err)
+
+    def test_plain_jobs_still_work_on_an_old_daemon(self):
+        code, err, posted = self.run_against_old("submit", "--timed", "--model", "m", "-l", "x", "--", "true")
+        self.assertEqual(code, 0)
+        self.assertEqual(posted, ["/v1/jobs"])
+
+    def test_a_missing_endpoint_says_the_daemon_is_older(self):
+        code, _, err = self.run_cli("free")  # a real current daemon has it
+        self.assertEqual(code, 0)
+        with self.assertRaises(SystemExit) as caught:
+            cli.api("GET", "/v1/not-a-thing")
+        self.assertEqual(caught.exception.code, cli.EX_CONFIG)
+
+    def test_an_unknown_job_is_still_a_plain_not_found(self):
+        code, _, _ = self.run_cli("show", "424242")
+        self.assertEqual(code, cli.EX_NOINPUT)
+
+
+class CurrentDaemonTest(HttpQueue):
+    def test_the_daemon_advertises_its_version_and_capabilities(self):
+        status, text, _ = self.raw("GET", "/v1/status")
+        daemon = json.loads(text)["daemon"]
+        self.assertEqual(daemon["version"], __version__)
+        self.assertEqual(daemon["capabilities"], list(CAPABILITIES))
+
+    def test_flags_work_against_a_current_daemon(self):
+        code, out, _ = self.run_cli("submit", "--bench", "--idem", "k1", "-l", "x", "--", "true")
+        self.assertEqual(code, 0)
+
+    def test_every_capability_the_client_checks_is_one_the_daemon_advertises(self):
+        import argparse
+        ns = argparse.Namespace(require_input=["/x"], expect_count=1, after=["1"], idem="k", lease=1.0,
+                                max_wait=1.0, resumable=True, stall_timeout=1.0, keep_warm=1.0)
+        for kind in ("bench", "light", "gpu"):
+            self.assertLessEqual(set(cli._needs(ns, kind)), set(CAPABILITIES))
+
+
+if __name__ == "__main__":
+    unittest.main()

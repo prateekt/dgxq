@@ -307,3 +307,47 @@ class ResidueCheckTest(ResidueBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeepWarmTest(ResidueBase):
+    """--keep-warm SECONDS leaves the job's model resident for the next job on it, and only for that long."""
+
+    LOAD = (
+        "import json,os,urllib.request\n"
+        "req=urllib.request.Request(os.environ['OLLAMA_TEST_URL']+'/api/generate',"
+        " data=json.dumps({'model':'small:1b','keep_alive':-1,'prompt':''}).encode(),"
+        " headers={'Content-Type':'application/json'}, method='POST')\n"
+        "urllib.request.urlopen(req, timeout=10).read()\n")
+
+    def run_loading_job(self, **extra):
+        return self.done(self.submit([PY, "-c", self.LOAD], kind="gpu", model="small:1b", **extra))
+
+    def test_the_model_stays_after_the_job_and_a_following_gpu_job_keeps_it(self):
+        self.start()
+        first = self.run_loading_job(keep_warm=300.0)
+        self.assertEqual(first["state"], "done")
+        self.assertIn("small:1b", self.fake.resident, "the window keeps the model resident after the job")
+        self.done(self.submit(["true"], kind="gpu", label="next"))
+        self.assertIn("small:1b", self.fake.resident, "a keep-warm window survives the next job's clean slate")
+
+    def test_the_window_ends_and_the_model_is_then_unloaded(self):
+        self.start()
+        self.run_loading_job(keep_warm=300.0)
+        self.assertIn("small:1b", self.fake.resident)
+        reaper.set_keep_warm(self.store, self.fake.url, "small:1b", time.time() - 1)  # the window has passed
+        self.done(self.submit(["true"], kind="gpu", label="after"))
+        self.assertEqual(self.fake.resident, {}, "once the window has passed the next clean slate unloads it")
+
+    def test_without_it_the_model_is_unloaded_at_once(self):
+        self.start()
+        job = self.run_loading_job()
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(self.fake.resident, {})
+
+    def test_the_flag_reaches_the_job_and_is_validated(self):
+        from dgxq.server import validate_submission
+        self.assertEqual(validate_submission({"argv": ["x"], "keep_warm": 90})["keep_warm"], 90.0)
+        self.assertEqual(validate_submission({"argv": ["x"]})["keep_warm"], 0.0)
+        for bad in (-1, 90000, "soon", True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_submission({"argv": ["x"], "keep_warm": bad})

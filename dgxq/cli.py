@@ -63,6 +63,7 @@ EX_UNAVAILABLE = 69  # daemon unreachable
 EX_SOFTWARE = 70    # daemon error
 EX_TEMPFAIL = 75    # rate limited or quota reached: try again later
 EX_NOPERM = 77      # token missing, wrong, or not allowed for this action
+EX_CONFIG = 78      # the daemon is older than this client and cannot honor what was asked
 
 
 class _Transient(Exception):
@@ -86,6 +87,10 @@ def _request_once(method: str, path: str, body: dict | None) -> dict:
         exc.close()
         if exc.code in (502, 503, 504):
             raise _Transient(f"HTTP {exc.code} {detail}".strip())
+        if exc.code == 404 and not re.match(r"^/v1/jobs/\d+", path):
+            die(f"{method} {path}: the daemon at {base_url()} does not have this endpoint, so it is older than this "
+                "client (`dgxq status` shows its version). Tell the user the DGX queue needs its rollout.",
+                EX_CONFIG)
         code = {401: EX_NOPERM, 403: EX_NOPERM, 404: EX_NOINPUT, 429: EX_TEMPFAIL}.get(
             exc.code, EX_SOFTWARE if exc.code >= 500 else EX_USAGE)
         die(f"{method} {path}: HTTP {exc.code} {detail}".strip(), code)
@@ -143,6 +148,46 @@ def default_project(cwd: str) -> str:
     return os.path.basename(top or cwd) or "unknown"
 
 
+def _needs(args, kind: str) -> dict:
+    """Daemon capabilities this submission depends on, mapped to the flag that needs each."""
+    needs = {}
+    if kind == "bench":
+        needs["bench"] = "--bench"
+    elif kind == "light":
+        needs["lanes"] = "--no-gpu"
+    if args.require_input:
+        needs["inputs"] = "--require-input"
+    if args.expect_count is not None:
+        needs["inputs"] = "--expect-count"
+    if args.after:
+        needs["after"] = "--after"
+    if args.idem:
+        needs["idem"] = "--idem"
+    if args.lease or args.max_wait:
+        needs["lease"] = "--lease/--max-wait"
+    if args.resumable:
+        needs["resumable"] = "--resumable"
+    if args.stall_timeout:
+        needs["stall"] = "--stall-timeout"
+    if args.keep_warm:
+        needs["keepwarm"] = "--keep-warm"
+    return needs
+
+
+def require_capabilities(needs: dict) -> None:
+    """Refuse, before anything is queued, a flag the daemon would silently ignore."""
+    if not needs:
+        return
+    daemon = api("GET", "/v1/status")["daemon"]
+    have = set(daemon.get("capabilities") or [])
+    missing = sorted({flag for cap, flag in needs.items() if cap not in have})
+    if missing:
+        die(f"the daemon at {base_url()} is dgxq {daemon.get('version', 'unknown')} and does not support "
+            f"{', '.join(missing)}. An older daemon ignores these flags and would run the job without what they "
+            "promise (for --bench: no isolation and no power sampling, so the number would not be a valid "
+            "benchmark). Nothing was queued. Tell the user the DGX queue needs its rollout.", EX_CONFIG)
+
+
 def cmd_submit(args, wait: bool = False) -> int:
     command = list(args.command)
     if command and command[0] == "--":
@@ -159,6 +204,8 @@ def cmd_submit(args, wait: bool = False) -> int:
         die("--resumable does not apply to --bench jobs: a bench never resumes")
     if args.max_attempts is not None and not args.resumable:
         die("--max-attempts only applies with --resumable")
+    if args.keep_warm and not args.model:
+        die("--keep-warm keeps a model resident, so it needs --model")
     require_inputs = []
     for spec in args.require_input or []:
         path, sep, digest = spec.rpartition(":")
@@ -168,6 +215,7 @@ def cmd_submit(args, wait: bool = False) -> int:
             spec = os.path.abspath(spec)
         require_inputs.append(spec)
     kind = "bench" if args.bench else "light" if args.no_gpu else "gpu"
+    require_capabilities(_needs(args, kind))
     local = is_local(base_url())
     cwd = args.cwd or (os.getcwd() if local else None)
     env = {}
@@ -209,6 +257,7 @@ def cmd_submit(args, wait: bool = False) -> int:
         "expect_count": args.expect_count,
         "require_inputs": require_inputs,
         "model": args.model,
+        "keep_warm": args.keep_warm,
         "ollama_url": args.ollama_url,
     }
     job = api("POST", "/v1/jobs", body)
@@ -603,6 +652,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "`run` heartbeats while attached; a detached submit must call `dgxq heartbeat`")
         p.add_argument("--max-wait", type=float, dest="max_wait", metavar="SECONDS",
                        help="cancel the job if it is still queued after this many seconds")
+        p.add_argument("--keep-warm", type=float, dest="keep_warm", metavar="SECONDS",
+                       help="leave --model resident this long after the job ends, so the next job on it "
+                            "does not reload it (default: unload at once)")
         p.add_argument("--after", action="append", metavar="ID[,ID]",
                        help="start only after these jobs finish successfully; cancelled if one fails")
         p.add_argument("--json", action="store_true", help="print the job record as JSON instead of its id")
