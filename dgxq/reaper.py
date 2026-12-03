@@ -333,9 +333,12 @@ class Janitor(threading.Thread):
         from . import housekeeping
         self.last_housekeeping = time.time()
         report = housekeeping.run(self.store, self.home)
-        if any(v for v in report.values()):
-            self.store.add_event("info", "housekeeping", "retention removed " + ", ".join(
-                f"{v} {k.replace('_removed', '')}" for k, v in report.items() if v), report)
+        parts = [f"removed {v} {k.replace('_removed', '')}" for k, v in report.items()
+                 if v and k.endswith("_removed")]
+        if report.get("backup"):  # `backup` is the file just written, not something deleted
+            parts.append(f"backed up the database to {report['backup']}")
+        if parts:
+            self.store.add_event("info", "housekeeping", "retention: " + "; ".join(parts), report)
         return report
 
     def stop(self):
