@@ -45,12 +45,13 @@ if [ "$DRY" = 1 ]; then
 fi
 
 # 1. Refuse while a job is running, unless forced. Parsed from `dgxq status`, which old and new clients both have.
+#    A running job prints `RUNNING  #<id> ...`; an idle box prints `RUNNING  none (...)`, which is not a job.
 if [ "$FORCE" = 0 ]; then
   if ! status_out="$(ssh "$HOST" '~/.local/bin/dgxq status' 2>&1)"; then
     echo "refusing: could not read the queue on $HOST: $(printf '%s' "$status_out" | head -1). Use --force if the daemon is down." >&2
     exit 1
   fi
-  running="$(printf '%s\n' "$status_out" | grep -c '^RUNNING' || true)"
+  running="$(printf '%s\n' "$status_out" | grep -cE '^RUNNING +#[0-9]' || true)"
   if [ "${running:-0}" -ne 0 ]; then
     echo "refusing: $running job(s) running on the DGX queue. Wait for it to finish; a restart would end it." >&2
     exit 1

@@ -23,7 +23,7 @@ state="${DGXQ_STATE_DIR:-$HOME/.local/state/dgxq}"
 say() { echo "[activate] $*"; }
 refuse() { echo "[activate] refusing: $*" >&2; exit 1; }
 
-running_jobs() { "$dgxq_bin" status 2>/dev/null </dev/null | grep -c '^RUNNING' || true; }
+running_jobs() { "$dgxq_bin" status 2>/dev/null </dev/null | grep -cE '^RUNNING +#[0-9]' || true; }
 
 [ -d "$next" ] || refuse "nothing is staged at $next"
 

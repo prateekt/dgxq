@@ -5,4 +5,4 @@ if git diff --cached -U0 | grep -E '^\+' | grep -E 'gho_[A-Za-z0-9]{20,}|BEGIN [
   echo "pre-commit: a staged line looks like a secret or a 64-char hex token. Remove it or move it to a local file." >&2
   exit 1
 fi
-python3 -m unittest discover -s tests -q
+python3 tests/run_all.py

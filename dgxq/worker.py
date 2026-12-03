@@ -698,7 +698,10 @@ class Worker(threading.Thread):
                 self.terminate(proc)
                 rc = proc.poll()
                 break
-            time.sleep(0.25)
+            try:
+                proc.wait(timeout=0.25)  # returns the moment the job exits; the timeout is the watchdog tick
+            except subprocess.TimeoutExpired:
+                pass
         if stop_reason is None:
             return rc, ("done" if rc == 0 else "failed"), None
         state, reason = stop_reason
