@@ -88,7 +88,7 @@ When a job ends, by any path (done, failed, timeout, cancel, lost, daemon restar
 - **Clean slate.** A `gpu` job starts with the GPU to itself: every idle model that is not its own declared model, pinned, kept warm, or declared by a running job is unloaded first, and the result is in `metrics.clean_slate`. Set `DGXQ_CLEAN_SLATE=0` to turn it off. A `bench` does its own stricter unload in preflight. A `light` job claims no GPU, so it clears nothing.
 - **Verification.** After the reap, with nothing else running, the queue compares the box with its start. RAM that did not come back by more than `DGXQ_RESIDUAL_RAM_MB` (default 4096, after up to `DGXQ_RESIDUE_SETTLE_S` seconds for the kernel to give it back), a GPU process that no job owns, or a model that would not unload raises a `residue_left` alert event (and the webhook, if set). The details are in `metrics.reaper.residue`. A GPU process nobody can tie to a job is reported, never killed.
 
-A job cannot leave a server running on purpose. To keep a model warm, use `--keep-warm` or `dgxq pin`.
+A job cannot leave a server running on purpose. To keep a model warm, use `--keep-warm SECONDS` (with `--model`) or `dgxq pin`.
 
 ### Host safety
 
@@ -116,14 +116,28 @@ The token never goes in a repo, a rule, or chat.
 
 ## Notes
 
-- Jobs run as the daemon's user in their own process group. Cancel and timeout stop the whole group. Containers a job started are not stopped.
-- If the daemon stops or restarts, a running job dies with it and is recorded as `lost`.
+- Jobs run as the daemon's user in their own process group. Cancel and timeout stop the whole group. However a job ends, everything it started is stopped, including daemonised processes and containers (see "Nothing outlives a job").
+- If the daemon restarts, a running job keeps going and is adopted again. If the host resets, the job is recorded as `lost`, or requeued when it was submitted with `--resumable`.
 - dgxq never changes a power cap. For timed jobs it records what `nvidia-smi` reports for the power limit.
 - Anyone running Docker or Ollama directly bypasses the queue. The API executes commands, so keep it on loopback and the tailnet only.
 
 ## Agent skill and rule
 
-The canonical agent-facing text is versioned here: `agent/skills/dgx-queue/SKILL.md` (installed to `~/.cursor/skills/dgx-queue` on deploy) and `agent/rules/local-power-benchmarks.mdc` (proposed text for the plato repo's `.cursor/rules/local-power-benchmarks.mdc`; the plato repo only references it).
+Cursor agents learn the queue from two files, both versioned here and installed by `agent/install.sh`:
+
+- `agent/skills/dgx-queue/SKILL.md`: the full guide (rules, classes, every command and flag, exit codes, benchmark reporting, reliability, cleanup, troubleshooting). Installed to `~/.cursor/skills/dgx-queue/`.
+- `agent/rules/dgx-queue.mdc`: an always-applied rule that makes every agent read the skill before its first DGX action, with a short cheat sheet and the hard prohibitions. Installed to `<project>/.cursor/rules/`.
+- `agent/rules/local-power-benchmarks.mdc`: the power and benchmark reporting rule, which defers to the two above.
+- `agent/user-rules.md`: text to paste once into Cursor Settings > Rules > User Rules, for projects without the rule file. Cursor keeps user rules in Settings, so a script cannot set them.
+
+```bash
+agent/install.sh ~/Desktop/Akube/plato       # skill for this user, rule into the project
+agent/install.sh --check ~/Desktop/Akube/plato   # exit 1 if an installed copy is stale
+```
+
+Installed files are copies. Run the script again after the docs change. `tests/test_docs.py` fails if the docs mention a command or flag the CLI does not have.
+
+The client checks that the daemon supports what a job asks for. An older daemon ignores flags it does not know, which would turn `--bench` into an unisolated, unmeasured run, so the client refuses with exit 78 and queues nothing. `/v1/status` lists the daemon's `capabilities`.
 
 ## Tests
 

@@ -5,60 +5,165 @@ description: Required for any work on the DGX Spark (host spark-a75c, GB10 GPU, 
 
 # DGX work goes through dgxq
 
-Every command that uses the DGX Spark GPU or loads a model must be submitted to the shared queue `dgxq`. Never run it directly or over a bare `ssh`. This applies to every project. One job holds the GPU at a time, so concurrent agents do not corrupt each other's memory, speed, or power numbers.
+`dgxq` is the shared job queue for the DGX Spark. It is the standard, and the only, way Cursor agents use the DGX. One GPU job runs at a time, so agents do not corrupt each other's speed, memory, or power numbers, and the queue cleans up after every job.
 
-## Pick the right class
+## Hard rules
 
-Every job is one of three classes. Choose the class before you submit.
+1. Every command that uses the GPU, loads a model, or measures performance on the Spark is submitted with `dgxq run` or `dgxq submit`. Never run it directly, and never over a bare `ssh`.
+2. Never call `ollama run`, `ollama pull`, `docker run`, `docker compose up`, `nvidia-smi -pl`, or a GPU `python` script on the Spark yourself. Wrap it in `dgxq run`.
+3. A number you will report (power, runtime, RAM, tokens per second) comes from a `--bench` job. Nothing else counts as a benchmark.
+4. Cancel only your own jobs. Do not `dgxq stop-all`, `pause`, `drain`, or `ack-boot` unless the user asked for it.
+5. Do not restart the Docker daemon. Leave unrelated containers running.
+6. If `dgxq` is missing, the daemon is unreachable, or the daemon is older than your flags (exit 78), stop and tell the user. Never fall back to running the work directly, and never switch a `--bench` to `--timed` without the user's say-so.
+7. Never print, paste, or commit credentials (see Credentials).
+8. Never run verification, destructive, or kill tests on the Spark unless the user says it is time, and never while a benchmark is running.
 
-- **Strict benchmark: `--bench`.** Use it for any power, runtime, RAM, or performance measurement that a number will be reported from (`editor/spark_bench.py`, `infrastructure/privacy/measure_tokens_per_joule.py`, any PR or accuracy-timing table). A bench job runs alone. Nothing else starts while it is queued or running. Before the run it unloads other models, waits for a quiet GPU and CPU, takes baselines, and samples power to JSONL. A run that sees a foreign GPU process, a thermal throttle, or swap growth is marked `valid: false` in its metrics. It is not killed, so read the verdict before you report the number.
-- **GPU work (default).** Model loads, inference, training, evals. One at a time on the GPU.
-- **Non-GPU work: `--no-gpu`.** Model pulls, downloads, lints, unit tests, file processing that does not touch the GPU. These run alongside GPU work, up to a small cap, and never alongside a bench.
-
-`--bench` and `--no-gpu` cannot be combined. A bench job is never `--no-gpu`.
-
-## Run work
+## Quick start
 
 ```bash
-dgxq run --bench -l <label> [--priority N] [--timeout SECONDS] [--model <ollama-model>] [--expect-count N] [--require-input PATH[:SHA256]] --cwd <dir-on-spark> -- <command>
-dgxq run         -l <label> [--timed] [--priority N] [--timeout SECONDS] [--model <ollama-model>] --cwd <dir-on-spark> -- <command>
-dgxq run --no-gpu -l <label> --cwd <dir-on-spark> -- <command>
+dgxq status --brief                      # one line: free | busy | held, and how many are queued
+dgxq run --bench -l my-bench --model qwen3:8b --cwd ~/plato -- python3 editor/spark_bench.py
+dgxq run -l my-eval --cwd ~/plato -- python3 eval/run.py
+dgxq run --no-gpu -l my-tests --cwd ~/plato -- pytest -q
 ```
 
-- `dgxq run` queues the job, streams its output, and exits with the job's exit code. Use `dgxq submit` (prints the id) then `dgxq wait <id>` to detach.
-- The command always executes on the Spark, as user `prateekt`. Paths in `--cwd` and the command are Spark paths.
-- For a benchmark, pass `--require-input` for every dataset the result depends on, and `--expect-count` for the number of items the full set must have. A partial or wrong dataset then marks the bench invalid. Do not benchmark on a subset and call it the result.
-- `--allow-noisy` runs a bench even when the box is not quiet, but the result is always `valid: false`. Do not use it for a number you intend to report.
-- `--bench-wait SECONDS` sets how long a bench waits for a quiet box (default 10 minutes).
-- Read power with `dgxq show <id>`: `avg_power_w`, `max_power_w`, `avg_busy_power_w`, and the bench verdict. Report tokens per second, busy watts, and tokens per second per watt, and keep queue wait separate from run time.
-- Use `--model <name>` when a job needs an Ollama model. The job records whether it was loaded at start and unloads it afterwards if it found it unloaded.
-- Nothing outlives a job. When it ends, however it ends, dgxq stops every process it started (even daemonised ones), unloads the models it loaded, and stops containers it started or restarted. Do not launch a server from a job and expect it to stay up. To keep a model warm, use `--keep-warm` or `dgxq pin`. A `gpu` job also starts after idle models are unloaded, so it gets the GPU memory to itself. If something is left anyway, a `residue_left` alert appears in `dgxq events`.
-- Check the queue with `dgxq status`. Cancel with `dgxq cancel <id>`.
+`dgxq run` queues the job, streams its output, and exits with the job's exit code. The command executes on the Spark as user `prateekt`, so `--cwd` and every path in the command are Spark paths.
 
-## Check the box before you start
+## Pick the class
 
-- `dgxq doctor` reports GPU health, foreign GPU users, memory, swap, disk, Ollama residency, and pins. It exits 1 when the box is not ready.
-- `dgxq events` shows recent unloads, alerts, and retention actions.
-- `dgxq pin <model>` keeps a model resident for a long session. `dgxq unpin <model>` releases it. Pins are visible in `dgxq pins`. Remove your own pin when you finish.
+| Class | Flag | Use for | Runs |
+|---|---|---|---|
+| Strict benchmark | `--bench` | any reported power, runtime, RAM, or performance number | alone: nothing else starts while it is queued or running |
+| GPU work | none | model loads, inference, training, evals | one at a time on the GPU |
+| Non-GPU work | `--no-gpu` | model pulls, downloads, lints, unit tests, file processing | alongside GPU work (small cap), never alongside a bench |
+
+`--bench` and `--no-gpu` cannot be combined. If unsure whether the number will be reported, use `--bench`.
+
+A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines, and samples power to JSONL. If it sees a foreign GPU process, a thermal throttle, or swap growth, it is marked `valid: false`. It is not killed, so read the verdict before you report.
+
+## Command reference
+
+Run and watch:
+
+| Command | What it does |
+|---|---|
+| `dgxq run [flags] -- <cmd>` | queue, stream output, exit with the job's code |
+| `dgxq submit [flags] -- <cmd>` | queue and print the id (same flags as `run`; add `--json` for the record) |
+| `dgxq wait <id> [-q]` | stream a queued job's output and exit with its code |
+| `dgxq logs <id> [-f]` | print a job's output, `-f` to follow |
+| `dgxq show <id>` | full record as JSON: state, reason, metrics, power, bench verdict |
+| `dgxq artifacts <id> [--json]` | files the job left in `$DGXQ_JOB_DIR` |
+| `dgxq cancel <id>` | cancel your queued or running job |
+| `dgxq list [--state S] [--match TEXT] [-n N] [--json]` | recent and current jobs |
+| `dgxq search <text> [-n N] [--json]` | find jobs by label, command, or project |
+| `dgxq heartbeat <id>` | renew a lease (see Reliability) |
+
+Check the box:
+
+| Command | What it does |
+|---|---|
+| `dgxq status [--json] [--brief]` | the running job, the queue, recent jobs, the daemon version. `--brief` is one line and its exit code is the free/busy code |
+| `dgxq free [--json]` | is the GPU free? Exit codes below |
+| `dgxq wait-free [--timeout S] [--interval S] [-q]` | block until free (exit 0), or exit 124 on timeout |
+| `dgxq doctor [--json]` | GPU health, foreign GPU users, memory, swap, disk, Ollama residency, queue lanes, pins. Exits 1 when the box is not ready |
+| `dgxq events [--limit N] [--json]` | recent unloads, alerts (`residue_left`, `unload_failed`, `thermal_pause`, `job_lost`), adoption, retention |
+| `dgxq pins` / `pin <model>` / `unpin <model>` | keep a model resident for a long session; remove your own pin when done |
+
+Flags for `run` and `submit`:
+
+| Flag | Meaning |
+|---|---|
+| `-l, --label NAME` | short name. Always set one |
+| `--cwd DIR` | working directory on the Spark |
+| `-e, --env KEY=VALUE` | job environment variable, repeatable |
+| `--shell` | run the command through `bash -lc` |
+| `--project NAME`, `--owner NAME` | default to the git repo or directory name, and `user@host` |
+| `--priority N` | higher runs first (default 0) |
+| `--timeout S` | kill the job after S seconds (a per-lane default applies) |
+| `--stall-timeout S` | kill the job when its log is silent for S seconds |
+| `--model NAME` | Ollama model the job needs. Its loaded state is recorded and restored |
+| `--ollama-url URL` | Ollama endpoint on the Spark for `--model` (default `http://127.0.0.1:11434`) |
+| `--keep-warm S` | leave `--model` resident S seconds after the job (needs `--model`) so the next job on it does not reload it |
+| `--timed` | sample power on a non-bench job (labelled `shared`) |
+| `--bench`, `--no-gpu` | the class, above |
+| `--bench-wait S` | bench only: how long to wait for a quiet box (default 600) |
+| `--allow-noisy` | bench only: run on a noisy box. The result is always `valid: false`. Never use it for a number you will report |
+| `--require-input PATH[:SHA256]` | refuse the job unless the file exists (and matches the hash). Repeatable |
+| `--expect-count N` | bench only: `result.json` in `$DGXQ_JOB_DIR` must report N items, or the bench is invalid |
+| `--after ID[,ID]` | start only after these jobs finish successfully. It is cancelled if one fails |
+| `--idem KEY` | a retried submit returns the same job instead of a duplicate |
+| `--lease S`, `--max-wait S` | cancel if nobody heartbeats for S seconds, or if still queued after S seconds |
+| `--resumable`, `--max-attempts N` | requeue at the front if lost to a daemon restart or host reset (default 3 attempts) |
+| `--json` | print the job record as JSON |
+| `--wait` | on `submit`, stream and exit like `run` |
+
+Inside a job these are set: `DGXQ_JOB_ID`, `DGXQ_RUN_ID`, `DGXQ_LABEL`, `DGXQ_PROJECT`, `DGXQ_JOB_DIR` (write results and artifacts here), `DGXQ_ATTEMPT`.
+
+## Before you start
+
+1. `dgxq status --brief`. If it says `held`, a person has the box. Do not submit around it. Tell the user, or `dgxq wait-free`.
+2. For a benchmark, run `dgxq doctor`. Do not start if it reports a foreign GPU user or an unhealthy box without telling the user.
+3. Do not start verification on the Spark while a benchmark is running. Use `dgxq free` and wait.
+
+Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a queue job is running), 21 foreign GPU use (something outside the queue holds the GPU), 22 held, 23 unknown (`nvidia-smi` unreadable), 124 `wait-free` timed out.
+
+## Read the result
+
+- Exit code of `run`, `wait`: 0 done. A failed job returns the job's own exit code (or 1). 124 timed out, 125 lost (daemon restart or host reset), 130 cancelled.
+- Client codes: 2 usage, 66 no such job, 69 daemon unreachable, 70 daemon error, 75 rate limited or over quota, 77 token missing or not allowed, 78 daemon older than this client.
+- `dgxq show <id>`: read `state`, `reason`, and `metrics`. For a bench, read `valid` and the reasons before reporting. Power fields: `avg_power_w`, `max_power_w`, `avg_busy_power_w`.
+- Report, with every local benchmark: tokens per second, busy watts, and tokens per second per watt. Keep queue wait separate from run time. For a 122B model, record stack up unloaded, model resident idle, and the decode.
+- For a benchmark, pass `--require-input` for every dataset and `--expect-count` for the size of the full set. Never report a subset as the result.
+
+## Reliability for long or unattended work
+
+- `--idem <key>` on a submit that may be retried, so a network blip never queues it twice. Use a stable key such as the label plus the git sha.
+- `--lease 120` on a detached `submit`: the job is cancelled if nobody runs `dgxq heartbeat <id>` for 120 seconds. `run` heartbeats for you while attached.
+- `--max-wait 3600` so a job does not sit in the queue forever and then start long after you stopped caring.
+- `--resumable` only if the job checkpoints itself and reads `$DGXQ_ATTEMPT` to resume.
+- `--after <id>` to chain: build, then benchmark, then evaluate. Do not poll and resubmit.
+- The client retries transient network errors itself (`DGXQ_RETRIES` to tune it).
+
+## Cleanup is the queue's job, but do not rely on luck
+
+When a job ends, however it ends, dgxq stops every process the job started (even daemonised ones that left the process group), unloads the models the job loaded, stops containers it started or restarted, then verifies RAM, GPU processes, and models. Anything left raises a `residue_left` alert in `dgxq events`. A `gpu` job starts only after idle models are unloaded, so it gets the GPU memory to itself.
+
+So:
+- A job cannot leave a server running on purpose. Do not start a daemon from a job and expect it to stay.
+- To keep a model warm for the next job, use `--keep-warm S` on the job, or `dgxq pin <model>` for a long session. Unpin your own pins when done.
+- Restore the model to unloaded if the run found it unloaded. Stop privacy containers only when your run started them.
+
+## Etiquette
+
+- Always set `-l`. Use `--priority` sparingly. Interactive work for the user can be higher than background evals.
+- A person can `dgxq hold --for 2h --reason "demo"`. While held, nothing new starts and your submits are kept. You do not release someone else's hold. If the user asks you to take the box, use `dgxq hold --for <duration> --reason <why>` and `dgxq hold --release` when finished.
+- Be gentle with `pin`. A pinned model uses RAM that other jobs need.
+- GB10 has no system power rail and refuses `nvidia-smi -pl`. dgxq never changes a power cap, and neither should you. Record the refusal if it appears.
+
+## Troubleshooting
+
+| Symptom | Likely cause and what to do |
+|---|---|
+| exit 78, "does not support --bench" (or similar) | the deployed daemon is older than the client and would ignore the flag. Nothing was queued. Tell the user the queue needs its rollout. Ask before substituting `--timed`, which is not an isolated benchmark, and if the user agrees label the result shared and not a valid benchmark |
+| exit 69 | daemon unreachable. Check tailnet, then `ssh dgx-spark systemctl --user status dgxq`. Tell the user. Do not run directly |
+| exit 77 | token missing or not allowed. See Credentials. Do not print it |
+| exit 75 | rate limited or over quota. Wait and retry, or cancel your own queued jobs |
+| job stays `queued` | `dgxq status` shows why: held, paused or draining, a bench ahead, thermal guard, or a crash-loop quarantine (needs the user: `ack-boot`) |
+| bench `valid: false` | read the reasons in `dgxq show`. Fix the cause (foreign GPU user, throttle, swap) and rerun. Do not report it |
+| `residue_left` alert | `dgxq events`. Report it to the user with the job id |
+| job `lost` (125) | daemon restart or host reset. Resubmit, or use `--resumable` for long jobs |
+| job fails in seconds | setup failure: check `dgxq logs <id>` for cwd, venv, or binary problems |
 
 ## Where dgxq is
 
-- Mac: `~/.local/bin/dgxq` (configured for `http://spark-a75c.tailac2de5.ts.net:7878` over the tailnet).
+- Mac: `~/.local/bin/dgxq`, configured for `http://spark-a75c.tailac2de5.ts.net:7878` over the tailnet.
 - Spark (`ssh dgx-spark`): `~/.local/bin/dgxq`, using the loopback address. Use the full path, because `PATH` may not include it over ssh.
-- Source: `~/Desktop/cursor_proj/dgxq` on the Mac, `~/dgxq` on the Spark. Service: `systemctl --user status dgxq` on the Spark.
-- If `dgxq` is missing or the daemon is unreachable, stop and tell the user. Do not run GPU work directly.
+- Source: `~/Desktop/cursor_proj/dgxq` on the Mac, `~/dgxq` on the Spark. Service: `systemctl --user status dgxq` on the Spark. Full documentation: that repo's `README.md`.
+- The first line of `dgxq status` shows the daemon version. Features need daemon 0.2 or newer, and the client checks this for you (exit 78).
 
 ## Credentials
 
 - DGX credentials file: `/Users/tandonp/Desktop/cursor_proj/dgx_creds`
 - API keys file: `/Users/tandonp/Desktop/cursor_proj/api_keys.rtf`
-- The queue client token is `~/.config/dgxq/token`.
+- The queue client token is `~/.config/dgxq/token` (or `DGXQ_TOKEN`), with the daemon address in `~/.config/dgxq/url` (or `DGXQ_URL`).
 - Read these only when a command needs them. Never print them, paste them into chat, or copy them into code, rules, plans, or commits. Do not echo a file's contents to check its format.
-
-## Rules that still apply
-
-- Do not restart the Docker daemon. Leave unrelated containers running.
-- Stop privacy containers only when this run started them.
-- GB10 has no system power rail and refuses `nvidia-smi -pl`. dgxq never changes a power cap, and neither should you. Record the refusal if it appears.
-- Restore the model to unloaded if the run found it unloaded.
-- The queue only covers cooperating agents. Do not bypass it with direct `docker`, `ollama`, or `python` GPU commands.
