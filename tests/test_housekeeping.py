@@ -137,6 +137,16 @@ class HousekeepingTest(QueueBase):
         self.assertIsNone(janitor.housekeep())  # not again within the interval
         self.assertIn("housekeeping", [e["kind"] for e in self.store.events()])
 
+    def test_the_event_says_a_backup_was_made_and_never_that_one_was_removed(self):
+        home = Path(self.box.home)
+        janitor = Janitor(self.store, home=home, housekeeping_s=3600)
+        report = janitor.housekeep(force=True)
+        self.assertTrue(report["backup"])
+        message = next(e["message"] for e in self.store.events() if e["kind"] == "housekeeping")
+        self.assertIn(f"backed up the database to {report['backup']}", message)
+        self.assertNotIn(f"removed {report['backup']}", message)
+        self.assertTrue((home / "backups" / report["backup"]).exists(), "the backup it names is on disk")
+
 
 class DoctorTest(QueueBase):
     def setUp(self):
