@@ -5,6 +5,7 @@ Every scenario runs the real worker against the fake nvidia-smi, fake docker and
 
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -104,6 +105,8 @@ class BenchTest(BenchBase):
         bench = job["metrics"]["bench"]
         self.assertFalse(bench["valid"])
         self.assertGreater(bench["quiet"]["waited_s"], 0.5)  # it waited for the box before giving up
+        # A refused run was not "allowed by --allow-noisy"; saying so would mislead.
+        self.assertFalse(any("allow-noisy" in r for r in bench["invalid_reasons"]), bench["invalid_reasons"])
 
     def test_ollama_gpu_process_is_not_an_intruder(self):
         self.set_apps([[77, "ollama_runner", 9000]])
@@ -120,6 +123,7 @@ class BenchTest(BenchBase):
         bench = job["metrics"]["bench"]
         self.assertFalse(bench["valid"])
         self.assertTrue(any("not quiet" in r for r in bench["invalid_reasons"]))
+        self.assertTrue(any("allowed by --allow-noisy" in r for r in bench["invalid_reasons"]))
 
     def test_intruder_during_run_marks_contaminated_without_killing_the_job(self):
         self.box.set_env({"DGXQ_BENCH_SAMPLE_S": "0.2"})
@@ -237,6 +241,33 @@ class BenchUnitTest(unittest.TestCase):
                 mock.patch.object(sysinfo, "compute_apps", return_value=None):
             offenders = benchmod.quiet_check()
         self.assertTrue(any("unreadable" in o for o in offenders))
+
+    def _rows(self, *specs):
+        return [{"name": n, "image": img, "project": p, "running": True} for n, img, p in specs]
+
+    def test_other_stack_is_one_offender_per_compose_project(self):
+        rows = self._rows(*[(f"plato-privacy-svc{i}-1", "svc", "plato-privacy") for i in range(15)],
+                          ("lone", "redis", None))
+        with mock.patch.object(benchmod.docker, "running_ids", return_value=["x"]), \
+                mock.patch.object(benchmod.docker, "inspect", return_value=rows):
+            found = benchmod.other_stacks()
+        self.assertEqual(found, ["other stack running: compose project plato-privacy (15 containers)",
+                                 "other stack running: container lone (no compose project)"])
+
+    def test_single_container_project_is_singular_and_ollama_is_not_a_stack(self):
+        rows = self._rows(("a-1", "svc", "solo"), ("ollama", "ollama/ollama", None))
+        with mock.patch.object(benchmod.docker, "running_ids", return_value=["x"]), \
+                mock.patch.object(benchmod.docker, "inspect", return_value=rows):
+            self.assertEqual(benchmod.other_stacks(),
+                             ["other stack running: compose project solo (1 container)"])
+
+    def test_allowed_project_is_not_an_offender(self):
+        rows = self._rows(("a-1", "svc", "plato-privacy"), ("b-1", "svc", "other"))
+        with mock.patch.dict(os.environ, {"DGXQ_BENCH_ALLOW_PROJECTS": "plato-privacy"}), \
+                mock.patch.object(benchmod.docker, "running_ids", return_value=["x"]), \
+                mock.patch.object(benchmod.docker, "inspect", return_value=rows):
+            self.assertEqual(benchmod.other_stacks(),
+                             ["other stack running: compose project other (1 container)"])
 
     def test_validation_rules_for_bench_options(self):
         with self.assertRaises(ValueError):

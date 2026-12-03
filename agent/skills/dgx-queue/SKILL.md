@@ -87,7 +87,7 @@ Flags for `run` and `submit`:
 | `--timed` | sample power on a non-bench job (labelled `shared`) |
 | `--bench`, `--no-gpu` | the class, above |
 | `--bench-wait S` | bench only: how long to wait for a quiet box (default 600) |
-| `--allow-noisy` | bench only: run on a noisy box. The result is always `valid: false`. Never use it for a number you will report |
+| `--allow-noisy` | bench only: run on a noisy box. The result is always `valid: false`. Never use it for a number you will report. It still waits the full `--bench-wait` for quiet first, so pair it with `--bench-wait 0` (or a few seconds) when the offender is permanent, such as another compose stack |
 | `--require-input PATH[:SHA256]` | refuse the job unless the file exists (and matches the hash). Repeatable |
 | `--expect-count N` | bench only: `result.json` in `$DGXQ_JOB_DIR` must report N items, or the bench is invalid |
 | `--after ID[,ID]` | start only after these jobs finish successfully. It is cancelled if one fails |

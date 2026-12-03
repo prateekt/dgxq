@@ -99,7 +99,8 @@ def other_stacks() -> list[str]:
         rows = docker.inspect(docker.running_ids() or [])
     except Exception:  # listing is a check; an unreadable docker reports nothing rather than failing a bench
         return []
-    found = []
+    by_project: dict[str, list[str]] = {}
+    loose = []
     for row in rows:
         if not row.get("running") or is_ollama(row.get("image", "")) or is_ollama(row.get("name", "")):
             continue
@@ -108,7 +109,17 @@ def other_stacks() -> list[str]:
             continue
         if not project and row.get("name") in allowed:
             continue
-        found.append(f"other stack running: {row.get('name')} (compose project {project or 'none'})")
+        if project:
+            by_project.setdefault(project, []).append(row.get("name"))
+        else:
+            loose.append(row.get("name"))
+    # One line per compose project: a 15 container stack is one offender, not fifteen.
+    found = []
+    for project, names in by_project.items():
+        count = f"{len(names)} container{'s' if len(names) != 1 else ''}"
+        found.append(f"other stack running: compose project {project} ({count})")
+    for name in loose:
+        found.append(f"other stack running: container {name} (no compose project)")
     return found
 
 
@@ -413,7 +424,9 @@ class BenchRun:
         for item in self.recorder.contamination:
             invalid.append(f"{item['kind']}: {item['detail']}")
         if self.quiet_offenders:
-            invalid.append("box not quiet at start (allowed by --allow-noisy): " + "; ".join(self.quiet_offenders))
+            # Only a run that went ahead despite the offenders was "allowed"; a refused run just failed.
+            allowed = " (allowed by --allow-noisy)" if self.job.get("allow_noisy") else ""
+            invalid.append(f"box not quiet at start{allowed}: " + "; ".join(self.quiet_offenders))
         expect = self.job.get("expect_count")
         observed = self._result_count()
         if expect is not None and observed != expect:
