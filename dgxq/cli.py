@@ -324,6 +324,25 @@ def cmd_pins(args) -> int:
     return 0
 
 
+def cmd_control(args) -> int:
+    result = api("POST", "/v1/control", {"action": args.action})
+    state = result["control"]
+    print(f"queue {state}" + (" (running jobs finish; nothing new starts)" if state == "draining" else ""))
+    if args.action == "drain" and args.wait:
+        deadline = time.time() + args.timeout
+        while time.time() < deadline:
+            status = api("GET", "/v1/status")
+            running = status.get("running_all") or []
+            if not running:
+                print("drained: the box is empty")
+                return 0
+            print(f"waiting: {len(running)} running ({', '.join(str(j['id']) for j in running)})")
+            time.sleep(min(10.0, max(1.0, deadline - time.time())))
+        print("timed out waiting for the box to drain", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_ack_boot(args) -> int:
     result = api("POST", "/v1/boot/ack", {})
     print("quarantine cleared" if result["cleared"] else "no quarantine was active")
@@ -428,6 +447,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("pins", help="list pinned models")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_pins)
+
+    for action, text in (("pause", "stop starting new jobs; running jobs continue"),
+                         ("drain", "stop starting new jobs, finish what runs (use --wait before a deploy)"),
+                         ("resume", "start new jobs again")):
+        p = sub.add_parser(action, help=text)
+        p.set_defaults(func=cmd_control, action=action)
+        if action == "drain":
+            p.add_argument("--wait", action="store_true", help="block until nothing is running")
+            p.add_argument("--timeout", type=float, default=3600.0, help="seconds to wait with --wait (default 3600)")
 
     p = sub.add_parser("ack-boot", help="clear a crash-loop quarantine after checking the host by hand")
     p.set_defaults(func=cmd_ack_boot)

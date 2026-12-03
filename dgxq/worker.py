@@ -162,6 +162,7 @@ class Worker(threading.Thread):
         self.thermal = ThermalGuard(store, self.log_dir.parent / "telemetry" / "thermal.jsonl")
         self.boot = BootGuard(store)
         self.boot_report: dict = {}
+        self.inherited = False
         self.light_cap = max(1, int(_env_float("DGXQ_LIGHT_CONCURRENCY", 2)))
         self.lock = threading.Lock()
         self.active: dict[int, str] = {}  # job_id -> kind, for every job whose thread is alive
@@ -242,6 +243,8 @@ class Worker(threading.Thread):
     def schedule(self) -> list[int]:
         """Start every queued job the lanes allow, in queue order. Returns the ids started."""
         started = []
+        if self.store.control_state() != "open":
+            return started  # paused or draining: running jobs keep going, nothing new starts
         boot_quarantined = self.boot.quarantine() is not None
         with self.lock:
             busy = dict(self.active)
@@ -298,9 +301,19 @@ class Worker(threading.Thread):
 
     # -- main loop ----------------------------------------------------
 
+    def inherit_from(self, old: "Worker") -> None:
+        """Take over a worker whose thread died. Its job threads are still running and still own their jobs, so this
+        worker shares their bookkeeping (and lock) and does not reconcile them as stale."""
+        self.lock = old.lock
+        self.active = old.active
+        self.threads = old.threads
+        self.thermal = old.thermal
+        self.inherited = True
+
     def run(self) -> None:
         self.boot_report = self.boot.start()
-        self.reconcile()
+        if not self.inherited:
+            self.reconcile()
         while not self.stopping.is_set():
             self.last_tick = time.monotonic()
             try:
