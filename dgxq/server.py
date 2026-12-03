@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .store import TERMINAL, Store
+from . import ollama, reaper
 from .reaper import Janitor
 from .worker import Worker, log
 
@@ -45,11 +46,13 @@ def load_or_create_token() -> str:
 
 
 class Context:
-    def __init__(self, store: Store, worker: Worker, token: str, bind: list[str]):
+    def __init__(self, store: Store, worker: Worker, token: str, bind: list[str], janitor=None, home=None):
         self.store = store
         self.worker = worker
         self.token = token
         self.bind = bind
+        self.janitor = janitor
+        self.home = home
         self.started_at = time.time()
 
 
@@ -175,6 +178,31 @@ class Handler(BaseHTTPRequestHandler):
                 job_id = store.submit(**validate_submission(self.read_json()))
                 self.ctx.worker.wake.set()
                 return self.send_json(201, store.get(job_id))
+            if method == "GET" and path == "/v1/doctor":
+                from . import doctor
+                return self.send_json(200, doctor.report(store, self.ctx.home or home_dir(),
+                                                         worker=self.ctx.worker, janitor=self.ctx.janitor))
+            if method == "GET" and path == "/v1/events":
+                limit = int(query.get("limit", ["50"])[0])
+                since = float(query.get("since", ["0"])[0])
+                return self.send_json(200, {"events": store.events(since=since, limit=limit)})
+            if method == "GET" and path == "/v1/pins":
+                return self.send_json(200, {"pins": [{"url": u, "model": m} for u, m in reaper.pins(store)]})
+            if method == "POST" and path == "/v1/pins":
+                body = self.read_json()
+                model = body.get("model")
+                if not isinstance(model, str) or not model:
+                    raise ValueError("model must be a non-empty string")
+                url = body.get("url") or (ollama.endpoints() or [None])[0]
+                if not url or not isinstance(url, str):
+                    raise ValueError("no Ollama endpoint configured (set DGXQ_OLLAMA_URLS or pass url)")
+                if body.get("action") == "unpin":
+                    reaper.unpin(store, url, model)
+                elif body.get("action") in (None, "pin"):
+                    reaper.pin(store, url, model)
+                else:
+                    raise ValueError("action must be pin or unpin")
+                return self.send_json(200, {"url": url, "model": model, "pinned": body.get("action") != "unpin"})
             if method == "GET" and path == "/v1/jobs":
                 limit = int(query.get("limit", ["20"])[0])
                 project = query.get("project", [None])[0]
@@ -237,9 +265,9 @@ def start_listener(addr: str, port: int, ctx: Context) -> None:
 def serve(bind: list[str], port: int) -> None:
     home = home_dir()
     store = Store(home / "queue.db")
-    janitor = Janitor(store)
+    janitor = Janitor(store, home=home)
     worker = Worker(store, home / "logs", janitor=janitor)
-    ctx = Context(store, worker, load_or_create_token(), bind)
+    ctx = Context(store, worker, load_or_create_token(), bind, janitor=janitor, home=home)
     janitor.start()
     worker.start()
     for addr in bind:

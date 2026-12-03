@@ -17,6 +17,36 @@ Options: `--priority N` (higher first), `--timeout SECONDS`, `--timed` (nvidia-s
 
 Queue wait and run time are reported separately on every job.
 
+### Lanes
+
+- `gpu` (default): one job at a time on the GPU.
+- `--no-gpu`: CPU or network work (model pulls, lints, downloads). Runs in the `light` lane, up to `DGXQ_LIGHT_CONCURRENCY` (default 2) at once, and may overlap a GPU job.
+- `--bench`: a strict benchmark. Nothing else runs while it is queued or running. Before the run it unloads other models, waits for a quiet GPU and a quiet CPU, then takes baselines (unloaded, then warm plus resident). Power, runtime, RAM and performance are sampled to JSONL. A run that sees a foreign GPU process, a thermal throttle or swap growth is marked invalid in `metrics.bench` rather than killed. Options: `--allow-noisy`, `--bench-wait SECONDS`, `--expect-count N`, `--require-input PATH[:SHA256]` (repeatable).
+
+`dgxq status` shows every running lane.
+
+### Operator commands
+
+```bash
+dgxq doctor            # GPU health, foreign GPU users, memory, swap, disk, Ollama residency, pins; exit 1 if not ready
+dgxq events            # recent unloads, alerts, adoption and retention
+dgxq pin MODEL         # keep MODEL resident: the janitor will not unload it (--url for another endpoint)
+dgxq unpin MODEL
+dgxq pins
+```
+
+`doctor`, `events`, `pins` and `status` take `--json`. `show` always prints JSON.
+
+### Cleanup and retention
+
+- The janitor unloads an Ollama model that a job left resident, after `DGXQ_JANITOR_GRACE_S`, and only when no job is running. Pinned and keep-warm models are never unloaded.
+- A job's reaper also stops containers it created, and defers anything another running job may own.
+- Retention runs from the janitor every `DGXQ_HOUSEKEEPING_S` (default 3600). Logs and job directories of finished jobs older than `DGXQ_LOG_RETENTION_DAYS` (default 14) are removed. Finished job rows and events older than `DGXQ_DB_RETENTION_DAYS` (default 90) are removed. Queued and running jobs are never removed.
+
+### Fairness
+
+Queue order is: jobs marked `front` first; then priority, which rises by one level for every `DGXQ_AGING_S` seconds a job waits; then owner round-robin, where the owner with fewer starts in the last 24 hours goes first; then submission order.
+
 ## Setup
 
 On the Spark: `deploy/install.sh` (systemd user service, no sudo; needs `Linger=yes`). The daemon listens on 127.0.0.1 and the tailnet address, port 7878, and keeps state in `~/.local/state/dgxq`.
@@ -37,4 +67,4 @@ The token never goes in a repo, a rule, or chat.
 
 ## Tests
 
-`python3 -m unittest discover -s tests`
+`python3 -m unittest discover -s tests` runs the unit, integration, bench, lane, resilience, cleanup and housekeeping tests against a sandbox (fake `/proc`, `/sys`, `nvidia-smi`, `docker`, and an in-process Ollama). Nothing touches a real GPU or a real Ollama.

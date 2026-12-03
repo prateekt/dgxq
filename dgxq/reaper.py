@@ -133,10 +133,14 @@ def reap(store, job, snap, now=None) -> dict:
 class Janitor(threading.Thread):
     """Unloads idle models on a timer. Pauses while a bench runs, because a bench owns the box."""
 
-    def __init__(self, store, interval=None):
+    def __init__(self, store, interval=None, home=None, housekeeping_s=None):
         super().__init__(daemon=True, name="dgxq-janitor")
         self.store = store
         self.interval = interval if interval is not None else interval_s()
+        self.home = home
+        self.housekeeping_s = housekeeping_s if housekeeping_s is not None else float(
+            os.environ.get("DGXQ_HOUSEKEEPING_S", "3600"))
+        self.last_housekeeping = 0.0
         self.idle_since: dict = {}
         self.stopping = threading.Event()
         self.last_error = None
@@ -145,11 +149,26 @@ class Janitor(threading.Thread):
         while not self.stopping.is_set():
             try:
                 self.sweep()
+                self.housekeep()
                 self.last_error = None
             except Exception as exc:  # the janitor must never die quietly
                 self.last_error = repr(exc)
                 self.store.add_event("alert", "janitor_error", f"janitor sweep failed: {exc!r}")
             self.stopping.wait(self.interval)
+
+    def housekeep(self, force=False) -> dict | None:
+        """Retention, at most once per housekeeping interval. Only when a home directory is known."""
+        if self.home is None:
+            return None
+        if not force and time.time() - self.last_housekeeping < self.housekeeping_s:
+            return None
+        from . import housekeeping
+        self.last_housekeeping = time.time()
+        report = housekeeping.run(self.store, self.home)
+        if any(v for v in report.values()):
+            self.store.add_event("info", "housekeeping", "retention removed " + ", ".join(
+                f"{v} {k.replace('_removed', '')}" for k, v in report.items() if v), report)
+        return report
 
     def stop(self):
         self.stopping.set()

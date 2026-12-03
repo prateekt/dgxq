@@ -12,6 +12,9 @@ import threading
 import time
 from pathlib import Path
 
+from . import fairness
+
+DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
 SCHEMA_VERSION = 4
 
@@ -269,10 +272,13 @@ class Store:
         }
 
     def queued(self):
+        """Queued jobs in start order: front, priority with aging, owner round-robin (see fairness.py)."""
+        now = self.clock()
         with self._lock:
-            rows = self._db.execute(
-                "SELECT * FROM jobs WHERE state='queued' ORDER BY front DESC, priority DESC, id ASC").fetchall()
+            rows = self._db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id").fetchall()
             jobs = [self.view(r) for r in rows]
+            starts = self.starts_by_owner(now - DAY_S)
+        jobs = fairness.order(jobs, now, starts)
         for position, job in enumerate(jobs, start=1):
             job["position"] = position
         return jobs
@@ -313,6 +319,20 @@ class Store:
                 "SELECT * FROM jobs WHERE owner IS ? AND idem_key=? AND queued_at>=? ORDER BY id DESC LIMIT 1",
                 (owner, key, since_ts)).fetchone()
             return self.view(row)
+
+    def prune(self, before_ts: float, events_before_ts: float | None = None) -> dict:
+        """Delete finished jobs and old events. Running and queued jobs are never touched."""
+        marks = ",".join("?" for _ in TERMINAL)
+        with self._lock:
+            jobs = self._db.execute(
+                f"DELETE FROM jobs WHERE state IN ({marks}) AND COALESCE(ended_at, queued_at) < ?",
+                [*TERMINAL, before_ts]).rowcount
+            events = self._db.execute(
+                "DELETE FROM events WHERE ts < ?", (events_before_ts if events_before_ts is not None
+                                                    else before_ts,)).rowcount
+            holds = self._db.execute("DELETE FROM holds WHERE released=1 AND until < ?",
+                                     (before_ts,)).rowcount
+        return {"jobs": jobs, "events": events, "holds": holds}
 
     def starts_by_owner(self, since_ts) -> dict:
         with self._lock:
