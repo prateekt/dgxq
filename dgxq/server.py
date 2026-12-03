@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .store import TERMINAL, Store
-from . import ollama, reaper, sdnotify
+from . import auth, durable, ollama, reaper, sdnotify
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -55,6 +55,16 @@ class Context:
         self.janitor = janitor
         self.home = home
         self.started_at = time.time()
+
+
+IDEM_WINDOW_S = 24 * 3600.0
+
+
+def _env(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
 
 
 def validate_submission(body: dict) -> dict:
@@ -107,6 +117,17 @@ def validate_submission(body: dict) -> dict:
     if stall is not None and (isinstance(stall, bool) or not isinstance(stall, (int, float)) or stall <= 0):
         raise ValueError("stall_timeout must be a positive number of seconds")
     clean["stall_timeout"] = stall
+    idem = body.get("idem_key")
+    if idem is not None and (not isinstance(idem, str) or not idem or len(idem) > 128):
+        raise ValueError("idem_key must be a non-empty string of at most 128 characters")
+    clean["idem_key"] = idem
+    for key, low in (("lease_s", "lease_s must be a positive number of seconds"),
+                     ("max_wait", "max_wait must be a positive number of seconds")):
+        value = body.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0):
+            raise ValueError(low)
+        clean[key] = value
+    clean["lease_s"] = clean["lease_s"] or 0
     resumable = body.get("resumable", False)
     if not isinstance(resumable, bool):
         raise ValueError("resumable must be true or false")
@@ -140,18 +161,60 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # keep the journal quiet
         pass
 
-    def send_json(self, code: int, payload) -> None:
+    def send_json(self, code: int, payload, headers: dict | None = None) -> None:
         body = json.dumps(payload).encode()
+        if getattr(self, "_method", "GET") != "GET" and self.ctx.home is not None:
+            # Written before the reply, so a client that has its answer can rely on the audit line being there.
+            who, _admin = self.who()
+            durable.append_jsonl(Path(self.ctx.home) / "audit.jsonl", {
+                "ts": time.time(), "who": who, "method": self._method, "path": self.path, "status": code})
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
     def authorized(self) -> bool:
         header = self.headers.get("Authorization", "")
         supplied = header[7:] if header.startswith("Bearer ") else ""
-        return hmac.compare_digest(supplied.encode(), self.ctx.token.encode())
+        if hmac.compare_digest(supplied.encode(), self.ctx.token.encode()):
+            self._who = ("admin", True)
+            return True
+        name = auth.identify(self.ctx.home, supplied)
+        if name:
+            self._who = (name, False)
+            return True
+        return False
+
+    def who(self) -> tuple[str, bool]:
+        return self._who or ("unauthenticated", False)
+
+    def submit_job(self, body: dict) -> None:
+        """Idempotent, quota- and rate-limited submission. The same idem_key from the same owner returns the job it
+        already made, so a retried request cannot queue a duplicate."""
+        store = self.ctx.store
+        owner = body.get("owner")
+        now = store.clock()
+        key = body.get("idem_key")
+        if key:
+            prior = store.find_idem(owner, key, now - IDEM_WINDOW_S)
+            if prior:
+                return self.send_json(200, {**prior, "replayed": True})
+        quota = int(_env("DGXQ_MAX_QUEUED_PER_OWNER", 50))
+        queued = store.count_queued_by_owner(owner)
+        if queued >= quota:
+            return self.send_json(429, {"error": f"owner {owner or 'anon'} has {queued} queued jobs; quota is {quota}"},
+                                  headers={"Retry-After": "60"})
+        rate = int(_env("DGXQ_MAX_SUBMITS_PER_MIN", 60))
+        recent = store.submits_since(owner, now - 60)
+        if recent >= rate:
+            return self.send_json(429, {"error": f"owner {owner or 'anon'} submitted {recent} jobs in the last "
+                                                 f"minute; limit is {rate}"}, headers={"Retry-After": "60"})
+        job_id = store.submit(**body)
+        self.ctx.worker.wake.set()
+        return self.send_json(201, store.get(job_id))
 
     def read_json(self) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
@@ -169,6 +232,8 @@ class Handler(BaseHTTPRequestHandler):
         self.route("POST")
 
     def route(self, method: str) -> None:
+        self._method = method
+        self._who = None
         url = urlparse(self.path)
         path = url.path.rstrip("/") or "/"
         query = parse_qs(url.query)
@@ -196,9 +261,26 @@ class Handler(BaseHTTPRequestHandler):
                                "bind": self.ctx.bind, "started_at": self.ctx.started_at},
                 })
             if method == "POST" and path == "/v1/jobs":
-                job_id = store.submit(**validate_submission(self.read_json()))
-                self.ctx.worker.wake.set()
-                return self.send_json(201, store.get(job_id))
+                body = self.read_json()
+                name, admin = self.who()
+                if not admin:
+                    body["owner"] = name  # an owner token cannot submit as someone else
+                return self.submit_job(validate_submission(body))
+            if path == "/v1/owners":
+                _, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "owner management needs the admin token"})
+                if method == "GET":
+                    return self.send_json(200, {"owners": auth.public(self.ctx.home)})
+                if method == "POST":
+                    body = self.read_json()
+                    if body.get("action") == "revoke":
+                        revoked = auth.revoke(self.ctx.home, str(body.get("name", "")))
+                        return self.send_json(200, {"name": body.get("name"), "revoked": revoked})
+                    token = auth.create(self.ctx.home, str(body.get("name", "")))
+                    store.add_event("info", "owner_added", f"owner token created for {body.get('name')}")
+                    return self.send_json(201, {"name": body.get("name"), "token": token,
+                                                "note": "shown once; store it where the owner keeps its secrets"})
             if method == "POST" and path == "/v1/control":
                 action = self.read_json().get("action")
                 target = {"pause": "paused", "drain": "draining", "resume": "open"}.get(action)
@@ -236,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
                 limit = int(query.get("limit", ["20"])[0])
                 project = query.get("project", [None])[0]
                 return self.send_json(200, {"jobs": store.recent(limit, project)})
-            match = re.fullmatch(r"/v1/jobs/(\d+)(/logs|/cancel)?", path)
+            match = re.fullmatch(r"/v1/jobs/(\d+)(/logs|/cancel|/heartbeat)?", path)
             if match:
                 job_id = int(match.group(1))
                 job = store.get(job_id)
@@ -246,10 +328,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, job)
                 if match.group(2) == "/logs" and method == "GET":
                     return self.send_logs(job, int(query.get("offset", ["0"])[0]))
+                name, admin = self.who()
                 if match.group(2) == "/cancel" and method == "POST":
-                    state = store.request_cancel(job_id)
+                    try:
+                        state = store.request_cancel(job_id, owner=None if admin else name)
+                    except PermissionError as exc:
+                        return self.send_json(403, {"error": str(exc)})
                     self.ctx.worker.wake.set()
                     return self.send_json(200, {"id": job_id, "state": state})
+                if match.group(2) == "/heartbeat" and method == "POST":
+                    if not admin and job.get("owner") not in (None, name):
+                        return self.send_json(403, {"error": f"job {job_id} belongs to {job.get('owner')}"})
+                    store.heartbeat(job_id)
+                    return self.send_json(200, {"id": job_id, "heartbeat_at": store.get(job_id)["heartbeat_at"]})
             return self.send_json(404, {"error": "not found"})
         except (ValueError, json.JSONDecodeError) as exc:
             return self.send_json(400, {"error": str(exc)})

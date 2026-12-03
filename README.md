@@ -50,6 +50,15 @@ dgxq ack-boot           # clear a crash-loop quarantine after checking the host 
 - `/healthz` reports `worker_alive`, `last_tick_age_s` and the queue control state, and returns 503 when the worker is not ticking. The systemd unit uses `Type=notify` and `WatchdogSec=120`, so systemd restarts a daemon that stops reporting.
 - The database is backed up once a day to `backups/` (newest `DGXQ_BACKUP_KEEP`, default 7). If `queue.db` fails its integrity check at start, it is moved aside and the newest backup is restored, with an event recording what happened.
 
+### Agents and owners
+
+- `--idem KEY`: a retried submit with the same key (same owner, within 24 hours) returns the job it already made. Use it for any submit that might be retried.
+- `--lease SECONDS`: the client lease. `dgxq run --lease 300` heartbeats while attached, so if the agent dies the job is cancelled, queued or running. A detached `submit --lease` must call `dgxq heartbeat ID` or it is dropped.
+- `--max-wait SECONDS`: cancel the job if it is still queued after this long.
+- Quota and rate: `DGXQ_MAX_QUEUED_PER_OWNER` (default 50) and `DGXQ_MAX_SUBMITS_PER_MIN` (default 60). Over the limit, the API answers 429 with `Retry-After`.
+- Owner tokens: `dgxq owner add NAME` prints a token once. Hand it to that owner as `DGXQ_TOKEN`. It can submit (always as NAME), heartbeat and cancel only its own jobs. `dgxq owner list` and `dgxq owner revoke NAME` manage them. Only the admin token manages owners.
+- Every change (any non-GET request) is appended to `audit.jsonl` with who, what, and the outcome.
+
 ### Cleanup and retention
 
 - The janitor unloads an Ollama model that a job left resident, after `DGXQ_JANITOR_GRACE_S`, and only when no job is running. Pinned and keep-warm models are never unloaded.

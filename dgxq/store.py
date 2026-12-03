@@ -16,7 +16,7 @@ from . import fairness
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -55,6 +55,8 @@ JOB_COLUMNS = {
     "bench_wait": "REAL",
     # version 4
     "exit_file": "TEXT",
+    # version 5: client lease in seconds (0 = none). `lease` above is an older boolean, kept for compatibility.
+    "lease_s": "REAL NOT NULL DEFAULT 0",
 }
 
 EVENTS_SQL = """
@@ -296,6 +298,38 @@ class Store:
 
     def heartbeat(self, job_id):
         self.update(job_id, heartbeat_at=self.clock())
+
+    def expire_leases(self, now=None) -> list[dict]:
+        """Cancel work nobody is waiting for: queued jobs past max_wait or with a stale client lease, and running
+        jobs whose client stopped heartbeating. Returns what was done, for the events log."""
+        now = self.clock() if now is None else now
+        done = []
+        with self._lock:
+            for row in self._db.execute(
+                    "SELECT id, queued_at, max_wait, lease_s, heartbeat_at FROM jobs WHERE state='queued'"
+                    " AND (max_wait IS NOT NULL OR lease_s > 0)").fetchall():
+                reason = None
+                if row["max_wait"] and now - row["queued_at"] > row["max_wait"]:
+                    reason = f"max wait exceeded ({row['max_wait']:g}s queued)"
+                elif row["lease_s"] and now - (row["heartbeat_at"] or row["queued_at"]) > row["lease_s"]:
+                    reason = f"lease expired: no heartbeat for {row['lease_s']:g}s"
+                if reason:
+                    cur = self._db.execute(
+                        "UPDATE jobs SET state='cancelled', reason=?, ended_at=? WHERE id=? AND state='queued'",
+                        (reason, now, row["id"]))
+                    if cur.rowcount:
+                        done.append({"id": row["id"], "state": "cancelled", "reason": reason})
+            for row in self._db.execute(
+                    "SELECT id, heartbeat_at, queued_at, lease_s FROM jobs WHERE state='running' AND lease_s > 0"
+                    " AND cancel_requested=0").fetchall():
+                if now - (row["heartbeat_at"] or row["queued_at"]) > row["lease_s"]:
+                    self._db.execute("UPDATE jobs SET cancel_requested=1, reason=? WHERE id=?",
+                                     (f"lease expired: no heartbeat for {row['lease_s']:g}s", row["id"]))
+                    done.append({"id": row["id"], "state": "cancelling",
+                                 "reason": f"lease expired: no heartbeat for {row['lease_s']:g}s"})
+        for item in done:
+            self.add_event("warn", "lease_expired", f"job {item['id']}: {item['reason']}", item)
+        return done
 
     # -- jobs: reads --------------------------------------------------
 

@@ -10,6 +10,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -154,6 +155,9 @@ def cmd_submit(args, wait: bool = False) -> int:
         "stall_timeout": args.stall_timeout,
         "resumable": args.resumable,
         "max_attempts": args.max_attempts,
+        "idem_key": args.idem,
+        "lease_s": args.lease,
+        "max_wait": args.max_wait,
         "timed": args.timed,
         "kind": kind,
         "allow_noisy": bool(args.allow_noisy),
@@ -171,6 +175,8 @@ def cmd_submit(args, wait: bool = False) -> int:
         print("dgxq: bench runs alone: waits for the box to empty, blocks other lanes until done",
               file=sys.stderr)
     if wait or args.wait:
+        if args.lease:
+            return _follow_with_lease(job["id"], args.lease)
         return follow(job["id"], show_logs=True)
     print(job["id"])
     return 0
@@ -188,6 +194,47 @@ def exit_code_for(job: dict) -> int:
     if code is None:
         return 1
     return 128 - code if code < 0 else code or 1
+
+
+def _follow_with_lease(job_id: int, lease: float) -> int:
+    """Attached waits keep the job's lease alive. If this process dies, the lease expires and the queue drops it."""
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(max(1.0, lease / 3)):
+            try:
+                api("POST", f"/v1/jobs/{job_id}/heartbeat", {})
+            except SystemExit:
+                return
+
+    thread = threading.Thread(target=beat, daemon=True, name="dgxq-heartbeat")
+    thread.start()
+    try:
+        return follow(job_id, show_logs=True)
+    finally:
+        stop.set()
+
+
+def cmd_heartbeat(args) -> int:
+    result = api("POST", f"/v1/jobs/{args.id}/heartbeat", {})
+    print(f"#{result['id']}: heartbeat {time.strftime('%H:%M:%S', time.localtime(result['heartbeat_at']))}")
+    return 0
+
+
+def cmd_owner(args) -> int:
+    if args.action == "add":
+        result = api("POST", "/v1/owners", {"name": args.name})
+        print(result["token"])
+        print(f"owner {result['name']} created; the token is shown once. Set DGXQ_TOKEN to it for that owner.",
+              file=sys.stderr)
+    elif args.action == "revoke":
+        result = api("POST", "/v1/owners", {"name": args.name, "action": "revoke"})
+        print(f"owner {args.name} " + ("revoked" if result["revoked"] else "had no active token"))
+    else:
+        for owner in api("GET", "/v1/owners")["owners"]:
+            state = "revoked" if owner["revoked"] else "active"
+            print(f"{owner['name']:<24} {state}")
+    return 0
 
 
 def follow(job_id: int, show_logs: bool) -> int:
@@ -386,6 +433,12 @@ def build_parser() -> argparse.ArgumentParser:
                        help="bench only: result.json in $DGXQ_JOB_DIR must report this count, or the bench is invalid")
         p.add_argument("--require-input", action="append", metavar="PATH[:SHA256]",
                        help="refuse the job unless this file exists (and matches the sha256 when given); repeatable")
+        p.add_argument("--idem", metavar="KEY", help="idempotency key: a retried submit returns the same job")
+        p.add_argument("--lease", type=float, metavar="SECONDS",
+                       help="client lease: the job is cancelled if nobody heartbeats for this long. "
+                            "`run` heartbeats while attached; a detached submit must call `dgxq heartbeat`")
+        p.add_argument("--max-wait", type=float, dest="max_wait", metavar="SECONDS",
+                       help="cancel the job if it is still queued after this many seconds")
         p.add_argument("--resumable", action="store_true",
                        help="if the job is lost to a daemon restart or host reset, requeue it at the front "
                             "(the job must checkpoint itself; read $DGXQ_ATTEMPT)")
@@ -456,6 +509,15 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "drain":
             p.add_argument("--wait", action="store_true", help="block until nothing is running")
             p.add_argument("--timeout", type=float, default=3600.0, help="seconds to wait with --wait (default 3600)")
+
+    p = sub.add_parser("heartbeat", help="renew a job's client lease (submit --lease)")
+    p.add_argument("id", type=int)
+    p.set_defaults(func=cmd_heartbeat)
+
+    p = sub.add_parser("owner", help="per-owner tokens (admin only): add, list, revoke")
+    p.add_argument("action", choices=("add", "list", "revoke"))
+    p.add_argument("name", nargs="?")
+    p.set_defaults(func=cmd_owner)
 
     p = sub.add_parser("ack-boot", help="clear a crash-loop quarantine after checking the host by hand")
     p.set_defaults(func=cmd_ack_boot)
