@@ -269,6 +269,55 @@ def cmd_status(args) -> int:
     return 0
 
 
+def _mark(ok) -> str:
+    return "ok  " if ok else "FAIL"
+
+
+def cmd_doctor(args) -> int:
+    data = api("GET", "/v1/doctor")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0 if data["ok"] else 1
+    for check in data["checks"]:
+        print(f"{_mark(check['ok'])} {check['name']:<28} {check['detail']}")
+    print(f"lanes: gpu={data['lanes']['gpu']} light={data['lanes']['light']} bench={data['lanes']['bench']}")
+    if data["pins"]:
+        print("pinned: " + ", ".join(f"{p['model']} @ {p['url']}" for p in data["pins"]))
+    return 0 if data["ok"] else 1
+
+
+def cmd_events(args) -> int:
+    data = api("GET", f"/v1/events?limit={args.limit}")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    for event in reversed(data["events"]):
+        stamp = time.strftime("%m-%d %H:%M:%S", time.localtime(event["ts"]))
+        print(f"{stamp} {event['severity']:<5} {event['kind']:<18} {event['message']}")
+    return 0
+
+
+def cmd_pin(args) -> int:
+    body = {"model": args.model, "action": "unpin" if args.unpin else "pin"}
+    if args.url:
+        body["url"] = args.url
+    result = api("POST", "/v1/pins", body)
+    print(("unpinned " if args.unpin else "pinned ") + f"{result['model']} at {result['url']}")
+    return 0
+
+
+def cmd_pins(args) -> int:
+    data = api("GET", "/v1/pins")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    for pin in data["pins"]:
+        print(f"{pin['model']} @ {pin['url']}")
+    if not data["pins"]:
+        print("no pins")
+    return 0
+
+
 def cmd_serve(args) -> int:
     from .server import serve
     bind = [a.strip() for a in (args.bind or os.environ.get("DGXQ_BIND") or "127.0.0.1").split(",") if a.strip()]
@@ -339,6 +388,29 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", help="show the running job, the queue, and recent jobs")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("doctor", help="check the box: GPU, memory, Ollama residency, queue lanes, pins")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("events", help="recent daemon events: unloads, alerts, adoption, retention")
+    p.add_argument("--limit", type=int, default=30)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_events)
+
+    p = sub.add_parser("pin", help="keep a model resident: the janitor will not unload it")
+    p.add_argument("model")
+    p.add_argument("--url", help="Ollama URL (default: the first configured endpoint)")
+    p.set_defaults(func=cmd_pin, unpin=False)
+
+    p = sub.add_parser("unpin", help="let the janitor unload a model again")
+    p.add_argument("model")
+    p.add_argument("--url")
+    p.set_defaults(func=cmd_pin, unpin=True)
+
+    p = sub.add_parser("pins", help="list pinned models")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_pins)
 
     p = sub.add_parser("serve", help="run the daemon (used by systemd)")
     p.add_argument("--bind", help="comma separated addresses (default 127.0.0.1)")
