@@ -70,14 +70,15 @@ class FakeOllama:
                     return self._send(200, {"details": {"parameter_size": "fake"},
                                             "size": fake.available[model]})
                 if self.path == "/api/generate":
-                    if model not in fake.available:
-                        return self._send(404, {"error": "model not found"})
                     keep_alive = body.get("keep_alive", "5m")
                     if str(keep_alive) == "0":
+                        # Like Ollama: unloading works for any resident model, installed or not.
                         if not fake.refuse_unload:
                             with fake.lock:
                                 fake.resident.pop(model, None)
                         return self._send(200, {"done": True, "unloaded": not fake.refuse_unload})
+                    if model not in fake.available:
+                        return self._send(404, {"error": "model not found"})
                     if fake.load_delay:
                         time.sleep(fake.load_delay)
                     with fake.lock:

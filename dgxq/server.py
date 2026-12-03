@@ -79,6 +79,26 @@ def validate_submission(body: dict) -> dict:
     # A bench is always timed: its power numbers are the point of running it.
     clean = {"argv": argv, "env": env, "cwd": cwd, "timeout": timeout, "priority": priority,
              "timed": bool(body.get("timed")) or kind == "bench", "kind": kind}
+    allow_noisy = bool(body.get("allow_noisy"))
+    if allow_noisy and kind != "bench":
+        raise ValueError("allow_noisy only applies to bench jobs")
+    clean["allow_noisy"] = allow_noisy
+    bench_wait = body.get("bench_wait")
+    if bench_wait is not None:
+        if kind != "bench":
+            raise ValueError("bench_wait only applies to bench jobs")
+        if isinstance(bench_wait, bool) or not isinstance(bench_wait, (int, float)) or bench_wait < 0:
+            raise ValueError("bench_wait must be a number of seconds, 0 or more")
+    clean["bench_wait"] = bench_wait
+    expect_count = body.get("expect_count")
+    if expect_count is not None and (isinstance(expect_count, bool) or not isinstance(expect_count, int)
+                                     or expect_count < 0):
+        raise ValueError("expect_count must be a whole number, 0 or more")
+    clean["expect_count"] = expect_count
+    inputs = body.get("require_inputs") or []
+    if not isinstance(inputs, list) or not all(isinstance(i, str) and i for i in inputs):
+        raise ValueError("require_inputs must be a list of 'path' or 'path:sha256' strings")
+    clean["require_inputs"] = inputs
     for key in ("project", "owner", "label", "model", "ollama_url"):
         value = body.get(key)
         if value is not None and not isinstance(value, str):

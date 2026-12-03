@@ -116,6 +116,16 @@ def cmd_submit(args, wait: bool = False) -> int:
         command = ["bash", "-lc", " ".join(command)]
     if args.bench and args.no_gpu:
         die("--bench and --no-gpu are different lanes; pick one")
+    if not args.bench and (args.allow_noisy or args.bench_wait is not None or args.expect_count is not None):
+        die("--allow-noisy, --bench-wait and --expect-count only apply to --bench jobs")
+    require_inputs = []
+    for spec in args.require_input or []:
+        path, sep, digest = spec.rpartition(":")
+        if sep and len(digest) == 64:
+            spec = f"{os.path.abspath(path)}:{digest}" if is_local(base_url()) else spec
+        elif is_local(base_url()):
+            spec = os.path.abspath(spec)
+        require_inputs.append(spec)
     kind = "bench" if args.bench else "light" if args.no_gpu else "gpu"
     local = is_local(base_url())
     cwd = args.cwd or (os.getcwd() if local else None)
@@ -139,6 +149,10 @@ def cmd_submit(args, wait: bool = False) -> int:
         "timeout": args.timeout,
         "timed": args.timed,
         "kind": kind,
+        "allow_noisy": bool(args.allow_noisy),
+        "bench_wait": args.bench_wait,
+        "expect_count": args.expect_count,
+        "require_inputs": require_inputs,
         "model": args.model,
         "ollama_url": args.ollama_url,
     }
@@ -196,6 +210,10 @@ def follow(job_id: int, show_logs: bool) -> int:
             power = job.get("metrics", {}).get("power")
             if power:
                 print("dgxq: power " + json.dumps(power), file=sys.stderr)
+            bench = job.get("metrics", {}).get("bench")
+            if bench:
+                verdict = "valid" if bench.get("valid") else "INVALID: " + "; ".join(bench.get("invalid_reasons", []))
+                print(f"dgxq: bench {verdict} (isolation={job.get('isolation')})", file=sys.stderr)
             return exit_code_for(job)
         time.sleep(1.0)
 
@@ -274,6 +292,14 @@ def build_parser() -> argparse.ArgumentParser:
         lane.add_argument("--no-gpu", action="store_true",
                           help="non-GPU work (for example pytest): may run alongside a GPU job, never alongside a bench")
         p.add_argument("--model", help="Ollama model the job needs; its loaded state is recorded and restored")
+        p.add_argument("--allow-noisy", action="store_true",
+                       help="bench only: run even if the box is not quiet, and mark the result invalid")
+        p.add_argument("--bench-wait", type=float, default=None,
+                       help="bench only: seconds to wait for a quiet box before failing (default 600)")
+        p.add_argument("--expect-count", type=int, default=None,
+                       help="bench only: result.json in $DGXQ_JOB_DIR must report this count, or the bench is invalid")
+        p.add_argument("--require-input", action="append", metavar="PATH[:SHA256]",
+                       help="refuse the job unless this file exists (and matches the sha256 when given); repeatable")
         p.add_argument("--ollama-url", help="Ollama base URL on the Spark (default http://127.0.0.1:11434)")
         p.add_argument("--cwd", help="working directory on the Spark (default: current directory when local)")
         p.add_argument("-e", "--env", action="append", help="KEY=VALUE for the job, repeatable")

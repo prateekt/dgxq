@@ -1,0 +1,254 @@
+"""Strict bench protocol: preflight, baselines, contamination, validity and the verdict.
+
+Every scenario runs the real worker against the fake nvidia-smi, fake docker and fake Ollama in the sandbox.
+"""
+
+import hashlib
+import json
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from dgxq import bench as benchmod
+from dgxq import sysinfo
+from dgxq.server import validate_submission
+from support.base import QueueBase, wait_for
+from support.fake_ollama import FakeOllama
+
+PY = sys.executable
+
+
+class BenchBase(QueueBase):
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeOllama().start()
+        self.addCleanup(self.fake.stop)
+        self.box.set_env({
+            "DGXQ_OLLAMA_URLS": self.fake.url,
+            "DGXQ_BASELINE_S": "0.3",
+            "DGXQ_BENCH_SAMPLE_S": "0.1",
+            "DGXQ_BENCH_WAIT_S": "1.0",
+        })
+        self.box.smi_state.update({"power_w": 30.0, "util": 80, "apps": [], "throttle": "0x0"})
+        self.box.save_smi()
+
+    def bench(self, argv, **kw):
+        kw.setdefault("label", "bench")
+        kw.setdefault("kind", "bench")
+        return self.submit(argv, **kw)
+
+    def set_apps(self, apps):
+        self.box.smi_state["apps"] = apps
+        self.box.save_smi()
+
+    def read_jsonl(self, job):
+        path = Path(job["metrics"]["bench"]["metrics_file"])
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+class BenchTest(BenchBase):
+    def test_clean_bench_is_valid_and_records_every_phase(self):
+        self.start()
+        job = self.done(self.bench(["sleep", "0.8"], model="small:1b"))
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(job["isolation"], "strict")
+        bench = job["metrics"]["bench"]
+        self.assertTrue(bench["valid"], bench["invalid_reasons"])
+        phases = bench["phases"]
+        for name in ("baseline_unloaded", "baseline_resident", "run", "postflight"):
+            self.assertIn(name, phases)
+            self.assertGreaterEqual(phases[name]["samples"], 1, name)
+        self.assertEqual(job["metrics"]["power"]["avg_busy_power_w"], 30.0)
+        self.assertEqual(bench["run"]["avg_power_w"], 30.0)
+        # run time excludes preflight and baselines, which both come before the process starts
+        span = job["ended_at"] - job["started_at"]
+        self.assertLess(job["run_s"], span - 0.3)
+        self.assertGreater(job["run_s"], 0.7)
+        self.assertEqual(self.fake.resident, {})  # the declared model was unloaded at the end, as before
+
+    def test_model_is_warmed_for_the_resident_baseline_then_unloaded_after(self):
+        self.start()
+        job = self.done(self.bench(["sleep", "0.5"], model="small:1b"))
+        self.assertEqual(job["state"], "done")
+        self.assertIn("baseline_resident", job["metrics"]["bench"]["phases"])
+        self.assertEqual(self.fake.resident, {})
+        self.assertEqual(job["metrics"]["reaper"]["unloaded"][0]["model"], "small:1b")
+
+    def test_other_models_are_unloaded_before_the_bench(self):
+        self.fake.resident["other:1b"] = 2**30
+        self.start()
+        job = self.done(self.bench(["sleep", "0.3"]))
+        self.assertEqual(job["metrics"]["bench"]["unloaded_for_bench"], [{"url": self.fake.url, "model": "other:1b"}])
+        self.assertTrue(job["metrics"]["bench"]["valid"])
+        self.assertEqual(self.fake.resident, {})
+
+    def test_unreachable_ollama_fails_the_bench_instead_of_guessing(self):
+        self.box.set_env({"DGXQ_OLLAMA_URLS": "http://127.0.0.1:1"})
+        self.start()
+        job = self.done(self.bench(["sleep", "0.3"]))
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("unreachable", job["reason"])
+        self.assertIsNone(job["pid"])  # the job never started
+
+    def test_foreign_gpu_process_blocks_the_bench_and_names_the_offender(self):
+        self.set_apps([[4242, "python", 3000]])
+        self.start()
+        job = self.done(self.bench(["sleep", "0.3"]))
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("box not quiet", job["reason"])
+        self.assertIn("foreign GPU process python (pid 4242)", job["reason"])
+        self.assertIsNone(job["pid"])
+        bench = job["metrics"]["bench"]
+        self.assertFalse(bench["valid"])
+        self.assertGreater(bench["quiet"]["waited_s"], 0.5)  # it waited for the box before giving up
+
+    def test_ollama_gpu_process_is_not_an_intruder(self):
+        self.set_apps([[77, "ollama_runner", 9000]])
+        self.start()
+        job = self.done(self.bench(["sleep", "0.3"]))
+        self.assertEqual(job["state"], "done")
+        self.assertTrue(job["metrics"]["bench"]["valid"])
+
+    def test_allow_noisy_runs_but_marks_invalid(self):
+        self.set_apps([[4242, "python", 3000]])
+        self.start()
+        job = self.done(self.bench(["sleep", "0.3"], allow_noisy=True))
+        self.assertEqual(job["state"], "done")
+        bench = job["metrics"]["bench"]
+        self.assertFalse(bench["valid"])
+        self.assertTrue(any("not quiet" in r for r in bench["invalid_reasons"]))
+
+    def test_intruder_during_run_marks_contaminated_without_killing_the_job(self):
+        self.start()
+        job_id = self.bench(["sleep", "1.5"])
+        wait_for(lambda: self.store.get(job_id)["state"] == "running")
+        time.sleep(0.9)
+        self.set_apps([[9999, "stray-trainer", 4000]])
+        job = self.done(job_id)
+        self.assertEqual(job["state"], "done")
+        bench = job["metrics"]["bench"]
+        self.assertFalse(bench["valid"])
+        kinds = [c["kind"] for c in bench["contamination"]]
+        self.assertIn("foreign_gpu_process", kinds)
+        self.assertTrue(any("stray-trainer" in r for r in bench["invalid_reasons"]))
+
+    def test_throttling_marks_contaminated(self):
+        self.box.smi_state["throttle"] = "0x0000000000000004"
+        self.box.save_smi()
+        self.start()
+        job = self.done(self.bench(["sleep", "0.4"]))
+        bench = job["metrics"]["bench"]
+        self.assertFalse(bench["valid"])
+        self.assertIn("gpu_throttled", [c["kind"] for c in bench["contamination"]])
+
+    def test_expect_count_matches_result_file(self):
+        code = ("import json,os; json.dump({'count': 5}, open(os.path.join(os.environ['DGXQ_JOB_DIR'],"
+                "'result.json'),'w'))")
+        self.start()
+        good = self.done(self.bench([PY, "-c", code], expect_count=5))
+        self.assertTrue(good["metrics"]["bench"]["valid"], good["metrics"]["bench"]["invalid_reasons"])
+        bad = self.done(self.bench([PY, "-c", code], expect_count=6))
+        self.assertFalse(bad["metrics"]["bench"]["valid"])
+        self.assertIn("expected count 6, job reported 5", bad["metrics"]["bench"]["invalid_reasons"])
+
+    def test_expect_count_without_result_file_is_invalid(self):
+        self.start()
+        job = self.done(self.bench(["sleep", "0.2"], expect_count=3))
+        self.assertFalse(job["metrics"]["bench"]["valid"])
+        self.assertIn("expected count 3, job reported None", job["metrics"]["bench"]["invalid_reasons"])
+
+    def test_missing_required_input_refuses_before_anything_runs(self):
+        self.start()
+        job = self.done(self.bench(["sleep", "0.2"], require_inputs=["/no/such/dataset.json"]))
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("input validation", job["reason"])
+        self.assertIsNone(job["pid"])
+
+    def test_required_input_sha_must_match(self):
+        data = Path(self.box.root) / "dataset.json"
+        data.write_text('{"rows": 3}')
+        digest = hashlib.sha256(data.read_bytes()).hexdigest()
+        self.start()
+        wrong = self.done(self.bench(["sleep", "0.2"], require_inputs=[f"{data}:{'0' * 64}"]))
+        self.assertIn("sha256", wrong["reason"])
+        right = self.done(self.bench(["sleep", "0.2"], require_inputs=[f"{data}:{digest}"]))
+        self.assertEqual(right["state"], "done")
+        self.assertTrue(right["metrics"]["bench"]["valid"])
+        self.assertTrue(right["metrics"]["bench"]["inputs"][0]["ok"])
+
+    def test_cancel_while_waiting_for_quiet_box_stops_cleanly(self):
+        self.set_apps([[4242, "python", 3000]])
+        self.start()
+        job_id = self.bench(["sleep", "30"], bench_wait=30)
+        wait_for(lambda: self.store.get(job_id)["state"] == "running")
+        time.sleep(0.4)
+        self.assertEqual(self.store.request_cancel(job_id), "cancelling")
+        started = time.monotonic()
+        job = self.done(job_id, timeout=15)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(job["state"], "cancelled")
+        self.assertIsNone(job["pid"])
+
+    def test_every_sample_is_a_fsynced_json_line_tagged_with_its_phase(self):
+        self.start()
+        job = self.done(self.bench(["sleep", "0.5"], model="small:1b"))
+        lines = self.read_jsonl(job)
+        self.assertTrue(lines)
+        phases = {line["phase"] for line in lines}
+        self.assertTrue({"preflight", "baseline_unloaded", "baseline_resident", "run"} <= phases, phases)
+        for line in lines:
+            self.assertIn("ts", line)
+            self.assertIn("power_w", line)
+            self.assertIn("swap_mb", line)
+
+    def test_timed_non_bench_job_is_shared_and_not_validated(self):
+        self.start()
+        job = self.done(self.submit(["sleep", "0.3"], timed=True))
+        self.assertEqual(job["isolation"], "shared")
+        self.assertNotIn("bench", job["metrics"])
+
+
+class BenchUnitTest(unittest.TestCase):
+    def test_check_inputs_parses_path_and_digest(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "f.txt"
+            path.write_text("abc")
+            digest = hashlib.sha256(b"abc").hexdigest()
+            ok, reason, details = benchmod.check_inputs([f"{path}:{digest}"])
+            self.assertTrue(ok, reason)
+            ok, reason, _ = benchmod.check_inputs([str(path)])
+            self.assertTrue(ok)
+            self.assertEqual(details[0]["path"], str(path))
+
+    def test_quiet_check_flags_high_cpu_load(self):
+        with mock.patch.object(sysinfo, "load_per_cpu", return_value=2.0), \
+                mock.patch.object(sysinfo, "compute_apps", return_value=[]):
+            offenders = benchmod.quiet_check()
+        self.assertTrue(any("CPU load" in o for o in offenders))
+
+    def test_quiet_check_unreadable_gpu_is_not_quiet(self):
+        with mock.patch.object(sysinfo, "load_per_cpu", return_value=0.1), \
+                mock.patch.object(sysinfo, "compute_apps", return_value=None):
+            offenders = benchmod.quiet_check()
+        self.assertTrue(any("unreadable" in o for o in offenders))
+
+    def test_validation_rules_for_bench_options(self):
+        with self.assertRaises(ValueError):
+            validate_submission({"argv": ["true"], "allow_noisy": True})
+        with self.assertRaises(ValueError):
+            validate_submission({"argv": ["true"], "expect_count": -1})
+        with self.assertRaises(ValueError):
+            validate_submission({"argv": ["true"], "require_inputs": "x"})
+        with self.assertRaises(ValueError):
+            validate_submission({"argv": ["true"], "kind": "gpu", "bench_wait": 5})
+        clean = validate_submission({"argv": ["true"], "kind": "bench", "allow_noisy": True, "bench_wait": 0})
+        self.assertTrue(clean["allow_noisy"])
+        self.assertEqual(clean["bench_wait"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -46,6 +46,10 @@ JOB_COLUMNS = {
     "tag": "TEXT",
     "paused_s": "REAL NOT NULL DEFAULT 0",
     "job_dir": "TEXT",
+    # version 3
+    "run_started_at": "REAL",
+    "allow_noisy": "INTEGER NOT NULL DEFAULT 0",
+    "bench_wait": "REAL",
 }
 
 EVENTS_SQL = """
@@ -130,11 +134,14 @@ class Store:
         job["resumable"] = bool(job["resumable"])
         job["lease"] = bool(job["lease"])
         job["check_only"] = bool(job["check_only"])
+        job["allow_noisy"] = bool(job["allow_noisy"])
         # strict: nothing else ran on the box while this job ran. shared: other lanes may have run alongside.
         job["isolation"] = "strict" if job["kind"] == "bench" else "shared"
         now = self.clock()
         job["queue_wait_s"] = round((job["started_at"] or now) - job["queued_at"], 3)
-        job["run_s"] = round((job["ended_at"] or now) - job["started_at"], 3) if job["started_at"] else None
+        # Run time starts when the process starts, so preflight and baselines are not counted.
+        run_start = job["run_started_at"] or job["started_at"]
+        job["run_s"] = round((job["ended_at"] or now) - run_start, 3) if run_start else None
         return job
 
     # -- jobs: writes -------------------------------------------------
@@ -142,7 +149,8 @@ class Store:
     def submit(self, *, argv, **fields) -> int:
         allowed = set(JOB_COLUMNS) - {"state", "queued_at", "started_at", "ended_at", "pid", "pid_start",
                                       "exit_code", "reason", "metrics", "cancel_requested", "snapshot",
-                                      "reason_tail", "progress", "paused_s", "attempts", "job_dir"}
+                                      "reason_tail", "progress", "paused_s", "attempts", "job_dir",
+                                      "run_started_at"}
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"unknown job fields: {sorted(unknown)}")
@@ -159,7 +167,7 @@ class Store:
         for key, value in fields.items():
             if key in JSON_FIELDS:
                 value = json.dumps(value)
-            elif key in ("timed", "resumable", "lease", "check_only"):
+            elif key in ("timed", "resumable", "lease", "check_only", "allow_noisy"):
                 value = 1 if value else 0
             row[key] = value
         row.setdefault("env", json.dumps({}))
@@ -175,7 +183,7 @@ class Store:
         for key, value in list(fields.items()):
             if key in JSON_FIELDS:
                 fields[key] = json.dumps(value)
-            elif key in ("timed", "resumable", "lease", "check_only", "cancel_requested"):
+            elif key in ("timed", "resumable", "lease", "check_only", "cancel_requested", "allow_noisy"):
                 fields[key] = 1 if value else 0
         sets = ",".join(f"{key}=?" for key in fields)
         with self._lock:

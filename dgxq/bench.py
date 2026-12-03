@@ -1,0 +1,421 @@
+"""Strict bench protocol for `--bench` jobs.
+
+Order, for one bench job (preflight is not counted in run time):
+
+1. Inputs: every --require-input file exists and matches its sha256 when one is given.
+2. Unload others: every resident model except the declared --model is unloaded and verified gone.
+   An unreachable endpoint fails the bench, because cleanliness cannot be verified.
+3. Quiet check: no GPU compute process outside Ollama and outside the job, CPU load under the limit.
+   Waits up to the bench wait for the box to quiet down, then fails with the offender list, unless
+   --allow-noisy, which runs anyway and marks the result invalid.
+4. Baselines, recorded separately: stack up with the model unloaded; then, if --model, warm the
+   model and record it resident and idle. This is the 122B rule from local-power-benchmarks.
+5. Run. The job runs with the recorder sampling every second.
+6. Postflight: the reaper runs (undeclared models and containers are cleaned up), expect-count is checked,
+   and the verdict is written. `valid` is false when anything contaminated the run.
+
+The recorder writes one JSON line per sample to `<job dir>/metrics.jsonl`, fsync'd, tagged with its phase.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+from . import docker, ollama, sysinfo
+
+MAX_LOAD_PER_CPU = 0.5
+BUSY_UTIL = 50
+INVALID_SWAP_GROWTH_MB = 512
+
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+def is_ollama(name: str) -> bool:
+    """GPU processes from Ollama itself. dgxq manages those models directly, so they are not intruders."""
+    return "ollama" in (name or "").lower()
+
+
+def pgrp_of(pid: int):
+    """Process group of a pid from /proc, or None when the process is gone."""
+    try:
+        stat = (sysinfo.proc_root() / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    try:
+        return int(stat.rsplit(")", 1)[1].split()[2])
+    except (IndexError, ValueError):
+        return None
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_inputs(specs) -> tuple[bool, str | None, list]:
+    """specs are 'path' or 'path:sha256'. Returns (ok, reason, details)."""
+    details = []
+    for spec in specs or []:
+        path, want = spec, ""
+        head, sep, tail = spec.rpartition(":")
+        if sep and len(tail) == 64 and all(c in "0123456789abcdefABCDEF" for c in tail):
+            path, want = head, tail
+        entry = {"path": path, "sha256": None, "ok": False}
+        p = Path(path)
+        if not p.is_file():
+            entry["error"] = "missing"
+            details.append(entry)
+            return False, f"input validation: {path} is missing", details
+        entry["sha256"] = sha256_file(p)
+        if want and entry["sha256"].lower() != want.lower():
+            entry["error"] = "sha256 mismatch"
+            details.append(entry)
+            return False, f"input validation: {path} sha256 is {entry['sha256'][:12]}, expected {want[:12]}", details
+        entry["ok"] = True
+        details.append(entry)
+    return True, None, details
+
+
+def quiet_check(own_pgid=None, max_load=None) -> list[str]:
+    """Reasons the box is not quiet. An empty list means quiet."""
+    limit = MAX_LOAD_PER_CPU if max_load is None else max_load
+    offenders = []
+    apps = sysinfo.compute_apps()
+    if apps is None:
+        offenders.append("GPU compute processes unreadable (nvidia-smi query failed)")
+    else:
+        for pid, name, _mem in apps:
+            if is_ollama(name) or (own_pgid is not None and pgrp_of(pid) == own_pgid):
+                continue
+            offenders.append(f"foreign GPU process {name} (pid {pid})")
+    load = sysinfo.load_per_cpu()
+    if load is not None and load > limit:
+        offenders.append(f"CPU load {load:.2f} per core above {limit:.2f}")
+    return offenders
+
+
+# -- recorder ------------------------------------------------------------
+
+def _new_acc():
+    return {"samples": 0, "power_sum": 0.0, "power_n": 0, "power_max": None, "busy_sum": 0.0, "busy_n": 0,
+            "util_max": None, "temp_max_c": None, "mem_min_mb": None, "swap_max_mb": None,
+            "throttled_any": False, "foreign_any": False}
+
+
+def _add(acc, sample):
+    acc["samples"] += 1
+    power = sample.get("power_w")
+    if power is not None:
+        acc["power_sum"] += power
+        acc["power_n"] += 1
+        acc["power_max"] = power if acc["power_max"] is None else max(acc["power_max"], power)
+        util = sample.get("util")
+        if util is not None and util >= BUSY_UTIL:
+            acc["busy_sum"] += power
+            acc["busy_n"] += 1
+    for key, field, pick in (("util_max", "util", max), ("temp_max_c", "temp_c", max),
+                             ("mem_min_mb", "mem_avail_mb", min), ("swap_max_mb", "swap_mb", max)):
+        value = sample.get(field)
+        if value is not None:
+            acc[key] = value if acc[key] is None else pick(acc[key], value)
+    acc["throttled_any"] = acc["throttled_any"] or bool(sample.get("throttled"))
+    acc["foreign_any"] = acc["foreign_any"] or bool(sample.get("foreign_apps"))
+
+
+def _finish_acc(acc):
+    def mean(total, n):
+        return round(total / n, 2) if n else None
+
+    return {
+        "samples": acc["samples"],
+        "avg_power_w": mean(acc["power_sum"], acc["power_n"]),
+        "max_power_w": None if acc["power_max"] is None else round(acc["power_max"], 2),
+        "busy_samples": acc["busy_n"],
+        "avg_busy_power_w": mean(acc["busy_sum"], acc["busy_n"]),
+        "busy_util_threshold": BUSY_UTIL,
+        "util_max": acc["util_max"],
+        "temp_max_c": acc["temp_max_c"],
+        "mem_min_mb": None if acc["mem_min_mb"] is None else round(acc["mem_min_mb"], 1),
+        "swap_max_mb": None if acc["swap_max_mb"] is None else round(acc["swap_max_mb"], 1),
+        "throttled_any": acc["throttled_any"],
+        "foreign_any": acc["foreign_any"],
+    }
+
+
+class Recorder(threading.Thread):
+    """Samples the box on an interval, writes each sample fsync'd to a JSONL file, and summarises by phase."""
+
+    def __init__(self, path: Path, interval: float | None = None):
+        super().__init__(daemon=True, name="dgxq-recorder")
+        self.path = Path(path)
+        self.interval = interval if interval is not None else _env_float("DGXQ_BENCH_SAMPLE_S", 1.0)
+        self.phase = "preflight"
+        self.job_pgid = None
+        self.acc: dict[str, dict] = {}
+        self.contamination: list[dict] = []
+        self.baseline_swap = None
+        self.unreadable = 0
+        self._flagged = set()
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._file = open(self.path, "a", encoding="utf-8")
+
+    def run(self) -> None:
+        while not self._stop_event.is_set():
+            self.sample()
+            self._stop_event.wait(self.interval)
+
+    def sample(self) -> dict:
+        power, util = sysinfo.gpu_power_util()
+        apps = sysinfo.compute_apps()
+        foreign = []
+        if apps is None:
+            self.unreadable += 1
+        else:
+            for pid, name, mem in apps:
+                if is_ollama(name) or (self.job_pgid is not None and pgrp_of(pid) == self.job_pgid):
+                    continue
+                foreign.append({"pid": pid, "name": name, "mem_mb": mem})
+        sample = {
+            "ts": round(time.time(), 3),
+            "power_w": power,
+            "util": util,
+            "temp_c": sysinfo.gpu_temp_c(),
+            "throttled": sysinfo.gpu_throttled(),
+            "mem_avail_mb": sysinfo.mem_available_mb(),
+            "swap_mb": sysinfo.swap_used_mb(),
+            "load_per_cpu": sysinfo.load_per_cpu(),
+            "foreign_apps": foreign,
+        }
+        with self._lock:
+            sample["phase"] = self.phase
+            self._file.write(json.dumps(sample) + "\n")
+            self._file.flush()
+            os.fsync(self._file.fileno())
+            _add(self.acc.setdefault(self.phase, _new_acc()), sample)
+            self._check(sample)
+        return sample
+
+    def mark(self, phase: str) -> None:
+        """Switch phase and take one sample right away, so every phase has at least one sample."""
+        with self._lock:
+            self.phase = phase
+        self.sample()
+
+    def _check(self, sample) -> None:
+        if self.phase == "preflight":
+            return
+        if self.baseline_swap is None and sample.get("swap_mb") is not None and self.phase == "baseline_unloaded":
+            self.baseline_swap = sample["swap_mb"]
+        for app in sample.get("foreign_apps") or []:
+            self._flag(("foreign", app["pid"]), "foreign_gpu_process",
+                       f"foreign GPU process {app['name']} (pid {app['pid']}) during {self.phase}")
+        if sample.get("throttled"):
+            self._flag(("throttle", self.phase), "gpu_throttled", f"GPU throttled during {self.phase}")
+        if (self.baseline_swap is not None and sample.get("swap_mb") is not None
+                and sample["swap_mb"] - self.baseline_swap > _env_float("DGXQ_BENCH_SWAP_GROWTH_MB",
+                                                                        INVALID_SWAP_GROWTH_MB)):
+            self._flag(("swap", self.phase), "swap_growth",
+                       f"swap grew {sample['swap_mb'] - self.baseline_swap:.0f} MB during {self.phase}")
+
+    def _flag(self, key, kind, detail) -> None:
+        if key in self._flagged:
+            return
+        self._flagged.add(key)
+        self.contamination.append({"kind": kind, "phase": self.phase, "detail": detail, "ts": round(time.time(), 3)})
+
+    def start(self) -> None:
+        self.sample()  # the first sample is taken now, so the preflight phase always has one
+        super().start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self.is_alive():
+            self.join(timeout=30)
+        with self._lock:
+            if not self._file.closed:
+                self._file.close()
+
+    def summary(self) -> dict:
+        with self._lock:
+            return {phase: _finish_acc(acc) for phase, acc in self.acc.items()}
+
+
+# -- one bench job ---------------------------------------------------------
+
+class BenchRun:
+    def __init__(self, store, job: dict, job_dir: Path, should_stop):
+        self.store = store
+        self.job = job
+        self.job_dir = Path(job_dir)
+        self.should_stop = should_stop
+        self.url = job.get("ollama_url") or (ollama.endpoints()[0] if ollama.endpoints() else None)
+        self.endpoints = ollama.endpoints(job.get("ollama_url"))
+        self.model = job.get("model")
+        self.recorder = Recorder(self.job_dir / "metrics.jsonl")
+        self.report = {"isolation": "strict", "unloaded_for_bench": [], "inputs": [], "quiet": {},
+                       "containers_running_at_start": [], "timings": {}, "invalid_reasons": []}
+        self.quiet_offenders: list[str] = []
+        self.started = False
+        self.closed = False
+
+    # lifecycle -------------------------------------------------------
+
+    def start(self) -> None:
+        self.started = True
+        self.recorder.start()
+
+    def begin_run(self, pgid: int) -> None:
+        self.recorder.job_pgid = pgid
+        self.recorder.mark("run")
+
+    def close(self) -> None:
+        if self.closed or not self.started:
+            return
+        self.closed = True
+        self.recorder.mark("postflight")
+        self.recorder.stop()
+
+    # preflight -------------------------------------------------------
+
+    def preflight(self) -> tuple[bool, str | None]:
+        t0 = time.monotonic()
+        ok, reason, details = check_inputs(self.job.get("require_inputs") or [])
+        self.report["inputs"] = details
+        if not ok:
+            self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
+            return False, reason
+        ok, reason = self.unload_others()
+        if not ok:
+            self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
+            return False, reason
+        ok, reason = self.wait_quiet()
+        self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
+        if not ok:
+            return False, reason
+        if not self.run_baselines():
+            return False, self.report.get("baseline_error") or "baseline failed"
+        return True, None
+
+    def unload_others(self) -> tuple[bool, str | None]:
+        failed = []
+        for url in self.endpoints:
+            names = ollama.resident(url)
+            if names is None:
+                return False, f"Ollama at {url} is unreachable: cannot verify the box is clean"
+            for name in names:
+                if self.model and ollama._same(name, self.model):
+                    continue
+                if ollama.unload(url, name):
+                    self.report["unloaded_for_bench"].append({"url": url, "model": name})
+                else:
+                    failed.append(f"{name} at {url}")
+        if failed:
+            return False, f"could not unload before bench: {', '.join(failed)}"
+        try:
+            self.report["containers_running_at_start"] = [
+                row["name"] for row in docker.inspect(docker.running_ids() or [])]
+        except Exception:  # container listing is informational; never fail the bench on it
+            self.report["containers_running_at_start"] = []
+        return True, None
+
+    def wait_quiet(self) -> tuple[bool, str | None]:
+        wait_s = self.job.get("bench_wait")
+        if wait_s is None:
+            wait_s = _env_float("DGXQ_BENCH_WAIT_S", 600)
+        deadline = time.monotonic() + float(wait_s)
+        offenders = quiet_check()
+        while offenders and time.monotonic() < deadline and not self.should_stop():
+            time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
+            offenders = quiet_check()
+        self.quiet_offenders = offenders
+        self.report["quiet"] = {"quiet": not offenders, "offenders": offenders, "waited_s": round(
+            float(wait_s) - max(0.0, deadline - time.monotonic()), 2)}
+        if offenders and not self.job.get("allow_noisy"):
+            return False, "box not quiet: " + "; ".join(offenders)
+        if self.should_stop():
+            return False, "stopped while waiting for a quiet box"
+        return True, None
+
+    def run_baselines(self) -> bool:
+        base_s = _env_float("DGXQ_BASELINE_S", 10)
+        self.recorder.mark("baseline_unloaded")
+        for url in self.endpoints:
+            for name in ollama.resident(url) or []:
+                if not ollama.unload(url, name):
+                    self.report["baseline_error"] = f"could not unload {name} for the unloaded baseline"
+                    return False
+        self._sleep_sampled(base_s)
+        if self.model:
+            if not self.url or not ollama.warm(self.url, self.model):
+                self.report["baseline_error"] = f"could not warm {self.model}"
+                return False
+            self.recorder.mark("baseline_resident")
+            self._sleep_sampled(base_s)
+        return True
+
+    def _sleep_sampled(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not self.should_stop():
+            time.sleep(min(self.recorder.interval, max(0.0, end - time.monotonic())))
+
+    # verdict ---------------------------------------------------------
+
+    def finish(self, state: str, exit_code) -> dict:
+        """Close the recorder and produce the verdict. Safe to call once the job process has ended."""
+        self.close()
+        phases = self.recorder.summary()
+        run = phases.get("run") or {}
+        invalid = list(self.report.get("invalid_reasons") or [])
+        if state != "done":
+            invalid.append(f"job ended {state} (exit {exit_code})")
+        if not run.get("samples"):
+            invalid.append("no run samples")
+        elif run.get("avg_power_w") is None:
+            invalid.append("power unreadable during run")
+        for item in self.recorder.contamination:
+            invalid.append(f"{item['kind']}: {item['detail']}")
+        if self.quiet_offenders:
+            invalid.append("box not quiet at start (allowed by --allow-noisy): " + "; ".join(self.quiet_offenders))
+        expect = self.job.get("expect_count")
+        observed = self._result_count()
+        if expect is not None and observed != expect:
+            invalid.append(f"expected count {expect}, job reported {observed}")
+        self.report.update({
+            "valid": not invalid,
+            "invalid_reasons": invalid,
+            "phases": phases,
+            "run": run,
+            "contamination": list(self.recorder.contamination),
+            "expect_count": expect,
+            "observed_count": observed,
+            "unreadable_samples": self.recorder.unreadable,
+            "metrics_file": str(self.recorder.path),
+        })
+        return self.report
+
+    def _result_count(self):
+        path = self.job_dir / "result.json"
+        try:
+            return json.loads(path.read_text()).get("count")
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def power_view(self) -> dict:
+        """The keys a timed job reports under metrics.power, taken from the run phase."""
+        run = self.recorder.summary().get("run") or {}
+        return {k: run.get(k) for k in ("samples", "avg_power_w", "max_power_w", "busy_samples",
+                                        "avg_busy_power_w", "busy_util_threshold")}
