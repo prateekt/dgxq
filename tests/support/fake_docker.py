@@ -1,0 +1,99 @@
+"""Fake docker CLI for tests. State lives in the JSON file named by FAKE_DOCKER_STATE.
+
+State: {"containers": [{"id", "name", "image", "created" (RFC3339), "running" (bool),
+        "ip", "labels": {}, "health": "healthy"|"unhealthy"|"none"}],
+        "compose": {"<project>": {"up": bool}}, "fail": "none"|"hang"}
+
+Commands dgxq uses:
+  ps -q | ps -aq | ps -q --filter ... (filters ignored)
+  inspect <id...>          -> JSON array
+  stop <id...>             -> marks containers stopped
+  compose -p P -f F up|stop|down|ps --format json
+  version                  -> prints a version
+"""
+
+import json
+import os
+import sys
+import time
+
+
+def load():
+    with open(os.environ["FAKE_DOCKER_STATE"]) as handle:
+        return json.load(handle)
+
+
+def save(state):
+    tmp = os.environ["FAKE_DOCKER_STATE"] + ".tmp"
+    with open(tmp, "w") as handle:
+        json.dump(state, handle)
+    os.replace(tmp, os.environ["FAKE_DOCKER_STATE"])
+
+
+def main(argv):
+    state = load()
+    if state.get("fail") == "hang":
+        time.sleep(60)
+    if not argv:
+        return 1
+    cmd = argv[0]
+    if cmd == "version":
+        print("fake-docker 1.0")
+        return 0
+    if cmd == "ps":
+        only_running = "-a" not in argv and "-aq" not in argv
+        for c in state["containers"]:
+            if not only_running or c["running"]:
+                print(c["id"])
+        return 0
+    if cmd == "inspect":
+        ids = [a for a in argv[1:] if not a.startswith("-")]
+        found = [c for c in state["containers"] if c["id"] in ids or c["name"] in ids]
+        out = []
+        for c in found:
+            out.append({
+                "Id": c["id"],
+                "Name": "/" + c["name"],
+                "Created": c["created"],
+                "Config": {"Image": c["image"], "Labels": c.get("labels", {})},
+                "State": {"Running": c["running"], "Health": {"Status": c.get("health", "none")}},
+                "NetworkSettings": {"IPAddress": c.get("ip", "")},
+            })
+        print(json.dumps(out))
+        return 0
+    if cmd == "stop":
+        ids = argv[1:]
+        for c in state["containers"]:
+            if c["id"] in ids or c["name"] in ids:
+                c["running"] = False
+        save(state)
+        return 0
+    if cmd == "compose":
+        project = argv[argv.index("-p") + 1]
+        action = [a for a in argv if a in ("up", "stop", "down", "ps")]
+        action = action[0] if action else ""
+        proj = state.setdefault("compose", {}).setdefault(project, {"up": False})
+        if action == "up":
+            proj["up"] = True
+            for c in state["containers"]:
+                if c.get("project") == project:
+                    c["running"] = True
+        elif action in ("stop", "down"):
+            proj["up"] = False
+            for c in state["containers"]:
+                if c.get("project") == project:
+                    c["running"] = False
+        elif action == "ps":
+            rows = [
+                {"Name": c["name"], "State": "running" if c["running"] else "exited",
+                 "Health": c.get("health", "none")}
+                for c in state["containers"] if c.get("project") == project
+            ]
+            print("\n".join(json.dumps(r) for r in rows))
+        save(state)
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
