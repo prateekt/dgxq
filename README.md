@@ -103,6 +103,20 @@ A job cannot leave a server running on purpose. To keep a model warm, use `--kee
 
 Queue order is: jobs marked `front` first; then priority, which rises by one level for every `DGXQ_AGING_S` seconds a job waits; then owner round-robin, where the owner with fewer starts in the last 24 hours goes first; then submission order.
 
+## Deploying
+
+The Mac repo is the source of truth. From a clean checkout:
+
+```bash
+deploy/push.sh --dry-run     # what would ship, nothing changes
+deploy/push.sh               # stage HEAD at ~/dgxq.next on the Spark; the running daemon is not touched
+deploy/push.sh --activate    # stage, then swap in, restart, verify, and roll back if it does not come up
+```
+
+`--activate` runs `deploy/activate.sh` on the Spark. In order, it refuses while any job is running (a restart ends a job on a 0.1.x daemon), backs up `queue.db` with SQLite's backup API and checks the copy, swaps the staged tree in and keeps the old one at `~/dgxq.prev`, runs `deploy/install.sh` (new unit, restart), and waits for `dgxq status` to report the new version and for `dgxq free` to answer. If that fails it restores `~/dgxq.prev`, reinstalls it, and exits 1; the failed tree stays at `~/dgxq.failed`. Rollback needs no database restore, because the previous code reads and writes the upgraded database. The pre-deploy backup is in `~/.local/state/dgxq/backups/`.
+
+The idle check parses `dgxq status`, which every version has, so the first rollout from 0.1.0 works. The new unit uses `KillMode=process`, so after the first upgrade a daemon restart no longer ends a running job.
+
 ## Setup
 
 On the Spark: `deploy/install.sh` (systemd user service, no sudo; needs `Linger=yes`). The daemon listens on 127.0.0.1 and the tailnet address, port 7878, and keeps state in `~/.local/state/dgxq`.
