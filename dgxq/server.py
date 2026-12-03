@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .store import TERMINAL, Store
-from . import auth, durable, ollama, reaper, sdnotify
+from . import auth, durable, ergonomics, ollama, reaper, sdnotify, webhook
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -128,6 +128,11 @@ def validate_submission(body: dict) -> dict:
             raise ValueError(low)
         clean[key] = value
     clean["lease_s"] = clean["lease_s"] or 0
+    after = body.get("after_ids")
+    if after is not None and (not isinstance(after, list) or len(after) > 20 or not all(
+            isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in after)):
+        raise ValueError("after_ids must be a list of up to 20 job ids")
+    clean["after_ids"] = after or None
     resumable = body.get("resumable", False)
     if not isinstance(resumable, bool):
         raise ValueError("resumable must be true or false")
@@ -237,6 +242,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = url.path.rstrip("/") or "/"
         query = parse_qs(url.query)
+        if method == "GET" and path == "/dashboard":
+            return self.send_text(200, ergonomics.DASHBOARD, "text/html; charset=utf-8")
         if method == "GET" and path == "/healthz":
             worker = self.ctx.worker
             tick_age = time.monotonic() - worker.last_tick
@@ -247,6 +254,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             return self.send_json(401, {"error": "unauthorized"})
         store = self.ctx.store
+        if method == "GET" and path == "/metrics":
+            return self.send_text(200, ergonomics.prometheus(store, self.ctx.worker, self.ctx.janitor),
+                                  "text/plain; version=0.0.4")
         try:
             if method == "GET" and path == "/v1/status":
                 running = store.running()
@@ -255,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
                     "running_all": running,
                     "lanes": store.lanes(),
                     "control": store.control_state(),
-                    "queued": store.queued(),
+                    "queued": self._queued_with_eta(),
                     "recent": store.recent(5),
                     "daemon": {"version": __version__, "host": socket.gethostname(),
                                "bind": self.ctx.bind, "started_at": self.ctx.started_at},
@@ -317,8 +327,15 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/v1/jobs":
                 limit = int(query.get("limit", ["20"])[0])
                 project = query.get("project", [None])[0]
-                return self.send_json(200, {"jobs": store.recent(limit, project)})
-            match = re.fullmatch(r"/v1/jobs/(\d+)(/logs|/cancel|/heartbeat)?", path)
+                state = query.get("state", [None])[0]
+                text = (query.get("q", [None])[0] or "").lower()
+                states = (state,) if state else (*TERMINAL, "queued", "running")
+                rows = store.recent(limit * 20 if text else limit, project, states=states)
+                if text:
+                    rows = [j for j in rows if text in (j["label"] or "").lower()
+                            or text in " ".join(j["argv"]).lower() or text in (j["project"] or "").lower()]
+                return self.send_json(200, {"jobs": rows[:limit]})
+            match = re.fullmatch(r"/v1/jobs/(\d+)(/logs|/cancel|/heartbeat|/artifacts)?", path)
             if match:
                 job_id = int(match.group(1))
                 job = store.get(job_id)
@@ -326,6 +343,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(404, {"error": f"no job {job_id}"})
                 if match.group(2) is None and method == "GET":
                     return self.send_json(200, job)
+                if match.group(2) == "/artifacts" and method == "GET":
+                    return self.send_json(200, {"artifacts": ergonomics.artifacts(job.get("job_dir"))})
                 if match.group(2) == "/logs" and method == "GET":
                     return self.send_logs(job, int(query.get("offset", ["0"])[0]))
                 name, admin = self.who()
@@ -347,6 +366,22 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             log(f"{method} {self.path}: {exc!r}")
             return self.send_json(500, {"error": "internal error"})
+
+    def _queued_with_eta(self) -> list[dict]:
+        store = self.ctx.store
+        queued = store.queued()
+        eta = ergonomics.queued_eta(store, store.running(), queued)
+        for job in queued:
+            job["eta_s"] = eta.get(job["id"])
+        return queued
+
+    def send_text(self, code: int, text: str, content_type: str) -> None:
+        body = text.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def send_logs(self, job: dict, offset: int) -> None:
         path = self.ctx.worker.log_path(job["id"])
@@ -409,6 +444,7 @@ def serve(bind: list[str], port: int) -> None:
     ctx = Context(store, worker, load_or_create_token(), bind, janitor=janitor, home=home)
     if recovery.get("recovered"):
         log(f"queue database was corrupt; recovered (moved aside: {recovery['moved_aside']})")
+    store.on_event = webhook.notifier()
     janitor.start()
     worker.start()
     for addr in bind:

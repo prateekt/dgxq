@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -54,7 +55,21 @@ def die(message: str, code: int = 2) -> "None":
     raise SystemExit(code)
 
 
-def api(method: str, path: str, body: dict | None = None) -> dict:
+# Exit codes. Job results use 0 (done), 1 (failed), 124 (timed out), 125 (lost), 130 (cancelled); the rest are
+# client and daemon conditions, using the sysexits.h meanings where one fits.
+EX_USAGE = 2
+EX_NOINPUT = 66     # no such job or path
+EX_UNAVAILABLE = 69  # daemon unreachable
+EX_SOFTWARE = 70    # daemon error
+EX_TEMPFAIL = 75    # rate limited or quota reached: try again later
+EX_NOPERM = 77      # token missing, wrong, or not allowed for this action
+
+
+class _Transient(Exception):
+    pass
+
+
+def _request_once(method: str, path: str, body: dict | None) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         base_url() + path, data=data, method=method,
@@ -68,9 +83,30 @@ def api(method: str, path: str, body: dict | None = None) -> dict:
             detail = json.load(exc).get("error", "")
         except Exception:
             detail = ""
-        die(f"{method} {path}: HTTP {exc.code} {detail}".strip())
+        exc.close()
+        if exc.code in (502, 503, 504):
+            raise _Transient(f"HTTP {exc.code} {detail}".strip())
+        code = {401: EX_NOPERM, 403: EX_NOPERM, 404: EX_NOINPUT, 429: EX_TEMPFAIL}.get(
+            exc.code, EX_SOFTWARE if exc.code >= 500 else EX_USAGE)
+        die(f"{method} {path}: HTTP {exc.code} {detail}".strip(), code)
     except (urllib.error.URLError, OSError) as exc:
-        die(f"cannot reach {base_url()}: {getattr(exc, 'reason', exc)}")
+        raise _Transient(f"cannot reach {base_url()}: {getattr(exc, 'reason', exc)}")
+
+
+def api(method: str, path: str, body: dict | None = None) -> dict:
+    """One API call. Transient failures (daemon down, 502-504) are retried with backoff when the call is safe to
+    repeat: reads, heartbeats, cancels, and submits that carry an idempotency key. DGXQ_RETRIES sets the attempts."""
+    retries = max(0, int(os.environ.get("DGXQ_RETRIES", "3")))
+    safe = method == "GET" or path.endswith(("/heartbeat", "/cancel")) or bool((body or {}).get("idem_key"))
+    attempt = 0
+    while True:
+        try:
+            return _request_once(method, path, body)
+        except _Transient as exc:
+            if not safe or attempt >= retries:
+                die(str(exc), EX_UNAVAILABLE)
+            time.sleep(0.5 * (2 ** attempt))
+            attempt += 1
 
 
 def duration(seconds: float | None) -> str:
@@ -142,7 +178,15 @@ def cmd_submit(args, wait: bool = False) -> int:
         if not sep:
             die(f"bad -e value {item!r}, expected KEY=VALUE")
         env[key] = value
+    after_ids = []
+    for chunk in args.after or []:
+        for item in chunk.split(","):
+            if item.strip():
+                if not item.strip().isdigit():
+                    die(f"--after takes job ids, got {item!r}")
+                after_ids.append(int(item))
     body = {
+        "after_ids": after_ids or None,
         "argv": command,
         "cwd": cwd,
         "env": env,
@@ -178,7 +222,10 @@ def cmd_submit(args, wait: bool = False) -> int:
         if args.lease:
             return _follow_with_lease(job["id"], args.lease)
         return follow(job["id"], show_logs=True)
-    print(job["id"])
+    if args.json:
+        print(json.dumps(job))
+    else:
+        print(job["id"])
     return 0
 
 
@@ -190,6 +237,8 @@ def exit_code_for(job: dict) -> int:
         return 130
     if state == "lost":
         return 125
+    if str(job.get("reason") or "").startswith("timeout"):
+        return 124
     code = job.get("exit_code")
     if code is None:
         return 1
@@ -217,7 +266,10 @@ def _follow_with_lease(job_id: int, lease: float) -> int:
 
 def cmd_heartbeat(args) -> int:
     result = api("POST", f"/v1/jobs/{args.id}/heartbeat", {})
-    print(f"#{result['id']}: heartbeat {time.strftime('%H:%M:%S', time.localtime(result['heartbeat_at']))}")
+    if args.json:
+        print(json.dumps(result))
+    else:
+        print(f"#{result['id']}: heartbeat {time.strftime('%H:%M:%S', time.localtime(result['heartbeat_at']))}")
     return 0
 
 
@@ -295,7 +347,39 @@ def cmd_show(args) -> int:
 
 def cmd_cancel(args) -> int:
     result = api("POST", f"/v1/jobs/{args.id}/cancel")
-    print(f"#{result['id']}: {result['state']}")
+    if args.json:
+        print(json.dumps(result))
+    else:
+        print(f"#{result['id']}: {result['state']}")
+    return 0
+
+
+def cmd_list(args) -> int:
+    query = [f"limit={args.limit}"]
+    if args.state:
+        query.append(f"state={args.state}")
+    if args.match:
+        query.append("q=" + urllib.parse.quote(args.match))
+    jobs = api("GET", "/v1/jobs?" + "&".join(query))["jobs"]
+    if args.json:
+        print(json.dumps(jobs, indent=2))
+        return 0
+    for job in jobs:
+        print(f"#{job['id']:<6} {job['state']:<9} {describe(job)} owner={job['owner'] or '-'}")
+    if not jobs:
+        print("no matching jobs")
+    return 0
+
+
+def cmd_artifacts(args) -> int:
+    rows = api("GET", f"/v1/jobs/{args.id}/artifacts")["artifacts"]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for row in rows:
+        print(f"{row['bytes']:>12}  {row['path']}")
+    if not rows:
+        print("no artifacts (write files to $DGXQ_JOB_DIR)")
     return 0
 
 
@@ -312,7 +396,8 @@ def cmd_status(args) -> int:
     for job in running:
         print(f"RUNNING  {describe(job)} running {duration(job['run_s'])} lane={job.get('kind') or 'gpu'}")
     for job in data["queued"]:
-        print(f"QUEUED   {describe(job)} position {job['position']} waiting {duration(job['queue_wait_s'])}")
+        eta = "" if job.get("eta_s") is None else f" eta ~{duration(job['eta_s'])}"
+        print(f"QUEUED   {describe(job)} position {job['position']} waiting {duration(job['queue_wait_s'])}{eta}")
     for job in data["recent"]:
         print(f"{job['state'].upper():8} {describe(job)} run {duration(job['run_s'])}"
               f" wait {duration(job['queue_wait_s'])} exit {job['exit_code']}")
@@ -439,6 +524,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "`run` heartbeats while attached; a detached submit must call `dgxq heartbeat`")
         p.add_argument("--max-wait", type=float, dest="max_wait", metavar="SECONDS",
                        help="cancel the job if it is still queued after this many seconds")
+        p.add_argument("--after", action="append", metavar="ID[,ID]",
+                       help="start only after these jobs finish successfully; cancelled if one fails")
+        p.add_argument("--json", action="store_true", help="print the job record as JSON instead of its id")
         p.add_argument("--resumable", action="store_true",
                        help="if the job is lost to a daemon restart or host reset, requeue it at the front "
                             "(the job must checkpoint itself; read $DGXQ_ATTEMPT)")
@@ -453,6 +541,21 @@ def build_parser() -> argparse.ArgumentParser:
         return p
 
     add_submit("submit", "queue a job and print its id").set_defaults(func=cmd_submit)
+    p = sub.add_parser("list", help="recent and current jobs, filterable")
+    p.add_argument("--state", help="queued, running, done, failed, cancelled or lost")
+    p.add_argument("--match", help="only jobs whose label, command, or project contains this text")
+    p.add_argument("-n", "--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+    p = sub.add_parser("search", help="find jobs by label, command, or project text")
+    p.add_argument("match", metavar="text")
+    p.add_argument("-n", "--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list, state=None)
+    p = sub.add_parser("artifacts", help="files a job left in $DGXQ_JOB_DIR")
+    p.add_argument("id", type=int)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_artifacts)
     add_submit("run", "queue a job, stream its output, exit with its exit code").set_defaults(
         func=lambda a: cmd_submit(a, wait=True))
 
@@ -472,6 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("cancel", help="cancel a queued or running job")
     p.add_argument("id", type=int)
+    p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_cancel)
 
     p = sub.add_parser("status", help="show the running job, the queue, and recent jobs")
@@ -512,6 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("heartbeat", help="renew a job's client lease (submit --lease)")
     p.add_argument("id", type=int)
+    p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_heartbeat)
 
     p = sub.add_parser("owner", help="per-owner tokens (admin only): add, list, revoke")
