@@ -65,6 +65,23 @@ class OrphanRuleTest(QueueBase):
         self.box.set_env({"DGXQ_OLLAMA_URLS": ""})
         self.assertEqual(orphans.find(self.apps((77, RUNNER, 1.0))), [])
 
+    def test_a_runner_inside_a_container_is_never_judged_by_the_host_ollama(self):
+        # The privacy stack's Ollama: the host endpoint is empty, but the container's models are in use.
+        self.set_cgroup(79, "0::/system.slice/docker-" + "ab12cd34ef56" * 5 + ".scope\n")
+        self.set_uptime_and_start(79, 10_000, 3_000)
+        self.assertEqual(orphans.find(self.apps((79, RUNNER, 80000.0))), [])
+        self.assertTrue(orphans.in_container(79))
+
+    def test_the_host_ollama_service_is_still_judged(self):
+        self.set_cgroup(77, "0::/system.slice/ollama.service\n")
+        self.assertFalse(orphans.in_container(77))
+        self.assertEqual([o["pid"] for o in orphans.find(self.apps((77, RUNNER, 77725.0)))], [77])
+
+    def set_cgroup(self, pid, text):
+        directory = self.box.proc / str(pid)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "cgroup").write_text(text)
+
     def test_a_process_owned_by_a_job_is_never_an_orphan(self):
         self.assertEqual(orphans.find(self.apps((77, RUNNER, 1.0)), exclude=lambda pid: pid == 77), [])
 

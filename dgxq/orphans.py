@@ -9,7 +9,9 @@ The rule is deliberately narrow, so it cannot blame a runner that is doing work:
     root-only, and the command line names a blob, not the model);
   - nothing is reported while Ollama cannot be asked (an unanswering endpoint is unknown, not empty);
   - a runner owned by a running job is never an orphan;
-  - a runner younger than DGXQ_ORPHAN_GRACE_S (default 300) is not one either: Ollama may be loading it right now.
+  - a runner younger than DGXQ_ORPHAN_GRACE_S (default 300) is not one either: Ollama may be loading it right now;
+  - a runner inside a container is not one either: the host's Ollama cannot see the container's models, so it would
+    look empty even while the container is serving a model.
 
 An orphan is reported, never killed. Stopping a process that is not the queue's needs a person.
 """
@@ -17,6 +19,7 @@ An orphan is reported, never killed. Stopping a process that is not the queue's 
 from __future__ import annotations
 
 import os
+import re
 
 from . import ollama, sysinfo
 from .bench import is_ollama
@@ -50,6 +53,19 @@ def process_age_s(pid: int) -> float | None:
     return max(0.0, uptime - ticks / hz)
 
 
+_CONTAINER_CGROUP = re.compile(r"docker-[0-9a-f]{12,}\.scope|/docker/[0-9a-f]{12,}|containerd|kubepods|libpod-")
+
+
+def in_container(pid: int) -> bool:
+    """True when the process runs inside a container (its cgroup says so). Such a runner belongs to that container's
+    Ollama, which the host's endpoint cannot see, so it is never judged against the host."""
+    try:
+        text = (sysinfo.proc_root() / str(pid) / "cgroup").read_text()
+    except OSError:
+        return False
+    return bool(_CONTAINER_CGROUP.search(text))
+
+
 def find(apps, exclude=None, endpoints=None, grace=None) -> list[dict]:
     """Orphaned Ollama runners among the GPU compute processes `apps` (from sysinfo.compute_apps()).
 
@@ -59,7 +75,7 @@ def find(apps, exclude=None, endpoints=None, grace=None) -> list[dict]:
     if not apps:
         return []
     runners = [(pid, name, mem) for pid, name, mem in apps
-               if is_ollama(name) and not (exclude and exclude(pid))]
+               if is_ollama(name) and not (exclude and exclude(pid)) and not in_container(pid)]
     if not runners:
         return []
     urls = ollama.endpoints() if endpoints is None else endpoints

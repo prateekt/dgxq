@@ -161,7 +161,7 @@ Queue order is: jobs marked `front` first; then priority, which rises by one lev
 
 ### Orphaned Ollama runners
 
-An Ollama runner holding GPU memory with no model loaded is reported, not hidden. `dgxq free` and `status --brief` say `FOREIGN GPU use: orphaned ... (pid N)` (exit 21), `dgxq doctor` lists it under `gpu_users`, `dgxq models` marks it `ORPHAN`, the janitor raises one `orphan_runner` alert per process, and a bench refuses to start beside it. The rule is narrow on purpose: it is silent while any model is resident (a runner cannot be tied to a model), while Ollama cannot be asked, for a process a job owns, and for a runner younger than `DGXQ_ORPHAN_GRACE_S` (default 300). dgxq never signals an orphan. Stopping it needs a person with the rights to stop a root process.
+An Ollama runner holding GPU memory with no model loaded is reported, not hidden. `dgxq free` and `status --brief` say `FOREIGN GPU use: orphaned ... (pid N)` (exit 21), `dgxq doctor` lists it under `gpu_users`, `dgxq models` marks it `ORPHAN`, the janitor raises one `orphan_runner` alert per process, and a bench refuses to start beside it. The rule is narrow on purpose: it is silent while any model is resident (a runner cannot be tied to a model), while Ollama cannot be asked, for a process a job owns, for a runner inside a container (the host's Ollama cannot see that container's models), and for a runner younger than `DGXQ_ORPHAN_GRACE_S` (default 300). dgxq never signals an orphan. Stopping it needs a person with the rights to stop a root process.
 
 ### Catching mistakes early
 
