@@ -577,7 +577,7 @@ def supervise_once(ctx: Context, janitor=None) -> bool:
     return True
 
 
-def start_listener(addr: str, port: int, ctx: Context) -> None:
+def start_listener(addr: str, port: int, ctx: Context) -> None:  # pragma: no cover (run by test_deploy's daemons)
     """Bind in the background and retry, so a tailnet address that appears late still works."""
     def run() -> None:
         while True:
@@ -596,7 +596,7 @@ def start_listener(addr: str, port: int, ctx: Context) -> None:
     threading.Thread(target=run, daemon=True, name=f"dgxq-http-{addr}").start()
 
 
-def serve(bind: list[str], port: int) -> None:
+def serve(bind: list[str], port: int) -> None:  # pragma: no cover (run by test_deploy's daemons)
     home = home_dir()
     store, recovery = open_store(home)
     janitor = Janitor(store, home=home)

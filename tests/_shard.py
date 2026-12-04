@@ -5,6 +5,7 @@
 
 import io
 import json
+import os
 import sys
 import time
 import unittest
@@ -30,15 +31,33 @@ class TimedResult(unittest.TextTestResult):
         self.times[test.id()] = time.monotonic() - self._started.pop(test.id(), time.monotonic())
 
 
+def start_coverage():
+    """Measure dgxq when run_all.py asks for it (DGXQ_COVERAGE_DIR). coverage.py is a dev tool, never a dependency."""
+    directory = os.environ.get("DGXQ_COVERAGE_DIR")
+    if not directory:
+        return None
+    import coverage
+    cov = coverage.Coverage(data_file=str(Path(directory) / f".coverage.{os.getpid()}"),
+                            source=[str(TESTS.parent / "dgxq")], concurrency=["thread"])
+    cov.start()
+    return cov
+
+
 def main() -> int:
     out_path, ids = sys.argv[1], sys.argv[2:]
     stream = io.StringIO()
+    cov = start_coverage()
     runner = unittest.TextTestRunner(stream=stream, verbosity=0, resultclass=TimedResult)
     result = runner.run(unittest.defaultTestLoader.loadTestsFromNames(ids))
+    if cov:
+        cov.stop()
+        cov.save()
+    failed = [t.id() for t, _ in result.failures + result.errors] + [t.id() for t in result.unexpectedSuccesses]
     Path(out_path).write_text(json.dumps({
         "ran": result.testsRun,
         "skipped": len(result.skipped),
         "ok": result.wasSuccessful(),
+        "failed": failed,
         "times": result.times,
         "output": stream.getvalue(),
     }))

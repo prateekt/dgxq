@@ -18,3 +18,5 @@ dist/
 coverage/
 .coverage
 tests/.timings.json
+tests/.flaky.json
+tests/.last-failures.txt
