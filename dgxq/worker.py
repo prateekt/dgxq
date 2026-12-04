@@ -414,7 +414,7 @@ class Worker(threading.Thread):
             if not ok:
                 return False, why
             self.input_details[job["id"]] = details
-        if job["check_only"]:
+        if job["check_only"] and not job.get("checkout"):  # a checkout is made after admission
             cwd = job["cwd"]
             if cwd and not Path(cwd).is_dir():
                 return False, f"preflight check: cwd does not exist: {cwd}"

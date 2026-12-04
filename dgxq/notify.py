@@ -105,7 +105,8 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
         if state in ("failed", "lost"):
             failures.append({"id": job["id"], "label": job.get("label"), "owner": job["owner"], "state": state,
                              "exit_code": job.get("exit_code"), "reason": job.get("reason"),
-                             "last_line": _last_line(job.get("reason_tail"))})
+                             "last_line": _last_line(job.get("reason_tail")),
+                             "why": (job.get("triage") or {}).get("summary")})
         metrics = job.get("metrics") or {}
         bench = metrics.get("bench")
         if bench:

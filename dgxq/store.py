@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import fairness, progress
+from . import fairness, progress, triage
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
@@ -232,6 +232,8 @@ class Store:
         job["run_s"] = round((job["ended_at"] or now) - run_start, 3) if run_start else None
         if job["state"] == "running":
             job["progress_eta_s"] = progress.remaining_s(job, now)
+        elif job["state"] in ("failed", "lost"):
+            job["triage"] = triage.classify(job)
         return job
 
     # -- jobs: writes -------------------------------------------------

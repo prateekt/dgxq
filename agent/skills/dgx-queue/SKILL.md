@@ -127,6 +127,7 @@ Inside a job these are set: `DGXQ_PROGRESS`, `DGXQ_WORKTREE` and `DGXQ_CHECKOUT_
 1. `dgxq status --brief`. If it says `held`, a person has the box. Do not submit around it. Tell the user, or `dgxq wait-free`.
 2. For a benchmark, run `dgxq doctor`. Do not start if it reports a foreign GPU user or an unhealthy box without telling the user.
 3. Do not start verification on the Spark while a benchmark is running. Use `dgxq free` and wait.
+4. Add `--check` to a submit so a job whose directory, command, inputs, model, compose file or repository is not there is refused now, with the list of problems, instead of failing after the queue wait. `--dry-run` runs the same check, prints it, and queues nothing. A path from your laptop is the usual cause: use `--checkout` so the code is on the Spark.
 
 Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a queue job is running), 21 foreign GPU use (something outside the queue holds the GPU), 22 held, 23 unknown (`nvidia-smi` unreadable), 124 `wait-free` timed out.
 
@@ -134,6 +135,7 @@ Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a
 
 - Exit code of `run`, `wait`: 0 done. A failed job returns the job's own exit code (or 1). 124 timed out, 125 lost (host reset, or a `--bench` run that a daemon restart interrupted; other jobs survive a daemon restart), 130 cancelled.
 - Client codes: 2 usage, 66 no such job, 69 daemon unreachable, 70 daemon error, 75 rate limited or over quota, 77 token missing or not allowed, 78 daemon older than this client.
+- A failed job prints `why:` and `try:` lines when the log makes the cause plain (a missing package, a missing file, out of memory, a port in use, a full disk, a service that is down, a setup that died within seconds). It is in `show --json` as `triage`, and in `dgxq digest` and `dgxq last`. Fix that cause. Do not just resubmit.
 - `dgxq show <id>`: read `state`, `reason`, and `metrics`. For a bench, read `valid` and the reasons before reporting. Power fields: `avg_power_w`, `max_power_w`, `avg_busy_power_w`.
 - Report, with every local benchmark: tokens per second, busy watts, and tokens per second per watt. Keep queue wait separate from run time. For a 122B model, record stack up unloaded, model resident idle, and the decode.
 - For a benchmark, pass `--require-input` for every dataset and `--expect-count` for the size of the full set. Never report a subset as the result.

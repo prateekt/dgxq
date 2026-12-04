@@ -159,6 +159,12 @@ A job cannot leave a server running on purpose. To keep a model warm, use `--kee
 
 Queue order is: jobs marked `front` first; then priority, which rises by one level for every `DGXQ_AGING_S` seconds a job waits; then owner round-robin, where the owner with fewer starts in the last 24 hours goes first; then submission order.
 
+### Catching mistakes early
+
+`--check` on a submit runs a read-only preflight at the daemon: the working directory exists, the command resolves on `PATH` (or in the job's `VIRTUAL_ENV`), `--require-input` files exist and match their hashes, the `--model` is installed on a reachable Ollama endpoint, the `--needs-stack` compose file exists, and a local `--checkout` repository and ref exist. Any problem refuses the job with HTTP 422 and the full list, so nothing is queued. Remote repositories are never contacted, and a check that cannot be answered (an Ollama that is down) is not reported as a problem. `--dry-run` does the same check, prints it, queues nothing, and exits 2 when there are problems. A job queued with `--check` is checked again when it reaches the front of the queue.
+
+When a job fails, `dgxq/triage.py` reads the failure reason and the tail of the log and names the cause with a fix: `why:` and `try:` lines after `dgxq run`, `triage` in the job record, and a `why` on each failure in the digest. It matches known causes only (missing package, missing file or command, out of memory, port in use, full disk, service down, GPU driver, syntax error, exit 137, and the queue's own refusals) and says nothing otherwise.
+
 ## Deploying
 
 The Mac repo is the source of truth. From a clean checkout:

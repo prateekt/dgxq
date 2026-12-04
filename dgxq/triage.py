@@ -1,0 +1,101 @@
+"""Why a job failed, in a sentence, and what to try. Read from the failure reason and the tail of its log.
+
+The queue already marks a job that dies within a few seconds as a setup failure. This names the cause when the log
+makes it plain (a missing package, a missing file, out of memory, a port in use) so the person or agent reading the
+result fixes the right thing instead of re-reading 200 lines. It never guesses: no match, no triage.
+"""
+
+from __future__ import annotations
+
+import re
+
+# (kind, pattern over the log tail, summary, hint). First match wins, so specific patterns come first.
+TAIL_RULES = [
+    ("missing_package", re.compile(r"(?:ModuleNotFoundError: No module named|ImportError: No module named) '?([\w.\-]+)"),
+     "missing Python package {0}",
+     "the Python that ran the job does not have it. Use --checkout REPO@REF --requirements FILE so a virtualenv with "
+     "your packages is built once and reused, rather than installing on the Spark by hand"),
+    ("out_of_memory", re.compile(r"CUDA out of memory|OutOfMemoryError|cudaErrorMemoryAllocation|std::bad_alloc|"
+                                 r"MemoryError|Cannot allocate memory"),
+     "ran out of memory",
+     "`dgxq fit MODEL --extra-mb N` before queueing shows whether it fits; `dgxq models` shows what is resident and "
+     "which GPU processes hold memory"),
+    ("not_found", re.compile(r"FileNotFoundError: \[Errno 2\] No such file or directory: '([^']+)'|"
+                             r"(?:bash|sh|zsh): (?:line \d+: )?([^\s:]+): (?:command not found|No such file or directory)"),
+     "file or command not found: {0}",
+     "a path on your laptop does not exist on the Spark. Use --checkout so the code is there, an absolute path on "
+     "the Spark, and `--check` to catch this before queueing"),
+    ("permission", re.compile(r"PermissionError: \[Errno 13\][^\n]*?'?([^'\n]*)'?$|Permission denied", re.M),
+     "permission denied",
+     "the file is not readable or executable by the user the queue runs as"),
+    ("port_in_use", re.compile(r"Address already in use|\[Errno 98\]"),
+     "a port is already in use",
+     "another process on the Spark holds it; `dgxq models` and `docker ps` show what is running"),
+    ("disk_full", re.compile(r"No space left on device|\[Errno 28\]"),
+     "the disk is full",
+     "free space or point the job's output at a bigger volume; `dgxq doctor` shows free disk"),
+    ("service_down", re.compile(r"ConnectionRefusedError|Connection refused|Max retries exceeded with url"),
+     "a service the job calls is not answering",
+     "if it is a compose stack, use --needs-stack so dgxq brings it up first; if it is Ollama, `dgxq models` shows "
+     "whether the endpoint answers"),
+    ("gpu_error", re.compile(r"NVIDIA-SMI has failed|CUDA error: (?:unknown error|no CUDA-capable device)|"
+                             r"Failed to initialize NVML"),
+     "the GPU driver is not answering",
+     "this is the box, not your code; `dgxq doctor` and tell the user"),
+    ("syntax_error", re.compile(r"(?:SyntaxError|IndentationError|TabError): ([^\n]*)"),
+     "a Python syntax error: {0}",
+     "a mistake in the code, not the environment"),
+]
+
+REASON_RULES = [
+    ("preflight", re.compile(r"^preflight check: "), "something it needs was not there when it reached the front of the queue",
+     "the reason names it; `--dry-run` before queueing reports the same"),
+    ("workspace", re.compile(r"^workspace: "), "the checkout could not be made",
+     "see the reason for which ref, repository or requirements failed"),
+    ("stack", re.compile(r"^stack: "), "the compose stack could not be brought up",
+     "see the reason; `docker compose -f FILE config` on the file shows mistakes in it"),
+    ("refused_memory", re.compile(r"^memory admission|^model .* needs \d+ MB"), "not enough memory to start",
+     "`dgxq models` shows what holds memory; `dgxq fit MODEL` says what fits"),
+    ("refused_disk", re.compile(r"^disk admission"), "not enough disk space to start", "`dgxq doctor` shows free disk"),
+    ("timeout", re.compile(r"timed out|timeout", re.I), "it ran past its time limit",
+     "raise --timeout, or use `dgxq progress` and `--stall-timeout` so a slow job can be told from a stuck one"),
+    ("stalled", re.compile(r"stall|no output", re.I), "it stopped writing output",
+     "it hung; the log's last lines show where"),
+    ("lost", re.compile(r"lost|daemon restart|reboot", re.I), "the job was lost to a restart",
+     "add --resumable to jobs that can safely run again"),
+]
+
+
+def classify(job: dict) -> dict | None:
+    """{kind, summary, hint, fast} for a failed or lost job, or None when nothing clear can be said."""
+    if job.get("state") not in ("failed", "lost"):
+        return None
+    reason = (job.get("reason") or "").strip()
+    tail = (job.get("reason_tail") or "")[-3000:]
+    fast = job.get("tag") == "setup_failure"
+    for kind, pattern, summary, hint in REASON_RULES:
+        if reason and pattern.search(reason):
+            return {"kind": kind, "summary": summary, "hint": hint, "fast": fast}
+    for kind, pattern, summary, hint in TAIL_RULES:
+        found = pattern.search(tail)
+        if found:
+            groups = [g for g in found.groups() if g] or ["?"]
+            return {"kind": kind, "summary": summary.format(groups[0].strip()[:80]), "hint": hint, "fast": fast}
+    if job.get("exit_code") == 137:
+        return {"kind": "killed", "summary": "killed (exit 137)",
+                "hint": "usually the kernel's out-of-memory killer; `dgxq fit MODEL` before queueing", "fast": fast}
+    if fast:
+        return {"kind": "setup", "summary": "it failed within seconds, before doing any work",
+                "hint": "look at the first lines of the log; `--check` catches a missing command, directory or "
+                        "input before the job is queued", "fast": True}
+    return None
+
+
+def lines(job: dict) -> list[str]:
+    """Two short lines for a result: why, and what to try."""
+    found = job.get("triage") or classify(job)
+    if not found:
+        return []
+    why = found["summary"] + (" (a setup failure: it died within seconds)" if found["fast"] and found["kind"] != "setup"
+                              else "")
+    return [f"why: {why}", f"try: {found['hint']}"]

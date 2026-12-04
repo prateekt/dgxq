@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import CAPABILITIES, __version__
 from .store import TERMINAL, Store
-from . import auth, durable, ergonomics, models, notify, ollama, reaper, reservations, sdnotify, stacks, usage, webhook, workspace
+from . import auth, durable, ergonomics, models, notify, ollama, preflight, reaper, reservations, sdnotify, stacks, usage, webhook, workspace
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -96,7 +96,8 @@ def validate_submission(body: dict) -> dict:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}")
     # A bench is always timed: its power numbers are the point of running it.
     clean = {"argv": argv, "env": env, "cwd": cwd, "timeout": timeout, "priority": priority,
-             "timed": bool(body.get("timed")) or kind == "bench", "kind": kind}
+             "timed": bool(body.get("timed")) or kind == "bench", "kind": kind,
+             "check_only": bool(body.get("check"))}  # checked again when the job reaches the front of the queue
     allow_noisy = bool(body.get("allow_noisy"))
     if allow_noisy and kind != "bench":
         raise ValueError("allow_noisy only applies to bench jobs")
@@ -312,7 +313,15 @@ class Handler(BaseHTTPRequestHandler):
                 name, admin = self.who()
                 if not admin:
                     body["owner"] = name  # an owner token cannot submit as someone else
-                return self.submit_job(validate_submission(body))
+                clean = validate_submission(body)
+                if body.get("check") or body.get("dry_run"):
+                    problems = preflight.check(clean)
+                    if body.get("dry_run"):
+                        return self.send_json(200, {"dry_run": True, "ok": not problems, "problems": problems})
+                    if problems:
+                        return self.send_json(422, {"error": "preflight failed: " + "; ".join(problems),
+                                                    "problems": problems})
+                return self.submit_job(clean)
             if path == "/v1/owners":
                 _, admin = self.who()
                 if not admin:

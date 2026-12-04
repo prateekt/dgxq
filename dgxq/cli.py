@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import progress
+from . import progress, triage
 
 DEFAULT_URL = "http://127.0.0.1:7878"
 FORWARD_ENV = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "LD_LIBRARY_PATH",
@@ -211,6 +211,8 @@ def _needs(args, kind: str) -> dict:
         needs["checkout"] = "--checkout"
     if args.needs_stack:
         needs["stack"] = "--needs-stack"
+    if args.check or args.dry_run:
+        needs["check"] = "--check" if args.check else "--dry-run"
     return needs
 
 
@@ -327,7 +329,20 @@ def cmd_submit(args, wait: bool = False) -> int:
         "keep_warm": args.keep_warm,
         "notify": bool(args.notify),
         "ollama_url": args.ollama_url,
+        "check": bool(args.check or args.dry_run),
+        "dry_run": bool(args.dry_run),
     }
+    if args.dry_run:
+        result = api("POST", "/v1/jobs", body)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        elif result["ok"]:
+            print("dgxq: preflight ok: nothing in the way (nothing was queued)")
+        else:
+            print("dgxq: preflight found problems (nothing was queued):", file=sys.stderr)
+            for problem in result["problems"]:
+                print(f"  - {problem}", file=sys.stderr)
+        return 0 if result["ok"] else EX_USAGE
     job = api("POST", "/v1/jobs", body)
     status = api("GET", "/v1/status")
     ahead = len(status["queued"]) - 1 + len(status.get("running_all") or [])
@@ -430,6 +445,8 @@ def follow(job_id: int, show_logs: bool) -> int:
             if job.get("reason"):
                 summary += f" ({job['reason']})"
             print(summary, file=sys.stderr)
+            for line in triage.lines(job):
+                print(f"dgxq: {line}", file=sys.stderr)
             power = job.get("metrics", {}).get("power")
             if power:
                 print("dgxq: power " + json.dumps(power), file=sys.stderr)
@@ -746,6 +763,7 @@ def job_outcome(job: dict) -> list[str]:
     if ended:
         parts.append(f"ended {_clock(ended)} ({duration(time.time() - ended)} ago)")
     lines.append("  " + ", ".join(parts) + f"; {job.get('project') or '-'}/{job.get('owner') or '-'}")
+    lines.extend("  " + line for line in triage.lines(job))
     power = metrics.get("power") or {}
     if power.get("avg_power_w") is not None:
         text = f"power avg {power['avg_power_w']:g} W"
@@ -821,6 +839,8 @@ def render_digest(d: dict) -> list[str]:
             out.append(line)
             if f.get("last_line"):
                 out.append(f"      last output: {f['last_line'][:140]}")
+            if f.get("why"):
+                out.append(f"      why: {f['why']}")
     if d["attention"]:
         out.append("needs a look:")
         for a in d["attention"]:
@@ -1206,6 +1226,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--stack-project", metavar="NAME", help="the compose project name for --needs-stack")
         p.add_argument("--stack-wait", type=float, default=300.0, metavar="S",
                        help="seconds to wait for the stack to be healthy (default 300)")
+        p.add_argument("--check", action="store_true",
+                       help="preflight at submit time: refuse the job now if its directory, command, inputs, model, "
+                            "compose file or repository are not there, instead of failing after the queue wait")
+        p.add_argument("--dry-run", action="store_true", dest="dry_run",
+                       help="run the --check preflight, print the result, and queue nothing")
         p.add_argument("--notify", action="store_true",
                        help="send the webhook (DGXQ_WEBHOOK_URL on the daemon) when this job ends, "
                             "whether it succeeded, failed or was lost")
