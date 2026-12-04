@@ -232,6 +232,11 @@ def clean_slate(store, job, now=None) -> dict:
     return actions
 
 
+def _known(full_id: str, short_ids) -> bool:
+    """`docker ps` prints 12-character ids and `docker inspect` the full one, so compare by prefix."""
+    return any(full_id.startswith(short) for short in short_ids if short)
+
+
 def _reap_containers(store, job, snap, others, actions) -> None:
     """Stop and remove the containers this job created; leave the rest for their owners.
 
@@ -241,15 +246,15 @@ def _reap_containers(store, job, snap, others, actions) -> None:
     A container that was already there and only restarted by the job (a stack `compose up` reused) is stopped, never
     removed. The Ollama host is never the job's to stop.
     """
-    before_running = set(snap.get("containers") or [])
-    before_all = set(snap.get("all_containers") or snap.get("containers") or [])
-    running_now = set(docker.running_ids() or [])
+    before_running = snap.get("containers") or []
+    before_all = snap.get("all_containers") or snap.get("containers") or []
+    running_now = docker.running_ids()
     everything = docker.all_ids()
-    if everything is None:
+    if running_now is None or everything is None:
         return
-    created = [cid for cid in everything if cid not in before_all]
-    restarted = {cid for cid in running_now if cid in before_all and cid not in before_running}
-    rows = docker.inspect(created + sorted(restarted))
+    created = [cid for cid in everything if not _known(cid, before_all)]
+    restarted_ids = [cid for cid in running_now if _known(cid, before_all) and not _known(cid, before_running)]
+    rows = docker.inspect(created + restarted_ids)
     other_starts = [j["started_at"] for j in others if j.get("started_at")]
     stop_ids, remove_ids, stopped, removed, deferred = [], [], [], [], []
     for row in rows:
@@ -262,12 +267,12 @@ def _reap_containers(store, job, snap, others, actions) -> None:
         if neighbour or held:
             deferred.append(row)
             continue
-        if row["id"] in restarted:
-            if row["id"] in running_now:
+        if _known(row["id"], before_all):  # restarted: it was here before the job
+            if row["running"]:
                 stop_ids.append(row["id"])
                 stopped.append(row["name"])
             continue
-        if row["id"] in running_now:
+        if row["running"]:
             stop_ids.append(row["id"])
         remove_ids.append(row["id"])
         stopped.append(row["name"])
@@ -278,7 +283,6 @@ def _reap_containers(store, job, snap, others, actions) -> None:
         # Stop worked, removal did not: say so, and keep the ids so the janitor tries again.
         deferred.extend(r for r in rows if r["id"] in remove_ids)
         removed = []
-        remove_ids = []
     actions["stopped"] = stopped
     actions["removed"] = removed
     actions["deferred"].extend({"container": r["name"]} for r in deferred)
@@ -412,29 +416,33 @@ class Janitor(threading.Thread):
                 pending.setdefault(cid, job["id"])
         if not pending:
             return []
-        present = set(docker.all_ids() or [])
-        rows = docker.inspect([cid for cid in pending if cid in present])
-        gone = []
+        # inspect fails for the whole list when one id is gone, so ask one id at a time
+        found = {}
+        for cid in pending:
+            for row in docker.inspect([cid]):
+                found[cid] = row
         removable = []
-        for row in rows:
+        for cid, row in found.items():
             if row.get("project") and self.store.stack_holders(row["project"]):
                 continue
             removable.append(row)
+        gone = set()
         if removable:
             docker.stop([r["id"] for r in removable if r["running"]])
             if docker.remove([r["id"] for r in removable]):
-                gone = [r["id"] for r in removable]
+                gone = {r["id"] for r in removable}
                 self.store.add_event("info", "containers_removed",
                                      "removed containers left by earlier jobs: " + ", ".join(r["name"] for r in removable),
                                      {"containers": [r["name"] for r in removable]})
-        still = (set(pending) & present) - set(gone)  # gone from docker already, or removed now: forget them
+        # Still in docker and not removed: keep it for next time. Gone from docker already: forget it.
+        still = {cid for cid, row in found.items() if row["id"] not in gone}
         for job in jobs:
             reaped = (job.get("metrics") or {}).get("reaper") or {}
             mine = reaped.get("deferred_containers") or []
             kept = [cid for cid in mine if cid in still]
             if kept != mine:
                 self.store.merge_metrics(job["id"], reaper={**reaped, "deferred_containers": kept})
-        return gone
+        return sorted(gone)
 
     def housekeep(self, force=False) -> dict | None:
         """Retention, at most once per housekeeping interval. Only when a home directory is known."""

@@ -31,6 +31,16 @@ def save(state):
     os.replace(tmp, os.environ["FAKE_DOCKER_STATE"])
 
 
+def full_id(cid):
+    """Docker's full ids are 64 characters; `ps` prints the first 12. Fake ids are padded the same way."""
+    return cid.ljust(64, "0")
+
+
+def matches(container, ids):
+    full = full_id(container["id"])
+    return any(full.startswith(x) or x in (container["name"], container["id"]) for x in ids)
+
+
 def main(argv):
     state = load()
     if state.get("fail") == "hang":
@@ -45,15 +55,15 @@ def main(argv):
         only_running = "-a" not in argv and "-aq" not in argv
         for c in state["containers"]:
             if not only_running or c["running"]:
-                print(c["id"])
+                print(c["id"][:12])
         return 0
     if cmd == "inspect":
         ids = [a for a in argv[1:] if not a.startswith("-")]
-        found = [c for c in state["containers"] if c["id"] in ids or c["name"] in ids]
+        found = [c for c in state["containers"] if matches(c, ids)]
         out = []
         for c in found:
             out.append({
-                "Id": c["id"],
+                "Id": full_id(c["id"]),
                 "Name": "/" + c["name"],
                 "Created": c["created"],
                 "Config": {"Image": c["image"], "Labels": {
@@ -70,7 +80,7 @@ def main(argv):
         before = len(state["containers"])
         kept = []
         for c in state["containers"]:
-            if c["id"] in ids or c["name"] in ids:
+            if matches(c, ids):
                 if c["running"]:
                     print("cannot remove a running container", file=sys.stderr)
                     return 1
@@ -82,7 +92,7 @@ def main(argv):
     if cmd == "stop":
         ids = argv[1:]
         for c in state["containers"]:
-            if c["id"] in ids or c["name"] in ids:
+            if matches(c, ids):
                 c["running"] = False
         save(state)
         return 0

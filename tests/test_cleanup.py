@@ -153,6 +153,33 @@ class ContainerRemovalTest(OllamaBase):
         names = {c["name"]: c for c in self.state()["containers"]}
         self.assertFalse(names["stack-web"]["running"])
 
+    def test_a_running_container_with_a_long_id_is_stopped_then_removed(self):
+        # Docker's `ps` prints 12-character ids and `inspect` the full one. A short id must not hide a running container.
+        self.start()
+        code = (self.writer("probe-container-with-a-long-name", running=True)
+                .replace("'id-probe-container-with-a-long-name'", "'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6'"))
+        job = self.done(self.submit([PY, "-c", code]))
+        self.assertEqual(job["metrics"]["reaper"]["removed"], ["probe-container-with-a-long-name"])
+        self.assertEqual(job["metrics"]["reaper"]["deferred"], [])
+        self.assertNotIn("probe-container-with-a-long-name", [c["name"] for c in self.state()["containers"]])
+
+    def test_a_restarted_container_with_a_long_id_is_stopped_and_never_removed(self):
+        self.box.add_container("stack-web-with-a-long-name", image="app:1", running=False,
+                               created="2020-01-01T00:00:00Z", project="stack")
+        self.box.docker_state["containers"][-1]["id"] = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+        self.box.save_docker()
+        restart = ("import json,os\n"
+                   "p=os.environ['FAKE_DOCKER_STATE']\n"
+                   "s=json.load(open(p))\n"
+                   "[c.update(running=True) for c in s['containers'] if c['name']=='stack-web-with-a-long-name']\n"
+                   "json.dump(s,open(p,'w'))\n")
+        self.start()
+        job = self.done(self.submit([PY, "-c", restart]))
+        self.assertEqual(job["metrics"]["reaper"]["removed"], [], "a container that was already there is kept")
+        self.assertEqual(job["metrics"]["reaper"]["stopped"], ["stack-web-with-a-long-name"])
+        names = {c["name"]: c for c in self.state()["containers"]}
+        self.assertFalse(names["stack-web-with-a-long-name"]["running"])
+
     def test_a_deferred_container_waits_for_the_janitor_and_a_queued_stack_keeps_it(self):
         from dgxq.reaper import Janitor
         self.start()
@@ -167,7 +194,8 @@ class ContainerRemovalTest(OllamaBase):
         job = self.store.submit(argv=["true"], label="t")
         self.store.update(job, state="done")
         self.store.merge_metrics(job, reaper={"deferred_containers": ["id-left-behind", "id-already-gone"]})
-        self.assertEqual(Janitor(self.store).sweep_deferred_containers(), ["id-left-behind"])
+        removed = Janitor(self.store).sweep_deferred_containers()
+        self.assertEqual([r[:14] for r in removed], ["id-left-behind"], "the full id is returned, not the short one")
         self.assertNotIn("left-behind", [c["name"] for c in self.state()["containers"]])
         self.assertEqual(self.store.get(job)["metrics"]["reaper"]["deferred_containers"], [])
 
