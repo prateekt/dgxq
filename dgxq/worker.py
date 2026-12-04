@@ -22,8 +22,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import (ergonomics, models, notify, progress, provenance, reservations, runtimes, stacks, stages,
-               workspace)
+from . import (capture, docker, ergonomics, models, notify, progress, provenance, reservations, runtimes, sessions,
+               stacks, stages, workspace)
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -159,6 +159,7 @@ class Worker(threading.Thread):
         self.poll_s = poll_s
         self.janitor = janitor
         self.wake = threading.Event()
+        self.session_wake = threading.Event()
         self.stopping = threading.Event()
         self.last_tick = time.monotonic()
         self._notify_at = 0.0
@@ -374,6 +375,7 @@ class Worker(threading.Thread):
     def stop(self) -> None:
         self.stopping.set()
         self.wake.set()
+        self.session_wake.set()
 
     # -- admission ------------------------------------------------------
 
@@ -507,7 +509,8 @@ class Worker(threading.Thread):
         log_path = self.log_path(job_id)
         exit_path = job_dir / "exit.json"
         exit_path.unlink(missing_ok=True)
-        self.store.update(job_id, exit_file=str(exit_path))
+        if not job.get("session"):
+            self.store.update(job_id, exit_file=str(exit_path))
 
         state, reason, exit_code = "failed", "worker error", None
         run_info = {}
@@ -538,6 +541,20 @@ class Worker(threading.Thread):
             run_info["power_cap_changed_by_dgxq"] = False
             sampler = power.PowerSampler()
             sampler.start()
+
+        if ended_at is None and job.get("session"):
+            run_started = time.monotonic()
+            self.store.update(job_id, run_started_at=self.store.clock())
+            try:
+                exit_code, state, reason = sessions.run_session(
+                    self, job, job_dir, env, job["cwd"] or None, log_path)
+            finally:
+                ended_at = self.store.clock()
+                if sampler is not None:
+                    run_info["power"] = sampler.finish()
+                    run_info["_samples"] = sampler.samples
+            run_s = time.monotonic() - run_started
+            phases["run_s"] = round(run_s, 3)
 
         if ended_at is None:
             run_started = time.monotonic()
@@ -592,7 +609,26 @@ class Worker(threading.Thread):
 
         self._add_stages(job, snap, ended_at, run_info, bench)
         reap_t0 = time.monotonic()
+        stack_capture = None
+        fresh_job = self.store.get(job_id) or job
+        if job.get("stack") and fresh_job.get("job_dir"):
+            stack_rows = docker.project_containers(job["stack"]["project"])
+            if stack_rows:
+                stack_capture = capture.capture_containers(
+                    fresh_job["job_dir"], stack_rows, collect=job.get("collect") or ())
         actions = self.reap_after(job, snap)
+        if stack_capture:
+            prev = actions.get("captured") or {}
+            merged = {
+                "captured": list(dict.fromkeys([*stack_capture.get("captured", []), *prev.get("captured", [])])),
+            }
+            collected = [*stack_capture.get("collected", []), *prev.get("collected", [])]
+            errors = [*stack_capture.get("collect_errors", []), *prev.get("collect_errors", [])]
+            if collected:
+                merged["collected"] = collected
+            if errors:
+                merged["collect_errors"] = errors
+            actions["captured"] = merged
         phases["reaper_s"] = round(time.monotonic() - reap_t0, 3)
         if bench is not None:
             report = bench.finish(state, exit_code)

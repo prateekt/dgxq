@@ -52,7 +52,11 @@ Run and watch:
 | `dgxq wait <id> [-q]` | stream a queued job's output and exit with its code |
 | `dgxq logs <id> [-f]` | print a job's output, `-f` to follow |
 | `dgxq show <id>` | full record as JSON: state, reason, metrics, power, bench verdict |
-| `dgxq artifacts <id> [--json]` | files the job left in `$DGXQ_JOB_DIR` |
+| `dgxq artifacts <id> [--cat PATH] [--out FILE] [--json]` | list files the job left in `$DGXQ_JOB_DIR` (including captured `containers/*.log` and `collected/`), or read one with `--cat PATH` |
+| `dgxq session start [flags] [--idle 3m] [--ttl 20m] [--wait]` | queue a multi-step workflow session (keeps `--needs-stack` and containers alive across turns; auto-closes on idle or TTL). Use this instead of detached `sleep` jobs |
+| `dgxq session exec <id> [--cwd DIR] [--timeout S] [--shell] -- <cmd>` | run one command inside your open session and stream its output (a failed step leaves the session open for debugging) |
+| `dgxq session end <id> [--no-wait]` | close your session, save container logs/collected files, and tear down its stack immediately |
+| `dgxq session list [-n N] [--json]` / `dgxq session show <id> [--json]` | inspect open or recent sessions and their steps |
 | `dgxq cancel <id>` | cancel your queued or running job |
 | `dgxq list [--state S] [--match TEXT] [-n N] [--json]` | recent and current jobs |
 | `dgxq search <text> [-n N] [--json]` | find jobs by label, command, or project |
@@ -111,7 +115,8 @@ Flags for `run` and `submit`:
 | `--lease S`, `--max-wait S` | cancel if nobody heartbeats for S seconds, or if still queued after S seconds |
 | `--notify` | send the webhook when this job ends, whatever the outcome (the daemon needs `DGXQ_WEBHOOK_URL`). Use it on long unattended work |
 | `--checkout REPO@REF`, `--requirements FILE` | run in a clean checkout of that commit instead of whatever is in a directory. REPO is a path or URL the Spark can read, REF a sha, branch or tag; `REPO#12` is pull request 12. `--cwd` is then a path inside the checkout. `--requirements` (a file in the checkout) builds a virtualenv once, shared by every job with the same file, first on `PATH`. The resolved sha is recorded. A failed checkout or install fails the job at once with `tag: setup_failure` and the reason. Use it for anything you will report, so the number names its code |
-| `--needs-stack COMPOSE_FILE`, `--stack-project NAME`, `--stack-wait S` | the job needs this compose stack up. dgxq runs `docker compose up -d --wait` first (waiting up to S seconds, default 300), runs your job, and takes the stack down afterward only if dgxq started it and no other queued or running job needs it. A stack that was already running is used and never stopped. With `--checkout` the file is a path inside it. A bench is not made noisy by its own stack. A stack that will not start fails the job at once with `tag: setup_failure`. Do not run `docker compose up` yourself for a job; `dgxq stacks` lists what dgxq started and who needs it |
+| `--needs-stack COMPOSE_FILE`, `--stack-project NAME`, `--stack-wait S` | the job needs this compose stack up. dgxq runs `docker compose up -d --wait` first (waiting up to S seconds, default 300), runs your job, saves container logs (`containers/*.log`) into `$DGXQ_JOB_DIR`, and takes the stack down afterward only if dgxq started it and no other queued or running job needs it. A stack that was already running is used and never stopped. With `--checkout` the file is a path inside it. A bench is not made noisy by its own stack. A stack that will not start fails the job at once with `tag: setup_failure`. Do not run `docker compose up` yourself for a job; `dgxq stacks` lists what dgxq started and who needs it |
+| `--collect CONTAINER:PATH` | copy this file out of a container or compose service into `$DGXQ_JOB_DIR/collected/` before teardown (repeatable). Read it afterwards with `dgxq artifacts <id> --cat PATH` |
 | `--resumable`, `--max-attempts N` | requeue at the front if lost to a daemon restart or host reset (default 3 attempts) |
 | `--json` | print the job record as JSON |
 | `--wait` | on `submit`, stream and exit like `run` |
@@ -158,7 +163,9 @@ Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a
 When a job ends, however it ends, dgxq stops every process the job started (even daemonised ones that left the process group), unloads the models the job loaded, stops and removes containers it created (and stops containers it only restarted), then verifies RAM, GPU processes, and models. Anything left raises a `residue_left` alert in `dgxq events`. A `gpu` job starts only after idle models are unloaded, so it gets the GPU memory to itself.
 
 So:
-- A job cannot leave a server running on purpose. Do not start a daemon from a job and expect it to stay.
+- A job cannot leave a server running on purpose. Do not start a daemon or submit a detached `sleep` job to keep containers alive.
+- For multi-step interactive workflows against a stack, use `dgxq session start --needs-stack ... --idle 3m --ttl 20m --wait`, run steps with `dgxq session exec <id> -- <cmd>`, and finish with `dgxq session end <id>`.
+- For post-job results and failure logs after teardown, read `dgxq artifacts <id>` and `dgxq artifacts <id> --cat containers/<service>.log` (or pass `--collect SERVICE:/path/in/container`).
 - To keep a model warm for the next job, use `--keep-warm S` on the job, or `dgxq pin <model>` for a long session. Unpin your own pins when done.
 - Restore the model to unloaded if the run found it unloaded. Stop privacy containers only when your run started them.
 

@@ -16,7 +16,7 @@ from . import fairness, progress, triage
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -64,6 +64,9 @@ JOB_COLUMNS = {
     "requirements": "TEXT",
     # version 8: a compose stack the job needs up while it runs: {file, project, wait}
     "stack": "TEXT",
+    # version 9: workflow session config {idle_s, ttl_s} and --collect CONTAINER:PATH specs
+    "session": "TEXT",
+    "collect": "TEXT",
 }
 
 EVENTS_SQL = """
@@ -87,10 +90,28 @@ CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS session_steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    argv TEXT NOT NULL,
+    cwd TEXT,
+    env TEXT,
+    timeout REAL,
+    state TEXT NOT NULL,
+    exit_code INTEGER,
+    reason TEXT,
+    queued_at REAL NOT NULL,
+    started_at REAL,
+    ended_at REAL,
+    log_path TEXT
+);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, priority, id);
+CREATE INDEX IF NOT EXISTS session_steps_job ON session_steps (job_id, seq);
 """
 
-JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress", "checkout", "stack")
+JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress", "checkout", "stack",
+               "session", "collect")
 
 
 def run_seconds(job) -> float | None:
@@ -214,7 +235,7 @@ class Store:
         job = dict(row)
         for field in JSON_FIELDS:
             value = job.get(field)
-            default = {} if field in ("env", "metrics", "snapshot", "progress", "checkout", "stack") else []
+            default = {} if field in ("env", "metrics", "snapshot", "progress", "checkout", "stack", "session") else []
             job[field] = json.loads(value) if value else default
         job["timed"] = bool(job["timed"])
         job["cancel_requested"] = bool(job["cancel_requested"])
@@ -605,3 +626,81 @@ class Store:
             else:
                 cur = self._db.execute("UPDATE holds SET released=1 WHERE released=0 AND owner IS ?", (owner,))
             return cur.rowcount
+
+    # -- workflow sessions ---------------------------------------------
+
+    def _step_view(self, row):
+        if row is None:
+            return None
+        step = dict(row)
+        step["argv"] = json.loads(step["argv"]) if step.get("argv") else []
+        step["env"] = json.loads(step["env"]) if step.get("env") else {}
+        step["terminal"] = step["state"] in TERMINAL
+        return step
+
+    def add_session_step(self, job_id: int, argv: list[str], cwd=None, env=None, timeout=None) -> dict:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS n FROM session_steps WHERE job_id=?", (job_id,)).fetchone()
+            seq = int(row["n"]) + 1
+            cur = self._db.execute(
+                "INSERT INTO session_steps(job_id,seq,argv,cwd,env,timeout,state,queued_at) VALUES(?,?,?,?,?,?,?,?)",
+                (job_id, seq, json.dumps(argv), cwd, json.dumps(env or {}), timeout, "queued", self.clock()))
+            return self.get_session_step(int(cur.lastrowid))
+
+    def get_session_step(self, step_id: int):
+        with self._lock:
+            row = self._db.execute("SELECT * FROM session_steps WHERE id=?", (step_id,)).fetchone()
+            return self._step_view(row)
+
+    def session_steps(self, job_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM session_steps WHERE job_id=? ORDER BY seq", (job_id,)).fetchall()
+            return [self._step_view(r) for r in rows]
+
+    def next_session_step(self, job_id: int):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM session_steps WHERE job_id=? AND state='queued' ORDER BY seq LIMIT 1",
+                (job_id,)).fetchone()
+            return self._step_view(row)
+
+    def start_session_step(self, step_id: int, log_path: str) -> None:
+        with self._lock:
+            self._db.execute(
+                "UPDATE session_steps SET state='running', started_at=?, log_path=? WHERE id=?",
+                (self.clock(), log_path, step_id))
+
+    def finish_session_step(self, step_id: int, state: str, exit_code, reason=None) -> None:
+        with self._lock:
+            self._db.execute(
+                "UPDATE session_steps SET state=?, exit_code=?, reason=?, ended_at=? WHERE id=?",
+                (state, exit_code, reason, self.clock(), step_id))
+
+    def cancel_pending_session_steps(self, job_id: int, reason: str) -> int:
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE session_steps SET state='cancelled', reason=?, ended_at=? WHERE job_id=? AND state='queued'",
+                (reason, self.clock(), job_id))
+            return cur.rowcount
+
+    def request_session_end(self, job_id: int, owner=None, force: bool = False) -> str:
+        with self._lock:
+            job = self.get(job_id)
+            if job is None:
+                return "missing"
+            if not job.get("session"):
+                raise ValueError(f"job {job_id} is not a session")
+            if owner is not None and not force and job.get("owner") not in (None, owner):
+                raise PermissionError(f"session {job_id} belongs to {job.get('owner')}")
+            if job["state"] in TERMINAL:
+                return job["state"]
+            if job["state"] == "queued":
+                self.finish(job_id, "cancelled", None, "session closed before starting")
+                return "cancelled"
+            self.kv_set(f"session_end:{job_id}", "1")
+            return "closing"
+
+    def session_end_requested(self, job_id: int) -> bool:
+        return self.kv_get(f"session_end:{job_id}") == "1"

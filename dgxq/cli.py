@@ -211,6 +211,8 @@ def _needs(args, kind: str) -> dict:
         needs["checkout"] = "--checkout"
     if args.needs_stack:
         needs["stack"] = "--needs-stack"
+    if getattr(args, "collect", None):
+        needs["collect"] = "--collect"
     if args.check or args.dry_run:
         needs["check"] = "--check" if args.check else "--dry-run"
     return needs
@@ -329,6 +331,7 @@ def cmd_submit(args, wait: bool = False) -> int:
         "keep_warm": args.keep_warm,
         "notify": bool(args.notify),
         "ollama_url": args.ollama_url,
+        "collect": args.collect or None,
         "check": bool(args.check or args.dry_run),
         "dry_run": bool(args.dry_run),
     }
@@ -553,6 +556,22 @@ def cmd_list(args) -> int:
 
 
 def cmd_artifacts(args) -> int:
+    if getattr(args, "cat", None):
+        qs = urllib.parse.urlencode({"path": args.cat})
+        res = api("GET", f"/v1/jobs/{args.id}/artifacts?{qs}")
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        if getattr(args, "out", None):
+            Path(args.out).write_text(res["text"], encoding="utf-8")
+            print(f"wrote {res['bytes']} bytes to {args.out}" + (" (truncated)" if res.get("truncated") else ""))
+            return 0
+        sys.stdout.write(res["text"])
+        if res["text"] and not res["text"].endswith("\n"):
+            sys.stdout.write("\n")
+        if res.get("truncated"):
+            print("dgxq: artifact output was truncated", file=sys.stderr)
+        return 0
     rows = api("GET", f"/v1/jobs/{args.id}/artifacts")["artifacts"]
     if args.json:
         print(json.dumps(rows, indent=2))
@@ -1048,6 +1067,225 @@ def cmd_stacks(args) -> int:
     return 0
 
 
+def cmd_session_start(args) -> int:
+    needs = {"session": "dgxq session"}
+    if args.checkout:
+        needs["checkout"] = "--checkout"
+    if args.needs_stack:
+        needs["stack"] = "--needs-stack"
+    if args.collect:
+        needs["collect"] = "--collect"
+    if args.check or args.dry_run:
+        needs["check"] = "--check" if args.check else "--dry-run"
+    require_capabilities(needs)
+
+    local = is_local(base_url())
+    checkout = None
+    if args.requirements and not args.checkout:
+        die("--requirements names a file inside a --checkout")
+    if args.checkout:
+        from . import workspace
+        try:
+            checkout = workspace.parse_spec(args.checkout)
+            workspace.check_subdir(args.cwd)
+        except ValueError as exc:
+            die(str(exc))
+        here = os.path.expanduser(checkout["repo"])
+        if local and "://" not in here and ":" not in here and os.path.isdir(here):
+            checkout["repo"] = os.path.abspath(here)
+
+    stack = None
+    if args.needs_stack:
+        if not args.stack_project:
+            die("--needs-stack needs --stack-project NAME")
+        stack = {"file": args.needs_stack, "project": args.stack_project, "wait": args.stack_wait}
+    elif args.stack_project:
+        die("--stack-project only applies with --needs-stack")
+
+    env = {k: os.environ[k] for k in FORWARD_ENV if k in os.environ} if local else {}
+    for pair in args.env or []:
+        if "=" not in pair:
+            die(f"--env expects KEY=VALUE, got {pair!r}")
+        k, v = pair.split("=", 1)
+        env[k] = v
+
+    cwd = args.cwd if args.checkout else (
+        os.path.abspath(args.cwd) if (args.cwd and local) else (args.cwd or (os.getcwd() if local else None)))
+    session_cfg: dict = {}
+    if args.idle is not None:
+        session_cfg["idle_s"] = args.idle
+    if args.ttl is not None:
+        session_cfg["ttl_s"] = args.ttl
+
+    body = {
+        "argv": ["dgxq-session"],
+        "cwd": cwd,
+        "env": env,
+        "label": args.label or (stack["project"] if stack else "session"),
+        "project": args.project or os.environ.get("DGXQ_PROJECT") or (
+            workspace_project(checkout) if checkout else (default_project(cwd) if cwd else None)),
+        "checkout": checkout,
+        "requirements": args.requirements,
+        "stack": stack,
+        "owner": args.owner or default_owner(),
+        "priority": args.priority,
+        "kind": "gpu",
+        "model": args.model,
+        "ollama_url": args.ollama_url,
+        "collect": args.collect or None,
+        "session": session_cfg,
+        "check": bool(args.check or args.dry_run),
+        "dry_run": bool(args.dry_run),
+    }
+    if args.dry_run:
+        result = api("POST", "/v1/jobs", body)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        elif result["ok"]:
+            print("dgxq: preflight ok: nothing in the way (nothing was queued)")
+        else:
+            for item in result["problems"]:
+                print(f"dgxq: problem: {item}", file=sys.stderr)
+        return 0 if result["ok"] else EX_USAGE
+
+    job = api("POST", "/v1/jobs", body)
+    job_id = job["id"]
+    if not args.wait:
+        if args.json:
+            print(json.dumps(job, indent=2))
+        else:
+            print(job_id)
+        return 0
+
+    status = api("GET", "/v1/status")
+    ahead = max(0, len(status["queued"]) - 1 + len(status.get("running_all") or []))
+    print(f"dgxq: queued session #{job_id} {job['label']} ({ahead} ahead); waiting until ready...",
+          file=sys.stderr, flush=True)
+    while True:
+        current = api("GET", f"/v1/sessions/{job_id}")
+        sess = (current.get("metrics") or {}).get("session") or {}
+        if sess.get("ready"):
+            if args.json:
+                print(json.dumps(current, indent=2))
+            else:
+                print(job_id)
+            return 0
+        if current["state"] in ("done", "failed", "cancelled", "lost"):
+            msg = current.get("reason") or current["state"]
+            print(f"dgxq: session #{job_id} ended before becoming ready ({current['state']}: {msg})", file=sys.stderr)
+            for line in triage.lines(current):
+                print(f"dgxq: {line}", file=sys.stderr)
+            return 1
+        time.sleep(0.3)
+
+
+def cmd_session_exec(args) -> int:
+    require_capabilities({"session": "dgxq session"})
+    command = list(args.command)
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        die("no command given. Usage: dgxq session exec <id> -- <command>")
+    if args.shell or (len(command) == 1 and re.search(r"\s", command[0])):
+        command = ["bash", "-lc", " ".join(command)]
+    env = {}
+    for pair in args.env or []:
+        if "=" not in pair:
+            die(f"--env expects KEY=VALUE, got {pair!r}")
+        k, v = pair.split("=", 1)
+        env[k] = v
+    step = api("POST", f"/v1/sessions/{args.id}/exec", {
+        "argv": command,
+        "cwd": args.cwd,
+        "env": env,
+        "timeout": args.timeout,
+    })
+    step_id = step["id"]
+    if args.no_wait:
+        if args.json:
+            print(json.dumps(step, indent=2))
+        else:
+            print(step_id)
+        return 0
+
+    offset = 0
+    while True:
+        chunk = api("GET", f"/v1/sessions/{args.id}/steps/{step_id}/logs?offset={offset}")
+        if chunk["data"]:
+            sys.stdout.write(chunk["data"])
+            sys.stdout.flush()
+            offset = chunk["next"]
+        if chunk["terminal"]:
+            break
+        time.sleep(0.15)
+    final = api("GET", f"/v1/sessions/{args.id}/steps/{step_id}")
+    if args.json:
+        print(json.dumps(final, indent=2))
+    if final.get("reason") and final["state"] != "done":
+        print(f"dgxq: step {final['seq']} {final['state']}: {final['reason']}", file=sys.stderr)
+    if final["state"] == "done":
+        return 0
+    rc = final.get("exit_code")
+    return int(rc) if rc not in (None, 0) else 1
+
+
+def cmd_session_end(args) -> int:
+    require_capabilities({"session": "dgxq session"})
+    res = api("POST", f"/v1/sessions/{args.id}/end", {})
+    if args.no_wait or res["state"] in ("done", "failed", "cancelled", "lost"):
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"session #{args.id}: {res['state']}")
+        return 0
+    while True:
+        current = api("GET", f"/v1/sessions/{args.id}")
+        if current["state"] in ("done", "failed", "cancelled", "lost"):
+            if args.json:
+                print(json.dumps(current, indent=2))
+            else:
+                arts = api("GET", f"/v1/jobs/{args.id}/artifacts")["artifacts"]
+                extra = f", {len(arts)} artifact(s) saved (`dgxq artifacts {args.id}`)" if arts else ""
+                print(f"session #{args.id}: {current['state']}{extra}")
+            return 0
+        time.sleep(0.25)
+
+
+def cmd_session_list(args) -> int:
+    require_capabilities({"session": "dgxq session"})
+    rows = api("GET", f"/v1/sessions?limit={args.limit}")["sessions"]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no sessions")
+        return 0
+    for row in rows:
+        steps = len(row.get("steps") or [])
+        stack_name = (row.get("stack") or {}).get("project") or "-"
+        print(f"#{row['id']:<6} {row['state']:<10} {row['label'] or '-':<24} stack={stack_name:<18} "
+              f"steps={steps} owner={row.get('owner') or 'anon'}")
+    return 0
+
+
+def cmd_session_show(args) -> int:
+    require_capabilities({"session": "dgxq session"})
+    row = api("GET", f"/v1/sessions/{args.id}")
+    if args.json:
+        print(json.dumps(row, indent=2))
+        return 0
+    print(f"session #{row['id']} ({row['state']}) label={row['label']} owner={row.get('owner') or 'anon'}")
+    if row.get("stack"):
+        print(f"stack: {row['stack'].get('project')} ({row['stack'].get('file')})")
+    if row.get("session"):
+        print(f"limits: idle={row['session'].get('idle_s')}s ttl={row['session'].get('ttl_s')}s")
+    if row.get("reason"):
+        print(f"reason: {row['reason']}")
+    for step in row.get("steps") or []:
+        print(f"  step {step['seq']:03d} [{step['state']:<9}] exit={step['exit_code']}  {' '.join(step['argv'])}")
+    return 0
+
+
 def cmd_progress(args) -> int:
     """Tell the queue how far this job is. Like `stage`, it does nothing outside a job, so a script can call it
     unconditionally and run unchanged on a laptop."""
@@ -1228,6 +1466,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--stack-project", metavar="NAME", help="the compose project name for --needs-stack")
         p.add_argument("--stack-wait", type=float, default=300.0, metavar="S",
                        help="seconds to wait for the stack to be healthy (default 300)")
+        p.add_argument("--collect", action="append", metavar="CONTAINER:PATH",
+                       help="copy this file out of a container into $DGXQ_JOB_DIR/collected/ before teardown; repeatable")
         p.add_argument("--check", action="store_true",
                        help="preflight at submit time: refuse the job now if its directory, command, inputs, model, "
                             "compose file or repository are not there, instead of failing after the queue wait")
@@ -1264,8 +1504,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-n", "--limit", type=int, default=20)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_list, state=None)
-    p = sub.add_parser("artifacts", help="files a job left in $DGXQ_JOB_DIR")
+    p = sub.add_parser("artifacts", help="files a job left in $DGXQ_JOB_DIR (including captured container logs)")
     p.add_argument("id", type=int)
+    p.add_argument("--cat", metavar="PATH", help="read and print one artifact file (e.g. containers/api.log)")
+    p.add_argument("--out", metavar="FILE", help="with --cat: write the artifact to this local file")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_artifacts)
     add_submit("run", "queue a job, stream its output, exit with its exit code").set_defaults(
@@ -1410,6 +1652,62 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("stacks", help="compose stacks dgxq brought up for jobs, and who still needs them")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_stacks)
+
+    sp = sub.add_parser("session", help="queued multi-step workflow session (keeps stack/containers up between steps)")
+    ssub = sp.add_subparsers(dest="session_cmd", required=True)
+
+    p = ssub.add_parser("start", help="queue a session (brings up --needs-stack once, auto-closes on idle/TTL)")
+    p.add_argument("-l", "--label", help="short name for the session")
+    p.add_argument("--project", help="project name")
+    p.add_argument("--owner", help="who owns the session (default: user@host)")
+    p.add_argument("--priority", type=int, default=0, help="higher runs first (default 0)")
+    p.add_argument("--cwd", help="working directory on the Spark")
+    p.add_argument("-e", "--env", action="append", help="KEY=VALUE, repeatable")
+    p.add_argument("--model", help="Ollama model the session needs")
+    p.add_argument("--ollama-url", help="Ollama URL on the Spark")
+    p.add_argument("--checkout", metavar="REPO@REF|REPO#PR", help="clean checkout for the session")
+    p.add_argument("--requirements", metavar="FILE", help="requirements file inside --checkout")
+    p.add_argument("--needs-stack", metavar="COMPOSE_FILE", help="compose file to bring up for the session")
+    p.add_argument("--stack-project", metavar="NAME", help="compose project name for --needs-stack")
+    p.add_argument("--stack-wait", type=float, default=300.0, metavar="S", help="seconds to wait for stack health")
+    p.add_argument("--collect", action="append", metavar="CONTAINER:PATH",
+                   help="copy this file out of a container before teardown; repeatable")
+    p.add_argument("--idle", type=parse_duration, metavar="DURATION",
+                   help="close automatically after this long without an exec (e.g. 3m, 180s; default 3m)")
+    p.add_argument("--ttl", type=parse_duration, metavar="DURATION",
+                   help="maximum lifetime of the session (e.g. 20m, 1h; default 20m)")
+    p.add_argument("--check", action="store_true", help="preflight before queueing")
+    p.add_argument("--dry-run", action="store_true", help="run preflight and exit without queueing")
+    p.add_argument("--wait", action="store_true", help="wait until the session is open and stack is ready")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_session_start)
+
+    p = ssub.add_parser("exec", help="run one command inside an open session and stream its output")
+    p.add_argument("id", type=int, help="session id")
+    p.add_argument("--cwd", help="override working directory for this step")
+    p.add_argument("-e", "--env", action="append", help="KEY=VALUE, repeatable")
+    p.add_argument("--timeout", type=float, help="timeout for this step in seconds (default 600)")
+    p.add_argument("--shell", action="store_true", help="run through bash -lc")
+    p.add_argument("--no-wait", action="store_true", help="queue the step and print its step id")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("command", nargs="*")
+    p.set_defaults(func=cmd_session_exec)
+
+    p = ssub.add_parser("end", help="close an open session and tear down its stack/containers (saving logs)")
+    p.add_argument("id", type=int, help="session id")
+    p.add_argument("--no-wait", action="store_true", help="return immediately without waiting for teardown")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_session_end)
+
+    p = ssub.add_parser("list", help="list recent and open sessions")
+    p.add_argument("-n", "--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_session_list)
+
+    p = ssub.add_parser("show", help="show one session and its steps")
+    p.add_argument("id", type=int, help="session id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_session_show)
 
     p = sub.add_parser("pin", help="keep a model resident: the janitor will not unload it")
     p.add_argument("model")

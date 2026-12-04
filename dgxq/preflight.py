@@ -29,7 +29,8 @@ def check(job: dict) -> list[str]:
         problems.append(f"--cwd {cwd} does not exist on this machine (a path on your laptop does not exist on the "
                         "Spark; use --checkout so the code is there)")
 
-    problems += _command(job.get("argv") or [], env, cwd, checkout, bool(job.get("requirements")))
+    if not job.get("session"):
+        problems += _command(job.get("argv") or [], env, cwd, checkout, bool(job.get("requirements")))
 
     inputs = job.get("require_inputs") or []
     if inputs:

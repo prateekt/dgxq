@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Added
+
+- **Queued workflow sessions** (`dgxq session start`, `exec`, `end`, `list`, `show`): multi-step agent workflows can now queue in the GPU lane, bring up `--needs-stack` once, run interactive commands across turns without losing container/DB state, and tear down cleanly via `session end` or automatically on `--idle` (default 3m, capped at 15m) or `--ttl` (default 20m, capped at 60m). Replaces detached `sleep` keep-alive jobs.
+- **Automatic container log & artifact capture before teardown** (`dgxq/capture.py`, `--collect CONTAINER:PATH`, `dgxq artifacts <id> --cat PATH [--out FILE]`): before tearing down a stack or removing job-created containers, `dgxq` saves `containers/ps.json`, tail-capped `containers/<service>.log`, and any `--collect` files into `$DGXQ_JOB_DIR` so results and failure logs stay readable after teardown.
+
 Fixed
 
 - A job's containers were stopped but left behind (for example a vision run's `docker compose stop` left 15 stopped containers and a network). The reaper now removes the containers a job created (`docker rm`, never with volumes), including ones left exited. A container that the job only restarted is still stopped and kept. Containers a concurrent job may own are deferred, recorded in the job's metrics, and removed by the janitor once nothing is running.

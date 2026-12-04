@@ -30,7 +30,7 @@ class OldDaemonTest(HttpQueue):
     def test_every_feature_flag_is_refused_and_nothing_is_queued(self):
         cases = [("--bench",), ("--no-gpu",), ("--after", "1"), ("--idem", "k"), ("--lease", "30"),
                  ("--max-wait", "30"), ("--resumable",), ("--require-input", "/x"), ("--stall-timeout", "5"),
-                 ("--model", "m", "--keep-warm", "60"), ("--notify",)]
+                 ("--model", "m", "--keep-warm", "60"), ("--notify",), ("--collect", "api:/tmp/a")]
         for flags in cases:
             with self.subTest(flags=flags):
                 code, err, posted = self.run_against_old("submit", *flags, "-l", "x", "--", "true")
@@ -41,7 +41,7 @@ class OldDaemonTest(HttpQueue):
 
     def test_last_and_digest_are_refused_by_an_old_daemon(self):
         # An old daemon ignores owner=..., so `last` would show someone else's job as mine.
-        for command in (("last",), ("digest",), ("history", "nightly")):
+        for command in (("last",), ("digest",), ("history", "nightly"), ("session", "list"), ("session", "start")):
             with self.subTest(command=command):
                 code, err, posted = self.run_against_old(*command)
                 self.assertEqual(code, cli.EX_CONFIG)

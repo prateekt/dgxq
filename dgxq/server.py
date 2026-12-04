@@ -18,7 +18,8 @@ from urllib.parse import parse_qs, urlparse
 
 from . import CAPABILITIES, __version__
 from .store import TERMINAL, Store
-from . import auth, durable, ergonomics, models, notify, ollama, preflight, reaper, reservations, sdnotify, stacks, usage, webhook, workspace
+from . import (auth, capture, durable, ergonomics, models, notify, ollama, preflight, reaper, reservations,
+               sdnotify, sessions, stacks, usage, webhook, workspace)
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -72,7 +73,10 @@ MODEL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 
 
 def validate_submission(body: dict) -> dict:
+    session_spec = body.get("session")
     argv = body.get("argv")
+    if session_spec is not None and not argv:
+        argv = ["dgxq-session"]
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
     env = body.get("env") or {}
@@ -163,6 +167,12 @@ def validate_submission(body: dict) -> dict:
         if not isinstance(stack, dict):
             raise ValueError("stack must be an object with file and project")
         clean["stack"] = stacks.validate(stack, has_checkout=checkout is not None)
+    if session_spec is not None:
+        if clean["kind"] != "gpu":
+            raise ValueError("a session runs in the gpu lane (cannot combine with --bench or --no-gpu)")
+        clean["session"] = sessions.validate_session(session_spec)
+    if body.get("collect") is not None:
+        clean["collect"] = capture.validate_collect(body["collect"])
     clean["requirements"] = requirements
     want_notify = body.get("notify", False)
     if not isinstance(want_notify, bool):
@@ -487,6 +497,18 @@ class Handler(BaseHTTPRequestHandler):
                 if match.group(2) is None and method == "GET":
                     return self.send_json(200, job)
                 if match.group(2) == "/artifacts" and method == "GET":
+                    rel = query.get("path", [None])[0]
+                    if rel is not None:
+                        try:
+                            data, truncated = capture.read_artifact(job.get("job_dir"), rel)
+                        except FileNotFoundError as exc:
+                            return self.send_json(404, {"error": str(exc)})
+                        return self.send_json(200, {
+                            "path": rel,
+                            "text": data.decode("utf-8", errors="replace"),
+                            "bytes": len(data),
+                            "truncated": truncated,
+                        })
                     return self.send_json(200, {"artifacts": ergonomics.artifacts(job.get("job_dir"))})
                 if match.group(2) == "/logs" and method == "GET":
                     return self.send_logs(job, int(query.get("offset", ["0"])[0]))
@@ -497,12 +519,23 @@ class Handler(BaseHTTPRequestHandler):
                     except PermissionError as exc:
                         return self.send_json(403, {"error": str(exc)})
                     self.ctx.worker.wake.set()
+                    self.ctx.worker.session_wake.set()
                     return self.send_json(200, {"id": job_id, "state": state})
                 if match.group(2) == "/heartbeat" and method == "POST":
                     if not admin and job.get("owner") not in (None, name):
                         return self.send_json(403, {"error": f"job {job_id} belongs to {job.get('owner')}"})
                     store.heartbeat(job_id)
                     return self.send_json(200, {"id": job_id, "heartbeat_at": store.get(job_id)["heartbeat_at"]})
+            if path == "/v1/sessions" and method == "GET":
+                limit = int(query.get("limit", ["20"])[0])
+                rows = [j for j in store.recent(limit * 10, states=(*TERMINAL, "queued", "running"))
+                        if j.get("session")][:limit]
+                for row in rows:
+                    row["steps"] = store.session_steps(row["id"])
+                return self.send_json(200, {"sessions": rows})
+            sm = re.fullmatch(r"/v1/sessions/(\d+)(/exec|/end|/steps/(\d+)(/logs)?)?", path)
+            if sm:
+                return self._handle_session(method, sm, query)
             return self.send_json(404, {"error": "not found"})
         except (ValueError, json.JSONDecodeError) as exc:
             return self.send_json(400, {"error": str(exc)})
@@ -525,6 +558,62 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _handle_session(self, method: str, match, query: dict) -> None:
+        store = self.ctx.store
+        job_id = int(match.group(1))
+        job = store.get(job_id)
+        if job is None or not job.get("session"):
+            return self.send_json(404, {"error": f"no session {job_id}"})
+        sub = match.group(2)
+        if sub is None and method == "GET":
+            return self.send_json(200, {**job, "steps": store.session_steps(job_id)})
+        name, admin = self.who()
+        if sub == "/end" and method == "POST":
+            try:
+                state = store.request_session_end(job_id, owner=None if admin else name, force=admin)
+            except PermissionError as exc:
+                return self.send_json(403, {"error": str(exc)})
+            self.ctx.worker.wake.set()
+            self.ctx.worker.session_wake.set()
+            return self.send_json(200, {"id": job_id, "state": state})
+        if sub == "/exec" and method == "POST":
+            if not admin and job.get("owner") not in (None, name):
+                return self.send_json(403, {"error": f"session {job_id} belongs to {job.get('owner')}"})
+            if job["state"] != "running" or store.session_end_requested(job_id):
+                return self.send_json(409, {"error": f"session {job_id} is not open (state={job['state']})"})
+            sess = (job.get("metrics") or {}).get("session") or {}
+            if not sess.get("ready"):
+                return self.send_json(409, {"error": f"session {job_id} is still starting (wait until ready)"})
+            body = self.read_json()
+            clean = sessions.validate_step(body)
+            step = store.add_session_step(job_id, clean["argv"], cwd=clean["cwd"],
+                                          env=clean["env"], timeout=clean["timeout"])
+            self.ctx.worker.session_wake.set()
+            return self.send_json(201, step)
+        if match.group(3) is not None and method == "GET":
+            step_id = int(match.group(3))
+            step = store.get_session_step(step_id)
+            if step is None or step["job_id"] != job_id:
+                return self.send_json(404, {"error": f"no step {step_id} in session {job_id}"})
+            if match.group(4) == "/logs":
+                return self._send_step_logs(step, int(query.get("offset", ["0"])[0]))
+            return self.send_json(200, step)
+        return self.send_json(404, {"error": "not found"})
+
+    def _send_step_logs(self, step: dict, offset: int) -> None:
+        path = Path(step["log_path"]) if step.get("log_path") else None
+        data = b""
+        if path is not None and path.exists():
+            with open(path, "rb") as handle:
+                handle.seek(max(offset, 0))
+                data = handle.read(MAX_LOG_CHUNK)
+        self.send_json(200, {
+            "data": data.decode("utf-8", errors="replace"),
+            "next": max(offset, 0) + len(data),
+            "state": step["state"],
+            "terminal": step["state"] in TERMINAL,
+        })
 
     def send_logs(self, job: dict, offset: int) -> None:
         path = self.ctx.worker.log_path(job["id"])

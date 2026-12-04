@@ -94,8 +94,38 @@ def inspect(ids) -> list[dict]:
             "health": ((item.get("State") or {}).get("Health") or {}).get("Status", "none"),
             "ip": (item.get("NetworkSettings") or {}).get("IPAddress", ""),
             "project": labels.get("com.docker.compose.project"),
+            "service": labels.get("com.docker.compose.service"),
+            "exit_code": (item.get("State") or {}).get("ExitCode"),
         })
     return rows
+
+
+def logs(container_id: str, tail: int = 500, max_bytes: int = 262_144, timeout: float = 30.0) -> str:
+    """Recent stdout+stderr from one container, tail-capped so a chatty service cannot fill the disk."""
+    rc, out, err = _run_full(["logs", "--tail", str(int(tail)), container_id], timeout=timeout)
+    if rc != 0:
+        return ""
+    combined = (out or "") + (("\n" + err) if out and err else (err or ""))
+    data = combined.encode("utf-8", errors="replace")
+    if len(data) > max_bytes:
+        data = b"... (truncated to tail) ...\n" + data[-max_bytes:]
+    return data.decode("utf-8", errors="replace")
+
+
+def copy_from(container_id: str, src_path: str, dest, timeout: float = 60.0) -> tuple[bool, str]:
+    """Copy a file or directory out of a container before teardown (`docker cp`)."""
+    rc, _out, err = _run_full(["cp", f"{container_id}:{src_path}", str(dest)], timeout=timeout)
+    if rc == 0:
+        return True, ""
+    return False, (err or f"docker cp failed (rc={rc})").strip()[-300:]
+
+
+def project_containers(project: str) -> list[dict]:
+    """Inspect every container (running or stopped) belonging to compose `project`."""
+    ids = all_ids()
+    if not ids:
+        return []
+    return [row for row in inspect(ids) if row.get("project") == project]
 
 
 def remove(ids) -> bool:

@@ -68,12 +68,39 @@ def main(argv):
                 "Created": c["created"],
                 "Config": {"Image": c["image"], "Labels": {
                     **c.get("labels", {}),
-                    **({"com.docker.compose.project": c["project"]} if c.get("project") else {})}},
+                    **({"com.docker.compose.project": c["project"]} if c.get("project") else {}),
+                    **({"com.docker.compose.service": c["service"]} if c.get("service") else {})}},
                 "State": {"Running": c["running"], "Health": {"Status": c.get("health", "none")},
+                          "ExitCode": c.get("exit_code", 0),
                           "StartedAt": c.get("started", c["created"])},
                 "NetworkSettings": {"IPAddress": c.get("ip", "")},
             })
         print(json.dumps(out))
+        return 0
+    if cmd == "logs":
+        cid = argv[-1]
+        found = [c for c in state["containers"] if matches(c, [cid])]
+        if not found:
+            print(f"No such container: {cid}", file=sys.stderr)
+            return 1
+        sys.stdout.write(found[0].get("logs", ""))
+        return 0
+    if cmd == "cp":
+        if len(argv) < 3 or ":" not in argv[1]:
+            print("bad cp args", file=sys.stderr)
+            return 1
+        cid, src_path = argv[1].split(":", 1)
+        dest = argv[2]
+        found = [c for c in state["containers"] if matches(c, [cid])]
+        if not found:
+            print(f"No such container: {cid}", file=sys.stderr)
+            return 1
+        files = found[0].get("files") or {}
+        if src_path not in files:
+            print(f"Could not find {src_path} in container", file=sys.stderr)
+            return 1
+        with open(dest, "w", encoding="utf-8") as handle:
+            handle.write(files[src_path])
         return 0
     if cmd == "rm":
         ids = [a for a in argv[1:] if not a.startswith("-")]

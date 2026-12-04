@@ -15,7 +15,7 @@ import signal
 import threading
 import time
 
-from . import docker, ollama, orphans, sysinfo
+from . import capture, docker, ollama, orphans, sysinfo
 from .bench import is_ollama
 
 
@@ -279,6 +279,12 @@ def _reap_containers(store, job, snap, others, actions) -> None:
         removed.append(row["name"])
     if stop_ids:
         docker.stop(stop_ids)
+    if remove_ids and job.get("job_dir"):
+        to_capture = [r for r in rows if r["id"] in remove_ids]
+        collect_specs = () if job.get("stack") else (job.get("collect") or ())
+        cap = capture.capture_containers(job["job_dir"], to_capture, collect=collect_specs)
+        if cap:
+            actions["captured"] = cap
     if remove_ids and not docker.remove(remove_ids):
         # Stop worked, removal did not: say so, and keep the ids so the janitor tries again.
         deferred.extend(r for r in rows if r["id"] in remove_ids)

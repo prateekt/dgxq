@@ -19,10 +19,19 @@ SPAN = re.compile(r"`([^`\n]+)`")
 FOREIGN_FLAGS = {"--noconftest", "--user"}  # pytest, systemctl
 
 
+def _all_flags(p) -> set[str]:
+    flags = set(p._option_string_actions)
+    for action in p._actions:
+        if getattr(action, "choices", None) and isinstance(action.choices, dict):
+            for child in action.choices.values():
+                flags |= _all_flags(child)
+    return flags
+
+
 def parsers():
     top = cli.build_parser()
     subs = next(a for a in top._actions if getattr(a, "choices", None) and isinstance(a.choices, dict))
-    return {name: set(p._option_string_actions) for name, p in subs.choices.items()}
+    return {name: _all_flags(p) for name, p in subs.choices.items()}
 
 
 def top_level_flags():

@@ -79,8 +79,11 @@ def report(store, now: float | None = None) -> dict:
     else:
         state = "free"
 
-    busy_jobs = [{"id": j["id"], "label": j["label"], "owner": j["owner"], "kind": j.get("kind") or "gpu",
-                  "run_s": j.get("run_s")} for j in gpu_jobs]
+    busy_jobs = [{
+        "id": j["id"], "label": j["label"], "owner": j["owner"], "kind": j.get("kind") or "gpu",
+        "run_s": j.get("run_s"),
+        **({"session": (j.get("metrics") or {}).get("session") or {"state": "starting"}} if j.get("session") else {}),
+    } for j in gpu_jobs]
     result = {
         "state": state,
         "exit_code": EXIT_CODES[state],
@@ -116,8 +119,14 @@ def brief(rep: dict, now: float | None = None) -> str:
     elif state == "busy":
         job = rep["gpu_jobs"][0]
         more = f" +{len(rep['gpu_jobs']) - 1} more" if len(rep["gpu_jobs"]) > 1 else ""
-        parts.append(f"BUSY #{job['id']} {job['label']!r} ({job['owner'] or 'anon'}, {job['kind']}, "
-                     f"{_age(job['run_s'] or 0)}){more}")
+        if job.get("session"):
+            sess = job["session"]
+            steps = sess.get("steps", 0)
+            parts.append(f"BUSY session #{job['id']} {job['label']!r} ({job['owner'] or 'anon'}, "
+                         f"{steps} step(s), {_age(job['run_s'] or 0)}){more}")
+        else:
+            parts.append(f"BUSY #{job['id']} {job['label']!r} ({job['owner'] or 'anon'}, {job['kind']}, "
+                         f"{_age(job['run_s'] or 0)}){more}")
     elif state == "foreign":
         names = ", ".join(f"{'orphaned ' if f.get('orphan') else ''}{f['name']} (pid {f['pid']})"
                           for f in rep["foreign"])
