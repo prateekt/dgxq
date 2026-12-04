@@ -30,6 +30,18 @@ def _num(value, unit="", digits=1) -> str:
     return text + unit
 
 
+def fmt_mb(mb) -> str:
+    if mb is None:
+        return "-"
+    return f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb:.0f} MB"
+
+
+def one_line(argv, limit=200) -> str:
+    """A command on one line, so it survives inline code in markdown however many lines the script has."""
+    text = " ".join(" ".join(argv).split()).replace("`", "'")
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
 def summary(job: dict) -> dict:
     """The numbers a person compares: time, power, energy, RAM, validity, and per-stage rows."""
     metrics = job.get("metrics") or {}
@@ -65,7 +77,7 @@ def _stage_table(stages: list[dict]) -> list[str]:
             stage=s["stage"], t=fmt_s(s["duration_s"]), share=100 * s.get("share", 0),
             avg=_num(s.get("avg_power_w")), mx=_num(s.get("max_power_w")),
             wh=_num(s.get("energy_wh"), digits=3),
-            ram="-" if s.get("peak_ram_mb") is None else f"{s['peak_ram_mb'] / 1024:.1f} GB"))
+            ram=fmt_mb(s.get("peak_ram_mb"))))
     return rows
 
 
@@ -82,7 +94,7 @@ def render(job: dict) -> str:
     out += [status, ""]
     out += [f"- project/owner: {s['project'] or '-'} / {s['owner'] or '-'}",
             f"- lane: {s['kind'] or 'gpu'}" + (f", isolation {s['isolation']}" if s["isolation"] else ""),
-            f"- command: `{' '.join(job['argv'])[:300]}`"]
+            f"- command: `{one_line(job['argv'])}`"]
     if s["model"]:
         out.append(f"- model: {s['model']}")
     if s["ended_at"]:

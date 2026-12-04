@@ -62,6 +62,19 @@ class RenderTest(unittest.TestCase):
                          "unloaded llama3:70b", "available RAM 99900 MB after, 100000 MB before"):
             self.assertIn(expected, text)
 
+    def test_a_multi_line_script_stays_on_one_line_in_the_report(self):
+        text = report.render(job(argv=["bash", "-lc", "python3 - <<EOF\nimport os\nprint(`x`)\nEOF"]))
+        line = next(l for l in text.splitlines() if l.startswith("- command:"))
+        self.assertEqual(line, "- command: `bash -lc python3 - <<EOF import os print('x') EOF`")
+        long = report.render(job(argv=["echo", "a" * 500]))
+        self.assertTrue(next(l for l in long.splitlines() if l.startswith("- command:")).endswith("...`"))
+
+    def test_small_memory_is_shown_in_mb_not_as_zero_gb(self):
+        self.assertEqual(report.fmt_mb(68.0), "68 MB")
+        self.assertEqual(report.fmt_mb(0.0), "0 MB")
+        self.assertEqual(report.fmt_mb(2048.0), "2.0 GB")
+        self.assertEqual(report.fmt_mb(None), "-")
+
     def test_a_shared_measurement_says_so(self):
         self.assertIn("not a strict measurement", report.render(job()))
 
