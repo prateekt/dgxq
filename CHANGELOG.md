@@ -4,6 +4,8 @@
 
 Fixed
 
+- A job's containers were stopped but left behind (for example a vision run's `docker compose stop` left 15 stopped containers and a network). The reaper now removes the containers a job created (`docker rm`, never with volumes), including ones left exited. A container that the job only restarted is still stopped and kept. Containers a concurrent job may own are deferred, recorded in the job's metrics, and removed by the janitor once nothing is running.
+
 - An Ollama runner left holding GPU memory with no model loaded was treated as Ollama's own, so `dgxq free` said the box was free while about 77 GB was held. It is now reported as an orphan: foreign GPU use in `free`, `doctor` and `models`, an `orphan_runner` alert, and a bench refuses to start beside it. It is never killed by dgxq. A runner inside a container is never judged by the host's Ollama, so the privacy stack's Ollama is not reported as an orphan.
 
 - GPU processes in a compose stack that a running gpu or bench job holds were counted as foreign, so `dgxq free` reported `FOREIGN` and a bench refused to start beside its own stack's embed or rerank containers. They are now the queue's own. A stack held only by a light job, or by nobody, is still foreign, and a bench still refuses another project's containers. The stack under test is not a contamination offender in a bench's sample.

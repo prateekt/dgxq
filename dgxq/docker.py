@@ -34,6 +34,14 @@ def _run_full(args, timeout=30.0):
         return None, "", f"cannot run docker: {exc}"
 
 
+def all_ids() -> list[str] | None:
+    """Every container, stopped ones too. None when docker cannot be asked."""
+    rc, out = _run(["ps", "-aq"])
+    if rc != 0:
+        return None
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
 def available() -> bool:
     rc, _ = _run(["version"], timeout=10.0)
     return rc == 0
@@ -88,6 +96,15 @@ def inspect(ids) -> list[dict]:
             "project": labels.get("com.docker.compose.project"),
         })
     return rows
+
+
+def remove(ids) -> bool:
+    """Remove stopped containers. Never with -v: volumes belong to whoever made them, not to the job."""
+    ids = list(ids)
+    if not ids:
+        return True
+    rc, _ = _run(["rm", *ids], timeout=120.0)
+    return rc == 0
 
 
 def stop(ids) -> bool:

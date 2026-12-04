@@ -218,7 +218,7 @@ class CleanupAcrossLanesTest(QueueBase):
         short = self.done(self.submit([PY, "-c", writer % ("short", "short-stack", "0.3")],
                                       kind="light", label="short"))
         self.assertEqual(short["metrics"]["reaper"]["stopped"], [])
-        self.assertTrue(short["metrics"]["reaper"]["deferred"])
+        self.assertTrue(short["metrics"]["reaper"]["deferred"], "the short job defers it while the long job runs")
         state = json.loads((self.box.root / "docker_state.json").read_text())
         by_name = {c["name"]: c for c in state["containers"]}
         self.assertTrue(by_name["long-stack"]["running"])
@@ -226,7 +226,8 @@ class CleanupAcrossLanesTest(QueueBase):
         self.assertEqual(long_done["state"], "done")
         state = json.loads((self.box.root / "docker_state.json").read_text())
         by_name = {c["name"]: c for c in state["containers"]}
-        self.assertFalse(by_name["long-stack"]["running"])  # its own job ends, so its reap stops it
+        self.assertNotIn("long-stack", by_name)  # its own job ends, so its reap stops and removes it
+        self.assertNotIn("short-stack", by_name, "deferred by the short job, and the last job out removes it")
         self.assertTrue(by_name["old-ollama"]["running"])
 
 

@@ -65,6 +65,20 @@ def main(argv):
             })
         print(json.dumps(out))
         return 0
+    if cmd == "rm":
+        ids = [a for a in argv[1:] if not a.startswith("-")]
+        before = len(state["containers"])
+        kept = []
+        for c in state["containers"]:
+            if c["id"] in ids or c["name"] in ids:
+                if c["running"]:
+                    print("cannot remove a running container", file=sys.stderr)
+                    return 1
+                continue
+            kept.append(c)
+        state["containers"] = kept
+        save(state)
+        return 0 if len(kept) <= before else 1
     if cmd == "stop":
         ids = argv[1:]
         for c in state["containers"]:

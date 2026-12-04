@@ -107,10 +107,90 @@ class ReaperTest(OllamaBase):
         job = self.done(self.submit([PY, "-c", code]))
         self.assertEqual(job["state"], "done")
         self.assertEqual(job["metrics"]["reaper"]["stopped"], ["new-stack"])
+        self.assertEqual(job["metrics"]["reaper"]["removed"], ["new-stack"], "the job's own container is removed too")
         state = json.loads(state_file.read_text())
         by_name = {c["name"]: c for c in state["containers"]}
-        self.assertFalse(by_name["new-stack"]["running"])
+        self.assertNotIn("new-stack", by_name)
         self.assertTrue(by_name["old-ollama"]["running"])
+
+
+class ContainerRemovalTest(OllamaBase):
+    def setUp(self):
+        super().setUp()
+        self.state_file = self.box.root / "docker_state.json"
+
+    def state(self):
+        return json.loads(self.state_file.read_text())
+
+    def writer(self, name, running=True):
+        return ("import json,os\n"
+                "from datetime import datetime,timezone\n"
+                "p=os.environ['FAKE_DOCKER_STATE']\n"
+                "s=json.load(open(p))\n"
+                f"s['containers'].append({{'id':'id-{name}','name':'{name}','image':'x','created':"
+                "datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ'),"
+                f"'running':{running},'health':'none','ip':'','labels':{{}}}})\n"
+                "json.dump(s,open(p,'w'))\n")
+
+    def test_a_container_the_job_made_and_left_exited_is_removed(self):
+        self.start()
+        job = self.done(self.submit([PY, "-c", self.writer("leftover", running=False)]))
+        self.assertEqual(job["metrics"]["reaper"]["removed"], ["leftover"])
+        self.assertNotIn("leftover", [c["name"] for c in self.state()["containers"]])
+
+    def test_a_pre_existing_container_the_job_only_restarts_is_stopped_not_removed(self):
+        self.box.add_container("stack-web", image="app:1", running=False, created="2020-01-01T00:00:00Z",
+                               project="stack")
+        restart = ("import json,os\n"
+                   "p=os.environ['FAKE_DOCKER_STATE']\n"
+                   "s=json.load(open(p))\n"
+                   "[c.update(running=True) for c in s['containers'] if c['name']=='stack-web']\n"
+                   "json.dump(s,open(p,'w'))\n")
+        self.start()
+        job = self.done(self.submit([PY, "-c", restart]))
+        self.assertEqual(job["metrics"]["reaper"]["removed"], [])
+        self.assertEqual(job["metrics"]["reaper"]["stopped"], ["stack-web"])
+        names = {c["name"]: c for c in self.state()["containers"]}
+        self.assertFalse(names["stack-web"]["running"])
+
+    def test_a_deferred_container_waits_for_the_janitor_and_a_queued_stack_keeps_it(self):
+        from dgxq.reaper import Janitor
+        self.start()
+        # The job sleeps while a neighbour starts a container, so the neighbour's container is deferred.
+        neighbour = self.done(self.submit([PY, "-c", self.writer("neighbour", running=False)]))
+        self.assertEqual(neighbour["metrics"]["reaper"]["removed"], ["neighbour"])
+        self.assertEqual(Janitor(self.store).sweep_deferred_containers(), [])
+
+    def test_the_janitor_removes_deferred_containers_once_nothing_runs(self):
+        from dgxq.reaper import Janitor
+        self.box.add_container("left-behind", image="app:1", running=False, project=None)
+        job = self.store.submit(argv=["true"], label="t")
+        self.store.update(job, state="done")
+        self.store.merge_metrics(job, reaper={"deferred_containers": ["id-left-behind", "id-already-gone"]})
+        self.assertEqual(Janitor(self.store).sweep_deferred_containers(), ["id-left-behind"])
+        self.assertNotIn("left-behind", [c["name"] for c in self.state()["containers"]])
+        self.assertEqual(self.store.get(job)["metrics"]["reaper"]["deferred_containers"], [])
+
+    def test_a_deferred_container_of_a_queued_stack_is_kept(self):
+        from dgxq.reaper import Janitor
+        self.box.add_container("pending-web", image="app:1", running=False, project="pending")
+        job = self.store.submit(argv=["true"], label="t")
+        self.store.update(job, state="done")
+        self.store.merge_metrics(job, reaper={"deferred_containers": ["id-pending-web"]})
+        self.store.submit(argv=["true"], label="needs", stack={"file": "c.yaml", "project": "pending"})
+        self.assertEqual(Janitor(self.store).sweep_deferred_containers(), [])
+        self.assertIn("pending-web", [c["name"] for c in self.state()["containers"]])
+
+    def test_the_janitor_waits_while_a_job_runs(self):
+        from dgxq.reaper import Janitor
+        self.box.add_container("busy-left", image="app:1", running=False)
+        job = self.store.submit(argv=["true"], label="t")
+        self.store.update(job, state="done")
+        self.store.merge_metrics(job, reaper={"deferred_containers": ["id-busy-left"]})
+        runner = self.store.submit(argv=["true"], label="runner")
+        self.store.update(runner, state="running")
+        self.assertEqual(Janitor(self.store).sweep_deferred_containers(), [])
+        self.assertIn("busy-left", [c["name"] for c in self.state()["containers"]])
 
 
 class AdmissionTest(OllamaBase):

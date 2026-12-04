@@ -155,7 +155,7 @@ Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a
 
 ## Cleanup is the queue's job, but do not rely on luck
 
-When a job ends, however it ends, dgxq stops every process the job started (even daemonised ones that left the process group), unloads the models the job loaded, stops containers it started or restarted, then verifies RAM, GPU processes, and models. Anything left raises a `residue_left` alert in `dgxq events`. A `gpu` job starts only after idle models are unloaded, so it gets the GPU memory to itself.
+When a job ends, however it ends, dgxq stops every process the job started (even daemonised ones that left the process group), unloads the models the job loaded, stops and removes containers it created (and stops containers it only restarted), then verifies RAM, GPU processes, and models. Anything left raises a `residue_left` alert in `dgxq events`. A `gpu` job starts only after idle models are unloaded, so it gets the GPU memory to itself.
 
 So:
 - A job cannot leave a server running on purpose. Do not start a daemon from a job and expect it to stay.

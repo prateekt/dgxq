@@ -131,7 +131,7 @@ dgxq ack-boot           # clear a crash-loop quarantine after checking the host 
 ### Cleanup and retention
 
 - The janitor unloads an Ollama model that a job left resident, after `DGXQ_JANITOR_GRACE_S`, and only when no job is running. Pinned and keep-warm models are never unloaded.
-- A job's reaper also stops containers it created, and defers anything another running job may own.
+- A job's reaper also stops and removes containers it created, and defers anything another running job may own (the janitor removes those once the box is idle).
 - Retention runs from the janitor every `DGXQ_HOUSEKEEPING_S` (default 3600). Logs and job directories of finished jobs older than `DGXQ_LOG_RETENTION_DAYS` (default 14) are removed. Finished job rows and events older than `DGXQ_DB_RETENTION_DAYS` (default 90) are removed. Queued and running jobs are never removed.
 
 ### Nothing outlives a job
@@ -140,7 +140,7 @@ When a job ends, by any path (done, failed, timeout, cancel, lost, daemon restar
 
 - **Processes.** Each run gets a unique `DGXQ_RUN_ID` in its environment. Children inherit it, and it survives `setsid`, `nohup`, and reparenting, so a daemonised server or a backgrounded loader is found and stopped (TERM, then KILL after `DGXQ_REAP_GRACE_S`, default 5). The job's process group is stopped too. No other job's or person's process can carry the id.
 - **Models.** Models the job loaded are unloaded and verified. Pinned models, keep-warm windows, models a running job declared, and models that were resident before the job are left alone.
-- **Containers.** Containers that are running after the job but were not before it are stopped, including old stopped containers the job restarted (for example `docker compose up` reusing them). The Ollama container is never stopped. A container that began after another running job started is left for that job's reap.
+- **Containers.** Containers the job created are stopped and removed, including ones it left exited (`docker rm`, never with volumes). A container that was already there and only restarted by the job (for example `docker compose up` reusing it) is stopped, never removed. The Ollama container is never touched. A container that began after another running job started is deferred: it is recorded in the job's metrics (`deferred_containers`), and the janitor removes it once nothing is running. A stack a queued job still needs is kept.
 - **Clean slate.** A `gpu` job starts with the GPU to itself: every idle model that is not its own declared model, pinned, kept warm, or declared by a running job is unloaded first, and the result is in `metrics.clean_slate`. Set `DGXQ_CLEAN_SLATE=0` to turn it off. A `bench` does its own stricter unload in preflight. A `light` job claims no GPU, so it clears nothing.
 - **Verification.** After the reap, with nothing else running, the queue compares the box with its start. RAM that did not come back by more than `DGXQ_RESIDUAL_RAM_MB` (default 4096, after up to `DGXQ_RESIDUE_SETTLE_S` seconds for the kernel to give it back), a GPU process that no job owns, or a model that would not unload raises a `residue_left` alert event (and the webhook, if set). The details are in `metrics.reaper.residue`. A GPU process nobody can tie to a job is reported, never killed.
 
