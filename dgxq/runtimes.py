@@ -1,0 +1,99 @@
+"""Which inference runtime a GPU process is, so cleanup and reports are not Ollama-only.
+
+nvidia-smi gives a pid and a process name, which for a Python server is just "python3". The command line says what it
+really is. vLLM, llama.cpp, LM Studio and Ollama are told apart, and the model each was started with is read from its
+arguments. Whether a process belongs to a job is a separate question, answered by the DGXQ_RUN_ID in its environment.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from . import sysinfo
+
+LLAMA_BINARIES = ("llama-server", "llama-cli", "llama-bench", "llama-cpp", "llama.cpp", "llama-run", "llama-simple")
+
+
+def _arg_after(args, *names):
+    for n, arg in enumerate(args):
+        if arg in names and n + 1 < len(args):
+            return args[n + 1]
+        for name in names:
+            if name.startswith("--") and arg.startswith(name + "="):
+                return arg.split("=", 1)[1]
+    return None
+
+
+def classify(args: list[str], name: str = "") -> dict:
+    """{runtime, model} for one process, from its argument vector. Unknown processes are runtime "other"."""
+    args = [a for a in (args or []) if a]
+    joined = " ".join(args).lower()
+    exe = os.path.basename(args[0]).lower() if args else os.path.basename(name or "").lower()
+    if "ollama" in exe or os.path.basename(name or "").lower().startswith("ollama"):
+        return {"runtime": "ollama", "model": None}
+    if "vllm" in joined:
+        model = _arg_after(args, "--model")
+        if model is None:  # `vllm serve MODEL`
+            for n, arg in enumerate(args):
+                if arg == "serve" and n + 1 < len(args) and not args[n + 1].startswith("-"):
+                    model = args[n + 1]
+        return {"runtime": "vllm", "model": model}
+    if exe in LLAMA_BINARIES or any(os.path.basename(a).lower() in LLAMA_BINARIES for a in args[:2]):
+        return {"runtime": "llama.cpp", "model": _arg_after(args, "-m", "--model", "-hf", "--hf-repo")}
+    if "lm studio" in joined or "lm-studio" in joined or exe in ("lms", "lm-studio"):
+        return {"runtime": "lm-studio", "model": None}
+    return {"runtime": "other", "model": None}
+
+
+def read_cmdline(pid: int) -> list[str]:
+    try:
+        raw = (sysinfo.proc_root() / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return []
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def run_id_of(pid: int) -> str | None:
+    try:
+        raw = (sysinfo.proc_root() / str(pid) / "environ").read_bytes()
+    except OSError:
+        return None
+    for item in raw.split(b"\0"):
+        if item.startswith(b"DGXQ_RUN_ID="):
+            return item[len(b"DGXQ_RUN_ID="):].decode("utf-8", "replace")
+    return None
+
+
+def holders(store=None) -> list[dict] | None:
+    """Every process holding GPU memory: pid, name, MB, runtime, model, and the dgxq job that owns it (if any).
+    None when nvidia-smi cannot be read."""
+    apps = sysinfo.compute_apps()
+    if apps is None:
+        return None
+    by_run = {}
+    if store is not None:
+        for job in store.running():
+            run_id = (job.get("metrics") or {}).get("run_id")
+            if run_id:
+                by_run[run_id] = job["id"]
+    out = []
+    for pid, name, mem in apps:
+        args = read_cmdline(pid)
+        info = classify(args, name)
+        run_id = run_id_of(pid)
+        out.append({"pid": pid, "name": name, "mb": mem, "runtime": info["runtime"], "model": info["model"],
+                    "job": by_run.get(run_id) if run_id else None, "from_a_job": bool(run_id),
+                    "cmd": " ".join(args)[:160]})
+    return out
+
+
+def describe(holder: dict) -> str:
+    """One phrase for a report: "vllm (pid 42, 61000 MB, model meta/llama)"."""
+    bits = [f"pid {holder['pid']}"]
+    if holder.get("mb"):
+        bits.append(f"{holder['mb']:.0f} MB")
+    if holder.get("model"):
+        bits.append(f"model {holder['model']}")
+    runtime = holder["runtime"] if holder["runtime"] != "other" else holder.get("name") or "process"
+    return f"{runtime} ({', '.join(bits)})"

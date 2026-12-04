@@ -7,6 +7,8 @@ Implements the endpoints dgxq uses:
   POST /api/generate  -> keep_alive 0 unloads (verified by /api/ps), anything else loads.
                          A request with no prompt is a warm-up/unload with no generation.
   POST /api/show      -> model details with size
+  POST /api/pull      -> streams progress as JSON lines, then success, and the model becomes installed.
+                         `pullable` maps names to sizes; `pull_error` fails every pull with that message.
 
 Failure switches on the object: down (503 for everything), refuse_unload (ignore keep_alive 0),
 load_delay (seconds before a load completes).
@@ -26,6 +28,8 @@ class FakeOllama:
         self.down = False
         self.refuse_unload = False
         self.load_delay = 0.0
+        self.pullable = {}
+        self.pull_error = None
         self.requests = []
         self.lock = threading.Lock()
         fake = self
@@ -43,6 +47,27 @@ class FakeOllama:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def _pull(self, model):
+                if fake.pull_error:
+                    return self._send(200, {"error": fake.pull_error})
+                if model not in fake.pullable and model not in fake.available:
+                    return self._send(200, {"error": f"pull model manifest: file does not exist: {model}"})
+                size = fake.pullable.get(model, fake.available.get(model))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                lines = [{"status": "pulling manifest"}]
+                for step in range(0, 101, 10):
+                    lines.append({"status": "pulling layer", "digest": "sha256:aaaa", "total": size,
+                                  "completed": size * step // 100})
+                fake.available[model] = size
+                lines += [{"status": "verifying sha256 digest"}, {"status": "success"}]
+                for line in lines:
+                    self.wfile.write(json.dumps(line).encode() + b"\n")
+                    self.wfile.flush()
 
             def do_GET(self):
                 if fake.down:
@@ -67,6 +92,8 @@ class FakeOllama:
                 if fake.down:
                     return self._send(503, {"error": "down"})
                 model = body.get("model", "")
+                if self.path == "/api/pull":
+                    return self._pull(model)
                 if self.path == "/api/show":
                     if model not in fake.available:
                         return self._send(404, {"error": "model not found"})

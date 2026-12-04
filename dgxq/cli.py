@@ -841,6 +841,80 @@ def cmd_digest(args) -> int:
     return 0
 
 
+def cmd_models(args) -> int:
+    require_capabilities({"models": "dgxq models"})
+    data = api("GET", "/v1/models")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    for endpoint in data["endpoints"]:
+        if not endpoint["reachable"]:
+            print(f"{endpoint['url']}: not answering")
+            continue
+        print(f"{endpoint['url']}")
+        for m in endpoint["models"]:
+            flags = [f for f, on in (("resident", m["resident"]), ("pinned", m["pinned"]),
+                                     ("keep-warm", m["keep_warm"]), ("not installed", not m["installed"])) if on]
+            print(f"  {m['name']:<32} {m['size_mb']:>8} MB  {' '.join(flags)}")
+        if not endpoint["models"]:
+            print("  no models")
+    holders = data.get("gpu_processes")
+    if holders is None:
+        print("GPU processes: unreadable (nvidia-smi failed)")
+    elif holders:
+        print("GPU processes:")
+        for h in holders:
+            mine = f" job #{h['job']}" if h.get("job") else (" (from an earlier job)" if h.get("from_a_job") else "")
+            print(f"  {h['runtime']:<10} pid {h['pid']:<8} {h['mb'] or 0:>8.0f} MB  "
+                  f"{h['model'] or h['name']}{mine}")
+    else:
+        print("GPU processes: none")
+    if data.get("ram_available_mb") is not None:
+        print(f"RAM available: {data['ram_available_mb']} MB")
+    return 0
+
+
+def cmd_fit(args) -> int:
+    require_capabilities({"models": "dgxq fit"})
+    query = "model=" + urllib.parse.quote(args.model) + f"&extra_mb={args.extra_mb}"
+    if args.url:
+        query += "&url=" + urllib.parse.quote(args.url)
+    report = api("GET", "/v1/fit?" + query)
+    code = {"fits": 0, "already_resident": 0, "does_not_fit": 1, "unknown_model": EX_NOINPUT,
+            "unreachable": EX_UNAVAILABLE, "unknown": EX_UNAVAILABLE}[report["verdict"]]
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return code
+    v = report["verdict"]
+    if v == "already_resident":
+        print(f"{args.model} is already loaded; it needs no more room")
+    elif v in ("fits", "does_not_fit"):
+        word = "fits" if v == "fits" else "does NOT fit"
+        extra = f" + {report['extra_mb']:.0f} MB for context" if report["extra_mb"] else ""
+        print(f"{args.model} {word}: needs {report['size_mb']} MB{extra}, {report['available_mb']} MB available "
+              f"({report['headroom_mb']:+d} MB)")
+    elif v == "unknown_model":
+        print(f"{args.model} is not installed at {report['url']}; `dgxq pull {args.model}` installs it")
+    elif v == "unreachable":
+        print("no Ollama endpoint answered")
+    else:
+        print("available memory could not be read")
+    return code
+
+
+def cmd_pull(args) -> int:
+    require_capabilities({"models": "dgxq pull"})
+    body = {"model": args.model, "owner": args.owner or default_owner()}
+    if args.url:
+        body["url"] = args.url
+    job = api("POST", "/v1/pull", body)
+    print(f"dgxq: queued {describe(job)}", file=sys.stderr)
+    if args.no_wait:
+        print(job["id"])
+        return 0
+    return follow(job["id"], show_logs=True)
+
+
 def cmd_stacks(args) -> int:
     require_capabilities({"stack": "dgxq stacks"})
     rows = api("GET", "/v1/stacks")["stacks"]
@@ -1148,6 +1222,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mine", action="store_true", help="only my jobs; alerts about the box are always shown")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_digest)
+
+    p = sub.add_parser("models", help="installed and resident models, and every GPU process by runtime")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_models)
+
+    p = sub.add_parser("fit", help="would this model fit in the memory free now? exit 0 yes, 1 no, 66 not installed")
+    p.add_argument("model")
+    p.add_argument("--extra-mb", type=float, default=0.0, help="room to add for context (KV cache)")
+    p.add_argument("--url", help="one Ollama endpoint (default: the first that has the model)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_fit)
+
+    p = sub.add_parser("pull", help="download a model into Ollama as a queued no-GPU job, and follow it")
+    p.add_argument("model")
+    p.add_argument("--url", help="which Ollama endpoint (default: the first)")
+    p.add_argument("--owner")
+    p.add_argument("--no-wait", action="store_true", help="queue it and print the job id")
+    p.set_defaults(func=cmd_pull)
 
     p = sub.add_parser("stacks", help="compose stacks dgxq brought up for jobs, and who still needs them")
     p.add_argument("--json", action="store_true")

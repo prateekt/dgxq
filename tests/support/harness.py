@@ -136,6 +136,13 @@ class Sandbox:
     def save_docker(self):
         (self.root / "docker_state.json").write_text(json.dumps(self.docker_state))
 
+    def add_process(self, pid, args, env=None):
+        """A process in the fake /proc, with its argument vector and environment."""
+        directory = self.proc / str(pid)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "cmdline").write_bytes(b"\0".join(a.encode() for a in args) + b"\0")
+        (directory / "environ").write_bytes(b"\0".join(f"{k}={v}".encode() for k, v in (env or {}).items()) + b"\0")
+
     def add_container(self, name, image="ollama/ollama:latest", running=True, created="2026-12-03T10:00:00Z",
                       project=None, health="none", ip=""):
         container = {"id": f"id-{name}", "name": name, "image": image, "created": created,

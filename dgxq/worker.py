@@ -22,7 +22,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import ergonomics, notify, provenance, stacks, stages, workspace
+from . import ergonomics, models, notify, provenance, runtimes, stacks, stages, workspace
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -420,20 +420,7 @@ class Worker(threading.Thread):
     @staticmethod
     def _fit_check(job) -> str | None:
         """Refuse a model that cannot fit in what is available now. A model already resident needs no room."""
-        model = job["model"]
-        for url in ollama.endpoints(job.get("ollama_url")):
-            if ollama.is_loaded(url, model):
-                return None
-            size = ollama.model_size(url, model)
-            if size is None:
-                continue
-            avail = sysinfo.mem_available_mb()
-            if avail is None:
-                return None
-            need = size / (1024 * 1024)
-            if need > avail:
-                return f"model {model} needs {need:.0f} MB, {avail:.0f} MB available"
-        return None
+        return models.admission_refusal(job["model"], job.get("ollama_url"))
 
     @staticmethod
     def _resident_summary() -> str:
@@ -772,12 +759,12 @@ class Worker(threading.Thread):
                 problems.append(f"{start - end:.0f} MB less RAM available than before the job")
         if alone:
             known = set((snap or {}).get("gpu_pids") or [])
-            stray = [{"pid": pid, "name": name, "mb": mem} for pid, name, mem in (sysinfo.compute_apps() or [])
-                     if pid not in known and not is_ollama(name)]
+            stray = [h for h in (runtimes.holders(self.store) or [])
+                     if h["pid"] not in known and h["runtime"] != "ollama" and not is_ollama(h["name"])]
             if stray:
-                residue["gpu_processes"] = stray
-                problems.append("GPU process(es) not from any job: "
-                                + ", ".join(f"{p['name']} (pid {p['pid']})" for p in stray))
+                residue["gpu_processes"] = [{k: h[k] for k in ("pid", "name", "mb", "runtime", "model")}
+                                            for h in stray]
+                problems.append("GPU process(es) not from any job: " + ", ".join(runtimes.describe(h) for h in stray))
         if actions.get("unload_failed"):
             problems.append("could not unload " + ", ".join(m["model"] for m in actions["unload_failed"]))
         if problems:

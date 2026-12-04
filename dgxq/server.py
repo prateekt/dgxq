@@ -9,6 +9,7 @@ import re
 import secrets
 import signal
 import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import CAPABILITIES, __version__
 from .store import TERMINAL, Store
-from . import auth, durable, ergonomics, notify, ollama, reaper, sdnotify, stacks, webhook, workspace
+from . import auth, durable, ergonomics, models, notify, ollama, reaper, sdnotify, stacks, webhook, workspace
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -65,6 +66,9 @@ def _env(name: str, default: float) -> float:
         return float(os.environ.get(name, default))
     except ValueError:
         return default
+
+
+MODEL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 
 
 def validate_submission(body: dict) -> dict:
@@ -366,6 +370,36 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [e for e in store.events(since=since, limit=limit * 20 + 200)
                         if e["kind"] not in notify.ROUTINE_KINDS]
                 return self.send_json(200, {"events": rows[:limit]})
+            if method == "GET" and path == "/v1/models":
+                return self.send_json(200, models.inventory(store))
+            if method == "GET" and path == "/v1/fit":
+                model = query.get("model", [""])[0]
+                if not MODEL_OK.match(model):
+                    raise ValueError("model must be a model name such as qwen3.5:122b")
+                url = query.get("url", [None])[0]
+                if url and url.rstrip("/") not in ollama.endpoints():
+                    raise ValueError("url must be one of the daemon's Ollama endpoints")
+                extra = float(query.get("extra_mb", ["0"])[0])
+                if not 0 <= extra <= 10_000_000:
+                    raise ValueError("extra_mb must be between 0 and 10000000")
+                return self.send_json(200, models.fit(model, url.rstrip("/") if url else None, extra))
+            if method == "POST" and path == "/v1/pull":
+                body = self.read_json()
+                name, admin = self.who()
+                model = str(body.get("model", ""))
+                if not MODEL_OK.match(model):
+                    raise ValueError("model must be a model name such as qwen3.5:122b")
+                configured = ollama.endpoints()
+                url = body.get("url") or (configured[0] if configured else None)
+                if not url or url.rstrip("/") not in configured:
+                    raise ValueError("url must be one of the daemon's Ollama endpoints, and there must be one")
+                package_dir = str(Path(__file__).resolve().parent.parent)
+                job = {"argv": [sys.executable, "-m", "dgxq.pull", url.rstrip("/"), model], "label": f"pull:{model}",
+                       "kind": "light", "model": None, "project": "dgxq", "cwd": None,
+                       "env": {"PYTHONPATH": package_dir}, "stall_timeout": 600.0,
+                       "owner": body.get("owner") if admin else name, "priority": int(body.get("priority") or 0),
+                       "timeout": float(body.get("timeout") or 6 * 3600)}
+                return self.submit_job(validate_submission(job))
             if method == "GET" and path == "/v1/stacks":
                 return self.send_json(200, {"stacks": stacks.listing(self.ctx.home or home_dir(), store)})
             if method == "GET" and path == "/v1/digest":

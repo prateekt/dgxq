@@ -11,7 +11,7 @@ Supported queries (only the ones dgxq uses):
 
 State keys: power_w, util, temp_c, throttle, apps (list of [pid, name, mem_mb] or
 [pid, name, mem_mb, "live"], the last form disappears when the pid is gone),
-health ("ok" | "fail" | "hang").
+health ("ok" | "fail" | "hang"), apps_fail (true: the compute-apps query exits 9).
 """
 
 import json
@@ -36,6 +36,9 @@ def main(argv):
         return 9
     joined = " ".join(argv)
     if "--query-compute-apps" in joined:
+        if state.get("apps_fail"):
+            sys.stderr.write("Unable to determine the device handle\n")
+            return 9
         for app in state.get("apps", []):
             pid, name, mem = app[:3]
             if len(app) > 3 and app[3] == "live":

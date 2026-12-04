@@ -76,6 +76,9 @@ Check the box:
 | `dgxq --target NAME <command>` | use that machine's queue instead of the default (or set `DGXQ_TARGET`). The flag goes before the command. Each target is its own daemon, so one box being busy never blocks another. A remote target gets no local directory or environment, so use `--checkout` with a path or URL it can read |
 | `dgxq targets [list\|add NAME URL [--token-file PATH \| --token-env VAR] [--note TEXT]\|remove NAME] [--json]` | the registry of machines. It stores where a token is, never the token |
 | `dgxq status --all [--json]` | one line per registered target: free, busy, held, or unreachable. Exit 0 if any answered |
+| `dgxq models [--json]` | installed and resident models per Ollama endpoint (pinned, keep-warm), every process holding GPU memory by runtime (Ollama, vLLM, llama.cpp, LM Studio) with its model and owning job, and free RAM |
+| `dgxq fit MODEL [--extra-mb N] [--url URL] [--json]` | would the model fit in the memory free now? Exit 0 fits or already loaded, 1 does not fit, 66 not installed, 69 no endpoint answered. Use `--extra-mb` for context room. Run it before you queue a big model, it is the rule admission applies |
+| `dgxq pull MODEL [--url URL] [--no-wait]` | download a model as a queued no-GPU job (it runs beside GPU work, not beside a bench) and follow its log. Never `ollama pull` on the Spark yourself |
 | `dgxq stacks [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
 | `dgxq pins` / `pin <model>` / `unpin <model>` | keep a model resident for a long session; remove your own pin when done |
 
