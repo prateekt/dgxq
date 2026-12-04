@@ -23,8 +23,7 @@ TAIL_RULES = [
     ("not_found", re.compile(r"FileNotFoundError: \[Errno 2\] No such file or directory: '([^']+)'|"
                              r"(?:bash|sh|zsh): (?:line \d+: )?([^\s:]+): (?:command not found|No such file or directory)"),
      "file or command not found: {0}",
-     "a path on your laptop does not exist on the Spark. Use --checkout so the code is there, an absolute path on "
-     "the Spark, and `--check` to catch this before queueing"),
+     ""),  # the hint depends on the path; classify() fills it in
     ("permission", re.compile(r"PermissionError: \[Errno 13\][^\n]*?'?([^'\n]*)'?$|Permission denied", re.M),
      "permission denied",
      "the file is not readable or executable by the user the queue runs as"),
@@ -66,6 +65,26 @@ REASON_RULES = [
 ]
 
 
+def _not_found_hint(name: str, command: bool) -> str:
+    """A missing command, a laptop path, and a relative dataset path are three different mistakes."""
+    if command:
+        return ("that command is not on the Spark. Use a program that exists there, and `--check` to catch this "
+                "before queueing")
+    if name.startswith(("/Users/", "C:", "c:\\")):
+        return ("a path on your laptop does not exist on the Spark. Use --checkout so the code is there, an absolute "
+                "path on the Spark, and `--check` to catch this before queueing")
+    if name.startswith("/"):
+        return (f"{name} is not on the Spark. Use a path that exists there, and `--check` to catch this before queueing")
+    return (f"{name} is missing under the job's directory. It is a dataset file, not a laptop path. Point the job's "
+            "data directory at the folder that contains it, or pass --require-manifest MANIFEST so a missing file is "
+            "refused before the job is queued")
+
+
+_AUTH_HINT = ("the Spark cannot read that repository. Use --checkout-local to send this machine's checkout, or install "
+              "a mode-600 read-only token at ~/.config/dgxq/github_token on the Spark. `dgxq doctor` checks that "
+              "file's mode and never reads the token")
+
+
 def classify(job: dict) -> dict | None:
     """{kind, summary, hint, fast} for a failed or lost job, or None when nothing clear can be said."""
     if job.get("state") not in ("failed", "lost"):
@@ -75,11 +94,16 @@ def classify(job: dict) -> dict | None:
     fast = job.get("tag") == "setup_failure"
     for kind, pattern, summary, hint in REASON_RULES:
         if reason and pattern.search(reason):
+            if kind == "workspace" and re.search(r"Authentication failed|Repository not found", reason):
+                hint = _AUTH_HINT
             return {"kind": kind, "summary": summary, "hint": hint, "fast": fast}
     for kind, pattern, summary, hint in TAIL_RULES:
         found = pattern.search(tail)
         if found:
             groups = [g for g in found.groups() if g] or ["?"]
+            if kind == "not_found":
+                file_path, command = found.groups()
+                hint = _not_found_hint((file_path or command or "").strip(), bool(command and not file_path))
             return {"kind": kind, "summary": summary.format(groups[0].strip()[:80]), "hint": hint, "fast": fast}
     if job.get("exit_code") == 137:
         return {"kind": "killed", "summary": "killed (exit 137)",

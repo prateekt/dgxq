@@ -24,4 +24,5 @@ CAPABILITIES = ("lanes", "bench", "inputs", "after", "idem", "lease", "resumable
                 "hold", "free", "list", "artifacts", "keepwarm", "notify", "last", "digest", "stages", "history",
                 "checkout", "stack", "models", "usage", "progress", "reserve", "check", "session", "collect",
                 "retry", "why-busy", "bench-clean", "held-session", "notes", "amend",
-                "staging", "checkout-local", "stack-env", "bench-fail-fast", "containers", "artifact-pull")
+                "staging", "checkout-local", "stack-env", "bench-fail-fast", "containers", "artifact-pull",
+                "manifest")

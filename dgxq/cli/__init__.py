@@ -136,6 +136,12 @@ def build_parser() -> argparse.ArgumentParser:
                        help="bench only: result.json in $DGXQ_JOB_DIR must report this count, or the bench is invalid")
         p.add_argument("--require-input", action="append", metavar="PATH[:SHA256]",
                        help="refuse the job unless this file exists (and matches the sha256 when given); repeatable")
+        p.add_argument("--require-manifest", metavar="MANIFEST",
+                       help="refuse the job unless every relative file this JSON manifest names exists under "
+                            "--manifest-root (default: the job directory). A bom-eval manifest uses sets[].files[].path; "
+                            "sets with source=fixture are skipped")
+        p.add_argument("--manifest-root", metavar="DIR",
+                       help="with --require-manifest: the directory those relative paths are under")
         p.add_argument("--idem", metavar="KEY", help="idempotency key: a retried submit returns the same job")
         p.add_argument("--lease", type=float, metavar="SECONDS",
                        help="client lease: the job is cancelled if nobody heartbeats for this long. "

@@ -116,7 +116,7 @@ class CurrentDaemonTest(HttpQueue):
 
     def test_every_capability_the_client_checks_is_one_the_daemon_advertises(self):
         import argparse
-        ns = argparse.Namespace(require_input=["/x"], expect_count=1, after=["1"], idem="k", lease=1.0,
+        ns = argparse.Namespace(require_input=["/x"], require_manifest="m.json", expect_count=1, after=["1"], idem="k", lease=1.0,
                                 max_wait=1.0, resumable=True, stall_timeout=1.0, keep_warm=1.0, notify=True, checkout="r@m", needs_stack="c.yaml",
                                 check=True, dry_run=True)
         for kind in ("bench", "light", "gpu"):

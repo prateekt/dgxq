@@ -22,8 +22,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import (capture, common, docker, ergonomics, models, notify, progress, provenance, reservations, runtimes,
-               sessions, stacks, stages, staging, workspace)
+from . import (capture, common, docker, ergonomics, models, notify, preflight, progress, provenance, reservations,
+               runtimes, sessions, stacks, stages, staging, workspace)
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -490,6 +490,10 @@ class Worker(threading.Thread):
             if not ok:
                 return False, why
             self.input_details[job["id"]] = details
+        if job.get("require_manifest"):
+            missing = preflight.manifest_problems(job["require_manifest"], job.get("cwd"), job.get("checkout"))
+            if missing:
+                return False, "preflight check: " + missing[0]
         if job["check_only"] and not job.get("checkout"):  # a checkout is made after admission
             cwd = job["cwd"]
             if cwd and not Path(cwd).is_dir():
@@ -749,7 +753,7 @@ class Worker(threading.Thread):
         if job.get("stack"):
             actions["stack"] = self._release_stack(job)
         actions["residue"] = self._residue(job, snap, actions)
-        self.store.merge_metrics(job_id, reaper=actions, phases=phases, **run_info)
+        self.store.merge_metrics(job_id, reaper=actions, phases=phases, cleanup=actions["residue"], **run_info)
 
         if state == "failed" and exit_code not in (None, 0) and run_s < _env_float("DGXQ_SETUP_FAIL_S", 3):
             self.store.update(job_id, tag="setup_failure")

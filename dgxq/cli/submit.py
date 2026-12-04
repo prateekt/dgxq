@@ -76,6 +76,8 @@ def _needs(args, kind: str) -> dict:
         needs["stack-env"] = "--stack-env-file"
     if getattr(args, "bench_fail_fast", False):
         needs["bench-fail-fast"] = "--bench-fail-fast"
+    if getattr(args, "require_manifest", None):
+        needs["manifest"] = "--require-manifest"
     return needs
 
 
@@ -180,6 +182,13 @@ def cmd_submit(args, wait: bool = False) -> int:
         elif local:
             spec = os.path.abspath(spec)
         require_inputs.append(spec)
+    require_manifest = None
+    if args.require_manifest:
+        manifest = os.path.abspath(args.require_manifest) if local else args.require_manifest
+        root = args.manifest_root or ""
+        if root and local:
+            root = os.path.abspath(root)
+        require_manifest = {"manifest": manifest, "root": root}
     kind = "bench" if args.bench else "light" if args.no_gpu else "gpu"
     checkout_local = None
     if args.checkout_local is not None:
@@ -232,6 +241,7 @@ def cmd_submit(args, wait: bool = False) -> int:
         "bench_wait": args.bench_wait,
         "expect_count": args.expect_count,
         "require_inputs": require_inputs,
+        "require_manifest": require_manifest,
         "model": args.model,
         "keep_warm": args.keep_warm,
         "notify": _wants_notify(args, kind),
@@ -517,6 +527,7 @@ def cmd_retry(args) -> int:
         "timed": bool(old.get("timed")), "kind": old.get("kind") or "gpu",
         "allow_noisy": bool(old.get("allow_noisy")), "bench_wait": old.get("bench_wait"),
         "expect_count": old.get("expect_count"), "require_inputs": old.get("require_inputs") or [],
+        "require_manifest": old.get("require_manifest") or None,
         "model": old.get("model"), "keep_warm": old.get("keep_warm") or None,
         "ollama_url": old.get("ollama_url"), "checkout": old.get("checkout") or None,
         "requirements": old.get("requirements"), "stack": old.get("stack") or None,

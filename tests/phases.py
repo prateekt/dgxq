@@ -48,7 +48,7 @@ PHASES = [
     ("early", "Preflight and failure triage",
      "A job that cannot run is refused with the reason before it queues, and a failure names its cause only when "
      "the log makes it plain.",
-     ["test_preflight", "test_preflight_shell"]),
+     ["test_preflight", "test_preflight_shell", "test_agent_failures"]),
     ("soak", "Chaos and soak",
      "Seeded random dependency graphs and many agents at once finish with every job accounted for.",
      ["test_chaos_soak"]),

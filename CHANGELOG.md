@@ -28,7 +28,7 @@ Security
 
 Changed
 
-- Schema v12: `jobs.staged` and `jobs.bench_fail_fast` (migrated automatically).
+- Schema v13: `jobs.staged`, `jobs.bench_fail_fast`, and `jobs.require_manifest` (migrated automatically). v12 added the first two.
 - `dgxq/__init__.py` version 0.6.0. Daemon capabilities add `staging`, `checkout-local`, `stack-env`, `bench-fail-fast`, `containers` and `artifact-pull`. Older daemons are refused with exit 78 by the flags that need them.
 - A bench whose box is not quiet no longer waits the full `DGXQ_BENCH_WAIT_S` when nothing it could wait for is running. Pass `--bench-wait` to keep waiting.
 - The client does not retry an amend that is relative (`extend_by`, `bump`). Absolute amends (`timeout`, `priority`, `max_wait`) are repeated safely on a transient failure.
@@ -36,6 +36,9 @@ Changed
 Fixed
 
 - Adopted jobs (after a daemon restart) keep their time limit and paused time instead of getting a fresh limit.
+- A missing dataset file is no longer described as a laptop path. A relative path is named as missing under the job directory. A checkout that fails with `Authentication failed` or `Repository not found` says the Spark cannot read that repo and points at `--checkout-local` and `dgxq doctor`.
+- `--require-manifest MANIFEST` (with optional `--manifest-root DIR`) refuses the job before it queues when a file the manifest names is not under that directory. Fixture sets are skipped. The residue check is also stored on the job as `metrics.cleanup`.
+- Private `https://github.com` checkouts use `~/.config/dgxq/github_token` (mode 600, or `DGXQ_GITHUB_TOKEN_FILE`). Git asks a helper that answers only for `github.com`. The token is never put in argv, the job environment, or an error. A looser file is refused. `dgxq doctor` reports the mode and does not read the token.
 - `test_cleanup` is no longer flaky: it is anchored on `run_started_at`.
 
 ## Unreleased

@@ -271,6 +271,7 @@ class ResidueCheckTest(ResidueBase):
         code = self.LEAK.format(avail_kb=40 * 1024 * 1024)  # 64 GB at start, 40 GB at the end
         job = self.done(self.submit([PY, "-c", code], kind="gpu"))
         ram = job["metrics"]["reaper"]["residue"]["ram"]
+        self.assertEqual(job["metrics"]["cleanup"], job["metrics"]["reaper"]["residue"])
         self.assertEqual(ram["start_mb"], 64 * 1024)
         self.assertEqual(ram["delta_mb"], 24 * 1024)
         self.assertIn("residue_left", [e["kind"] for e in self.store.events()])

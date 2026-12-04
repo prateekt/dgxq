@@ -278,6 +278,16 @@ def validate_submission(body: dict) -> dict:
     if not isinstance(inputs, list) or not all(isinstance(i, str) and i for i in inputs):
         raise ValueError("require_inputs must be a list of 'path' or 'path:sha256' strings")
     clean["require_inputs"] = inputs
+    manifest = body.get("require_manifest")
+    if manifest is not None:
+        if not isinstance(manifest, dict):
+            raise ValueError("require_manifest must be an object with manifest and root")
+        mpath, root = manifest.get("manifest"), manifest.get("root") or ""
+        if not isinstance(mpath, str) or not mpath or mpath.startswith("-") or "\n" in mpath or "\0" in mpath:
+            raise ValueError("require_manifest.manifest must be a path")
+        if not isinstance(root, str) or root.startswith("-") or "\n" in root or "\0" in root:
+            raise ValueError("require_manifest.root must be a path")
+        clean["require_manifest"] = {"manifest": mpath, "root": root}
     stall = body.get("stall_timeout")
     if stall is not None and (not _is_finite_number(stall) or float(stall) <= 0):
         raise ValueError("stall_timeout must be a positive number of seconds")

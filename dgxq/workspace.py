@@ -142,22 +142,90 @@ def clean_env(env=None):
     return {k: v for k, v in (os.environ if env is None else env).items() if k not in REPO_ENV}
 
 
+def github_token_file() -> Path:
+    """Where a read-only GitHub token lives. The daemon reads the mode, never the contents, except inside the
+    askpass helper git itself runs."""
+    raw = os.environ.get("DGXQ_GITHUB_TOKEN_FILE")
+    return Path(raw).expanduser() if raw else Path.home() / ".config" / "dgxq" / "github_token"
+
+
+def github_token_problem(path: Path | None = None) -> str | None:
+    """Why the token file cannot be used, or None when it is absent or mode 600. Never reads the file."""
+    path = github_token_file() if path is None else path
+    if not path.exists():
+        return None
+    if not path.is_file():
+        return f"github token path {path} is not a file"
+    mode = path.stat().st_mode & 0o777
+    if mode != 0o600:
+        return f"github token file {path} must be mode 600 (it is {mode:04o})"
+    return None
+
+
+# Git calls this with the prompt as its argument. It prints a username or the token, and only for github.com.
+# The token is read here and nowhere else, so it never lands in argv, the job environment, or an error string.
+_ASKPASS_BODY = """
+import os, sys
+from pathlib import Path
+prompt = " ".join(sys.argv[1:]).lower()
+if "github.com" not in prompt:
+    raise SystemExit(1)
+path = Path(os.environ["DGXQ_GITHUB_TOKEN_FILE"])
+if not path.is_file() or (path.stat().st_mode & 0o777) != 0o600:
+    raise SystemExit(1)
+token = path.read_text(encoding="utf-8").strip()
+if not token or any(ch in token for ch in "\\n\\r\\x00 "):
+    raise SystemExit(1)
+if "username" in prompt:
+    sys.stdout.write("x-access-token\\n")
+elif "password" in prompt:
+    sys.stdout.write(token + "\\n")
+else:
+    raise SystemExit(1)
+"""
+
+
+def github_askpass() -> Path | None:
+    """The helper git uses for https://github.com, written beside the token file. None when no token is configured.
+    A token file that is not mode 600 is refused before git runs."""
+    problem = github_token_problem()
+    if problem:
+        raise WorkspaceError(problem + "; fix the mode or remove the file. Nothing was fetched")
+    path = github_token_file()
+    if not path.is_file():
+        return None
+    helper = path.parent / "github-askpass"
+    helper.write_text("#!" + sys.executable + "\n" + _ASKPASS_BODY)
+    os.chmod(helper, 0o700)
+    return helper
+
+
+def _scrub(text: str) -> str:
+    """Drop any user:password git folded into a URL. The rest of an error is safe to show."""
+    return re.sub(r"(https?://)(?:[^/\s:@]+:[^/\s@]+@)", r"\1", text or "")
+
+
 def _git(args, cwd=None, timeout=300.0):
-    env = {**clean_env(), "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file:https:ssh:git",
-           "GIT_ASKPASS": "true", "LC_ALL": "C"}
+    env = {**clean_env(), "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file:https:ssh:git", "LC_ALL": "C"}
+    helper = github_askpass()
+    if helper is None:
+        env["GIT_ASKPASS"] = "true"
+    else:
+        env["GIT_ASKPASS"] = str(helper)
+        env["DGXQ_GITHUB_TOKEN_FILE"] = str(github_token_file())
     try:
         out = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise WorkspaceError(f"git {args[0]} timed out after {timeout:.0f}s") from None
     except OSError as exc:
         raise WorkspaceError(f"cannot run git: {exc}") from None
-    return out.returncode, out.stdout.strip(), out.stderr.strip()
+    return out.returncode, _scrub(out.stdout).strip(), _scrub(out.stderr).strip()
 
 
 def _must(args, cwd=None, timeout=300.0, what=None):
     rc, out, err = _git(args, cwd, timeout)
     if rc != 0:
-        raise WorkspaceError(f"{what or 'git ' + args[0]} failed: {(err or out)[-400:]}")
+        raise WorkspaceError(f"{what or 'git ' + args[0]} failed: {_scrub(err or out)[-400:]}")
     return out
 
 

@@ -10,7 +10,7 @@ import os
 import time
 from pathlib import Path
 
-from . import guardrails, ollama, orphans, reaper, runtimes, sysinfo
+from . import guardrails, ollama, orphans, reaper, runtimes, sysinfo, workspace
 
 MIN_FREE_DISK_MB = 1024
 
@@ -146,6 +146,15 @@ def report(store, home, worker=None, janitor=None) -> dict:
     checks.append(_check("swap", swap is not None, "unreadable" if swap is None else f"{swap:.0f} MB used",
                          swap_used_mb=swap))
     checks.extend(oom_and_floor_checks())
+    token_problem = workspace.github_token_problem()
+    token_path = workspace.github_token_file()
+    if token_problem:
+        checks.append(_check("github_token", False, token_problem))
+    elif token_path.is_file():
+        checks.append(_check("github_token", True, f"mode 600 at {token_path}"))
+    else:
+        checks.append(_advisory("github_token", True,
+                                "not set; a private https://github.com checkout needs a mode-600 token file"))
 
     disk = sysinfo.free_disk_mb(Path(home))
     checks.append(_check("disk", disk is not None and disk >= MIN_FREE_DISK_MB,

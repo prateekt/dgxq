@@ -16,7 +16,7 @@ from . import fairness, progress, triage
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -73,6 +73,8 @@ JOB_COLUMNS = {
     # and a bench that fails at once instead of waiting for a box that nothing will free
     "staged": "TEXT",
     "bench_fail_fast": "INTEGER NOT NULL DEFAULT 0",
+    # version 13: --require-manifest {manifest, root}. The preflight refuses the job when a named file is missing.
+    "require_manifest": "TEXT",
 }
 
 EVENTS_SQL = """
@@ -123,7 +125,7 @@ CREATE INDEX IF NOT EXISTS session_steps_job_state ON session_steps (job_id, sta
 """
 
 JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress", "checkout", "stack",
-               "session", "collect", "staged")
+               "session", "collect", "staged", "require_manifest")
 
 
 def run_seconds(job) -> float | None:
@@ -262,8 +264,12 @@ class Store:
         job = dict(row)
         for field in JSON_FIELDS:
             value = job.get(field)
-            default = {} if field in ("env", "metrics", "snapshot", "progress", "checkout", "stack", "session",
-                                      "staged") else []
+            if field == "require_manifest":
+                default = None
+            elif field in ("env", "metrics", "snapshot", "progress", "checkout", "stack", "session", "staged"):
+                default = {}
+            else:
+                default = []
             job[field] = json.loads(value) if value else default
         job["timed"] = bool(job["timed"])
         job["cancel_requested"] = bool(job["cancel_requested"])

@@ -119,6 +119,10 @@ Flags for `run` and `submit`:
 | `--bench-wait S` | bench only: how long to wait for a quiet box (default 600) |
 | `--allow-noisy` | bench only: run on a noisy box. The result is always `valid: false`. Never use it for a number you will report. It still waits the full `--bench-wait` for quiet first, so pair it with `--bench-wait 0` (or a few seconds) when the offender is permanent, such as another compose stack |
 | `--require-input PATH[:SHA256]` | refuse the job (any lane) unless the file exists and matches the hash. The hash is recorded in the job's provenance. Repeatable |
+| `--require-manifest MANIFEST` | refuse the job unless every relative file the JSON manifest names exists under `--manifest-root` (default: the job directory). A bom-eval manifest uses `sets[].files[].path`; a set with `source=fixture` is skipped. A missing file is a 422 before the job queues |
+| `--manifest-root DIR` | with `--require-manifest`: the directory those relative paths are read from |
+| `--require-manifest MANIFEST` | refuse the job unless every relative file the JSON manifest names exists under `--manifest-root` (default: the job directory). A bom-eval manifest uses `sets[].files[].path`; a set with `source=fixture` is skipped. A missing file is a 422 before the job queues |
+| `--manifest-root DIR` | with `--require-manifest`: the directory those relative paths are read from |
 | `--expect-count N` | bench only: `result.json` in `$DGXQ_JOB_DIR` must report N items, or the bench is invalid |
 | `--after ID[,ID]` | start only after these jobs finish successfully. It is cancelled if one fails |
 | `--idem KEY` | a retried submit returns the same job instead of a duplicate |
@@ -244,6 +248,8 @@ dgxq session end <id>                        # release it; then read dgxq report
 | `bench refused: box not quiet` | `dgxq why-busy` names the holder. Wait (`--bench-wait S`), or use `dgxq reserve` if you own the window. Do not `--allow-noisy` a number you will report |
 | `bench refused` for a checkout | commit or stash the changes, or pass `--checkout`. A bench cannot run from a dirty directory |
 | `a bench needs a clean tree` with `--checkout-local` | commit the changes first. `--allow-dirty` runs it, but the result is invalid |
+| `Authentication failed` or `Repository not found` on a checkout | the Spark has no credential for that repo. Use `--checkout-local`, or put a mode-600 read-only token in `~/.config/dgxq/github_token` on the Spark. `dgxq doctor` checks the mode and never reads the token |
+| a dataset file is missing under the job directory | the path is relative, so it is not a laptop path. Pass `--require-manifest` (and `--manifest-root` when the files are not in the job directory) so the next run is refused before it queues |
 | `box not quiet`, with no queued or running job and no hold to free it | an unmanaged stack or process holds the box. Find it with `dgxq why-busy`; wait for it with `--bench-wait S` if it will end |
 | `exit 75` from `dgxq wait --slice` | the job is still running. Not a failure: run the same wait again |
 

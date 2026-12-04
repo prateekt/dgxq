@@ -9,6 +9,7 @@ problem rather than a false one: a refused job must be a real problem, so the ch
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import shutil
@@ -63,6 +64,8 @@ def check(job: dict) -> list[str]:
         if not ok:
             problems.append(why)
 
+    problems += manifest_problems(job.get("require_manifest"), cwd, checkout)
+
     model = job.get("model")
     if model:
         problems += _model(model, job.get("ollama_url"))
@@ -74,6 +77,66 @@ def check(job: dict) -> list[str]:
         if not file.is_file():
             problems.append(f"the compose file {stack['file']} does not exist")
     return problems
+
+
+def manifest_files(data: dict) -> list[str]:
+    """Relative paths a bom-eval manifest will read. Fixture sets carry no files. Raises ValueError on a bad shape."""
+    sets = data.get("sets") if isinstance(data, dict) else None
+    if not isinstance(sets, list):
+        raise ValueError("it has no sets list")
+    paths = []
+    for entry in sets:
+        if not isinstance(entry, dict) or entry.get("source") == "fixture":
+            continue
+        for item in entry.get("files") or []:
+            path = item.get("path") if isinstance(item, dict) else None
+            if not isinstance(path, str) or not path:
+                raise ValueError("a file entry needs a path")
+            paths.append(path)
+    return paths
+
+
+def manifest_problems(spec, cwd, checkout=None) -> list[str]:
+    """Sentences naming manifest files that are not under the data root. Empty when the manifest is fine, or when a
+    checkout will create a relative manifest only once the job starts."""
+    if not spec:
+        return []
+    manifest = str(spec.get("manifest") or "")
+    if not manifest:
+        return ["--require-manifest needs a manifest path"]
+    if checkout and not os.path.isabs(os.path.expanduser(manifest)):
+        return []
+    path = Path(os.path.expanduser(manifest))
+    root = Path(os.path.expanduser(spec.get("root") or cwd or "."))
+    base = Path(os.path.expanduser(cwd)) if cwd else None
+    if base is not None:
+        if not path.is_absolute():
+            path = base / path
+        if not root.is_absolute():
+            root = base / root
+    if not path.is_file():
+        return [f"manifest {path} does not exist"]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return [f"manifest {path} is not JSON"]
+    try:
+        relative = manifest_files(data)
+    except ValueError as exc:
+        return [f"manifest {path}: {exc}"]
+    missing = []
+    for rel in relative:
+        parts = Path(rel)
+        if parts.is_absolute() or ".." in parts.parts:
+            missing.append(f"{rel} (not a relative path under the data root)")
+            continue
+        if not (root / parts).is_file():
+            missing.append(rel)
+    if not missing:
+        return []
+    shown = ", ".join(missing[:20])
+    more = f" (+{len(missing) - 20} more)" if len(missing) > 20 else ""
+    return [f"manifest files missing under {root}: {shown}{more}"]
 
 
 def _command(argv, env, cwd, checkout, has_requirements) -> list[str]:
