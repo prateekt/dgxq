@@ -4,7 +4,8 @@ Precedence, first match wins:
   held     a person set a hold (dgxq hold). Nothing new starts, whatever the GPU is doing.
   reserved someone booked the GPU for now (dgxq reserve). Only that owner's gpu and bench jobs start.
   busy     a gpu or bench job from the queue is running.
-  foreign  a GPU compute process that is not from the queue or Ollama (a stray trainer, another stack), or an
+  foreign  a GPU compute process that is not from the queue, not in a stack a running gpu job holds, and not Ollama
+           (a stray trainer, another stack, a stack held only by a light job), or an
            Ollama runner left holding GPU memory with no model loaded (an orphan; see orphans.py).
   unknown  nvidia-smi could not be read, so nobody can say the GPU is free.
   free     none of the above. Light (no-GPU) jobs do not make the box busy.
@@ -14,7 +15,7 @@ from __future__ import annotations
 
 import time
 
-from . import orphans, reservations, sysinfo
+from . import orphans, reservations, stacks, sysinfo
 from .bench import is_ollama, pgrp_of
 
 EXIT_FREE = 0
@@ -49,8 +50,9 @@ def report(store, now: float | None = None) -> dict:
     own_pids = {j["pid"] for j in running if j.get("pid")}
     own_pgids = {pgrp_of(pid) for pid in own_pids} - {None}
     apps = sysinfo.compute_apps()
+    in_stack = stacks.owned_gpu_pids(store, [pid for pid, _, _ in apps]) if apps else set()
     def ours(pid):
-        return pid in own_pids or pgrp_of(pid) in own_pgids
+        return pid in own_pids or pgrp_of(pid) in own_pgids or pid in in_stack
 
     foreign = []
     if apps is not None:

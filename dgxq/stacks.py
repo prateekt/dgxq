@@ -15,11 +15,13 @@ import re
 import time
 from pathlib import Path
 
-from . import docker
+from . import docker, sysinfo
 from .workspace import _lock
 
 PROJECT_OK = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 WAIT_DEFAULT_S = 300.0
+_CONTAINER_ID = re.compile(r"docker-([0-9a-f]{12,64})\.scope|/docker/([0-9a-f]{12,64})")
+_project_of: dict[str, str] = {}  # container id -> compose project ("" for none). A container's project never changes.
 
 
 class StackError(Exception):
@@ -151,3 +153,46 @@ def listing(home, store) -> list[dict]:
         holders = store.stack_holders(path.stem)
         rows.append({**state, "project": path.stem, "holders": holders})
     return rows
+
+
+def container_of(pid: int) -> str | None:
+    """The Docker container a process runs in, from its cgroup. None for a process on the host."""
+    try:
+        text = (sysinfo.proc_root() / str(pid) / "cgroup").read_text()
+    except OSError:
+        return None
+    match = _CONTAINER_ID.search(text)
+    return (match.group(1) or match.group(2)) if match else None
+
+
+def projects_of_pids(pids) -> dict[int, str]:
+    """Compose project of the container each pid runs in. Host processes, and containers docker cannot name, are left out."""
+    by_pid = {}
+    for pid in pids:
+        cid = container_of(pid)
+        if cid:
+            by_pid[pid] = cid
+    for cid in sorted({c for c in by_pid.values() if c not in _project_of}):
+        rows = docker.inspect([cid])
+        if rows:  # a container that is gone is not cached; the next look may find it
+            _project_of[cid] = rows[0].get("project") or ""
+    return {pid: _project_of[cid] for pid, cid in by_pid.items() if _project_of.get(cid)}
+
+
+def pids_in_projects(pids, projects) -> set[int]:
+    """The pids that run inside one of the compose `projects`."""
+    projects = set(projects)
+    if not projects:
+        return set()
+    return {pid for pid, project in projects_of_pids(pids).items() if project in projects}
+
+
+def owned_gpu_pids(store, pids) -> set[int]:
+    """GPU processes inside a stack that a running gpu or bench job holds. They are the queue's own, not foreign.
+
+    A stack held only by a light job does not count: a light job does not use the GPU, so its containers are foreign.
+    """
+    projects = {job["stack"]["project"] for job in store.running()
+                if (job.get("kind") or "gpu") in ("gpu", "bench") and isinstance(job.get("stack"), dict)
+                and job["stack"].get("project")}
+    return pids_in_projects(pids, projects)

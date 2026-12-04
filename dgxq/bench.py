@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import docker, ollama, sysinfo
+from . import docker, ollama, stacks, sysinfo
 
 MAX_LOAD_PER_CPU = 0.5
 BUSY_UTIL = 50
@@ -89,13 +89,19 @@ def check_inputs(specs) -> tuple[bool, str | None, list]:
     return True, None, details
 
 
+def allowed_projects(extra=()) -> set[str]:
+    """Compose projects that are the stack under test: DGXQ_BENCH_ALLOW_PROJECTS (comma separated) plus `extra`."""
+    allowed = {p.strip() for p in os.environ.get("DGXQ_BENCH_ALLOW_PROJECTS", "").split(",") if p.strip()}
+    allowed.update(p for p in extra if p)
+    return allowed
+
+
 def other_stacks(allow=()) -> list[str]:
     """Running containers that belong to another stack. An Ollama container is the model host, not a stack.
 
     Compose projects named in DGXQ_BENCH_ALLOW_PROJECTS (comma separated) are the stack under test and allowed.
     """
-    allowed = {p.strip() for p in os.environ.get("DGXQ_BENCH_ALLOW_PROJECTS", "").split(",") if p.strip()}
-    allowed.update(allow)
+    allowed = allowed_projects(allow)
     try:
         rows = docker.inspect(docker.running_ids() or [])
     except Exception:  # listing is a check; an unreadable docker reports nothing rather than failing a bench
@@ -132,12 +138,15 @@ def quiet_check(own_pgid=None, max_load=None, allow_projects=()) -> list[str]:
     if apps is None:
         offenders.append("GPU compute processes unreadable (nvidia-smi query failed)")
     else:
+        from . import orphans  # local: orphans imports this module
+        in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], allowed_projects(allow_projects))
+        def own(pid):
+            return (own_pgid is not None and pgrp_of(pid) == own_pgid) or pid in in_stack
         for pid, name, _mem in apps:
-            if is_ollama(name) or (own_pgid is not None and pgrp_of(pid) == own_pgid):
+            if is_ollama(name) or own(pid):
                 continue
             offenders.append(f"foreign GPU process {name} (pid {pid})")
-        from . import orphans  # local: orphans imports this module
-        for orphan in orphans.find(apps, exclude=lambda pid: own_pgid is not None and pgrp_of(pid) == own_pgid):
+        for orphan in orphans.find(apps, exclude=own):
             offenders.append(orphans.describe(orphan))
     load = sysinfo.load_per_cpu()
     if load is not None and load > limit:
@@ -203,6 +212,7 @@ class Recorder(threading.Thread):
         self.interval = interval if interval is not None else _env_float("DGXQ_BENCH_SAMPLE_S", 1.0)
         self.phase = "preflight"
         self.job_pgid = None
+        self.own_projects: set[str] = set()  # the compose projects of the stack under test
         self.acc: dict[str, dict] = {}
         self.contamination: list[dict] = []
         self.baseline_swap = None
@@ -224,8 +234,9 @@ class Recorder(threading.Thread):
         if apps is None:
             self.unreadable += 1
         else:
+            in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], self.own_projects)
             for pid, name, mem in apps:
-                if is_ollama(name) or (self.job_pgid is not None and pgrp_of(pid) == self.job_pgid):
+                if is_ollama(name) or pid in in_stack or (self.job_pgid is not None and pgrp_of(pid) == self.job_pgid):
                     continue
                 foreign.append({"pid": pid, "name": name, "mem_mb": mem})
         sample = {
@@ -319,6 +330,7 @@ class BenchRun:
 
     def begin_run(self, pgid: int) -> None:
         self.recorder.job_pgid = pgid
+        self.recorder.own_projects = allowed_projects([(self.job.get("stack") or {}).get("project")])
         self.recorder.mark("run")
 
     def close(self) -> None:

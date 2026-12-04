@@ -6,6 +6,8 @@ Fixed
 
 - An Ollama runner left holding GPU memory with no model loaded was treated as Ollama's own, so `dgxq free` said the box was free while about 77 GB was held. It is now reported as an orphan: foreign GPU use in `free`, `doctor` and `models`, an `orphan_runner` alert, and a bench refuses to start beside it. It is never killed by dgxq. A runner inside a container is never judged by the host's Ollama, so the privacy stack's Ollama is not reported as an orphan.
 
+- GPU processes in a compose stack that a running gpu or bench job holds were counted as foreign, so `dgxq free` reported `FOREIGN` and a bench refused to start beside its own stack's embed or rerank containers. They are now the queue's own. A stack held only by a light job, or by nobody, is still foreign, and a bench still refuses another project's containers. The stack under test is not a contamination offender in a bench's sample.
+
 ## 0.4.0
 
 New in this release. Every feature that the daemon must honor has a capability, so a newer client refuses (exit 78)

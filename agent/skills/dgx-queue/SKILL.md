@@ -131,6 +131,8 @@ Inside a job these are set: `DGXQ_PROGRESS`, `DGXQ_WORKTREE` and `DGXQ_CHECKOUT_
 
 An Ollama process that holds GPU memory while Ollama has no model loaded is an orphan. It counts as foreign GPU use (exit 21, `FOREIGN GPU use: orphaned ...`), `dgxq models` marks it `ORPHAN`, the janitor raises an `orphan_runner` alert once, and a bench will not start beside it. dgxq never stops it. Tell the user, and they stop it (`sudo kill PID`). The rule waits `DGXQ_ORPHAN_GRACE_S` (default 300 s) so a model that is loading is not blamed, and it is silent while any model is resident.
 
+A GPU process in a compose stack that a running gpu or bench job holds (for example `embed` or `rerank`) is that job's own, not foreign. A stack held only by a light job is foreign (exit 21).
+
 Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a queue job is running), 21 foreign GPU use (something outside the queue holds the GPU), 22 held, 23 unknown (`nvidia-smi` unreadable), 124 `wait-free` timed out.
 
 ## Read the result
