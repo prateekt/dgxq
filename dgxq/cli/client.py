@@ -261,6 +261,18 @@ def held_text(job: dict) -> str:
     return f" HELD until released ({spec.get('reason') or 'no reason'}{tail})"
 
 
+def limit_text(job: dict) -> str:
+    """` limit 7h00m, 4h46m left` for a running job with a time limit, with a pointer to `dgxq extend` when the job is
+    on course to run past it. Empty for a job with no limit."""
+    left = job.get("timeout_remaining_s")
+    if left is None or not job.get("timeout_s"):
+        return ""
+    text = f" limit {duration(job['timeout_s'])}, {duration(left)} left"
+    if job.get("timeout_at_risk"):
+        text += f" - at this pace it will not finish in time: dgxq extend {job['id']} --by 2h"
+    return text
+
+
 def teardown_note(job: dict) -> str | None:
     """One sentence on the containers dgxq removed when this job ended, so an agent learns what it can no longer
     reach. None when nothing was removed."""

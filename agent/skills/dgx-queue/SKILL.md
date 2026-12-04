@@ -59,6 +59,8 @@ Run and watch:
 | `dgxq session end <id> [--no-wait]` | close your session, save container logs/collected files, and tear down its stack immediately |
 | `dgxq session list [-n N] [--json]` / `dgxq session show <id> [--json]` | inspect open or recent sessions and their steps |
 | `dgxq cancel <id>` | cancel your queued or running job |
+| `dgxq extend [<id>] --by DURATION \| --to DURATION [--max-wait DURATION] [--reason TEXT] [--json]` | ask for more time for a queued or running job. `--by 2h` adds, `--to 10h` sets the total (safe to repeat). Without an id it uses `$DGXQ_JOB_ID`, so a job can ask for its own time. A running job's limit can only grow; the worker reads it within a second |
+| `dgxq priority <id> <N> \| --by N [--reason TEXT] [--json]` | change the priority of a job that is still queued. `--by 2` moves it up from where it is. Prints the new queue position |
 | `dgxq list [--state S] [--match TEXT] [-n N] [--json]` | recent and current jobs |
 | `dgxq search <text> [-n N] [--json]` | find jobs by label, command, or project |
 | `dgxq heartbeat <id>` | renew a lease (see Reliability) |
@@ -164,6 +166,8 @@ Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a
 - `--idem <key>` on a submit that may be retried, so a network blip never queues it twice. Use a stable key such as the label plus the git sha.
 - `--lease 120` on a detached `submit`: the job is cancelled if nobody runs `dgxq heartbeat <id>` for 120 seconds. `run` heartbeats for you while attached.
 - `--max-wait 3600` so a job does not sit in the queue forever and then start long after you stopped caring.
+- A time limit is not final. When a job turns out to be longer than you estimated, ask for more before it is killed, because a job stopped at its limit loses its work: `dgxq extend <id> --by 2h --reason "318 files, not 200"`. `dgxq status` shows `limit 7h00m, 4h46m left` on a running job and flags it when its progress says it will not finish in time (report progress with `dgxq progress`). The queue also raises a `timeout_expiring` event (see `dgxq events`) before a job hits its limit. Ask for what you need, not the maximum: an owner may set at most `DGXQ_MAX_TIMEOUT_S` (default 48 h), and past that the admin has to do it.
+- A queued job that has become urgent, or one that can wait, is re-ranked with `dgxq priority <id> 3` or `--by -2`. Priority also rises by itself as a job waits (`status` shows `effective N`). Owners may set at most `DGXQ_MAX_PRIORITY` (default 10), and every change is recorded on the job with who asked and why. Do not use it to jump ahead of other people's work without a reason.
 - `--resumable` only if the job checkpoints itself and reads `$DGXQ_ATTEMPT` to resume.
 - `--after <id>` to chain: build, then benchmark, then evaluate. Do not poll and resubmit.
 - The client retries transient network errors itself (`DGXQ_RETRIES` to tune it).

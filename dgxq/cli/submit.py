@@ -292,6 +292,75 @@ def cmd_cancel(args) -> int:
     return 0
 
 
+def _job_id_or_current(args) -> int:
+    """The job to change: the one named, or the job this command runs inside ($DGXQ_JOB_ID), so an agent can ask
+    for more time for its own job without knowing its id."""
+    if args.id is not None:
+        return args.id
+    current = os.environ.get("DGXQ_JOB_ID", "")
+    if current.isdigit():
+        return int(current)
+    die("give a job id (not inside a dgxq job, so there is no current job to change)", EX_USAGE)
+
+
+def _print_amend(result: dict, args) -> None:
+    if args.json:
+        print(json.dumps(result))
+        return
+    job = result["job"]
+    if not result["changed"]:
+        print(f"#{result['id']}: already as asked, nothing changed")
+        return
+    for name, change in result["changes"].items():
+        old, new = change["from"], change["to"]
+        if name == "priority":
+            line = f"#{result['id']}: priority {old} -> {new}"
+            if job.get("position"):
+                line += f" (queue position {job['position']})"
+        else:
+            line = f"#{result['id']}: {name.replace('_', ' ')} {duration(old) if old is not None else 'none'} -> {duration(new)}"
+            if name == "timeout" and job.get("timeout_remaining_s") is not None:
+                line += f", {duration(job['timeout_remaining_s'])} left"
+        print(line)
+
+
+def cmd_extend(args) -> int:
+    """Ask for more time for a job that is queued or running. The worker picks the new limit up within a second."""
+    require_capabilities({"amend": "dgxq extend"})
+    body: dict = {}
+    if args.by is not None:
+        body["extend_by"] = args.by
+    if args.to is not None:
+        body["timeout"] = args.to
+    if args.max_wait is not None:
+        body["max_wait"] = args.max_wait
+    if not body:
+        die("say how much time: --by DURATION (add), --to DURATION (a new total), or --max-wait DURATION (queued job)",
+            EX_USAGE)
+    if args.reason:
+        body["reason"] = args.reason
+    if args.force:
+        body["force"] = True
+    job_id = _job_id_or_current(args)
+    _print_amend(api("POST", f"/v1/jobs/{job_id}/amend", body), args)
+    return 0
+
+
+def cmd_priority(args) -> int:
+    """Change the priority of a queued job: a new value, or --by to move it up or down from where it is."""
+    require_capabilities({"amend": "dgxq priority"})
+    if (args.value is None) == (args.by is None):
+        die("give a new priority (dgxq priority ID 3) or a change (dgxq priority ID --by 2), not both and not neither",
+            EX_USAGE)
+    body: dict = {"priority": args.value} if args.value is not None else {"bump": args.by}
+    if args.reason:
+        body["reason"] = args.reason
+    if args.force:
+        body["force"] = True
+    _print_amend(api("POST", f"/v1/jobs/{args.id}/amend", body), args)
+    return 0
+
+
 def cmd_progress(args) -> int:
     """Tell the queue how far this job is. Like `stage`, it does nothing outside a job, so a script can call it
     unconditionally and run unchanged on a laptop."""

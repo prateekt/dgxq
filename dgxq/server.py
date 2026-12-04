@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import CAPABILITIES, __version__
 from .store import TERMINAL, Store
-from . import (auth, capture, durable, ergonomics, models, notify, ollama, preflight, reaper, reservations,
+from . import (amend, auth, capture, durable, ergonomics, models, notify, ollama, preflight, reaper, reservations,
                sdnotify, sessions, stacks, usage, webhook, workspace)
 from .recovery import open_store
 from .reaper import Janitor
@@ -711,7 +711,7 @@ class Handler(BaseHTTPRequestHandler):
                     rows = [j for j in rows if text in (j["label"] or "").lower()
                             or text in " ".join(j["argv"]).lower() or text in (j["project"] or "").lower()]
                 return self.send_json(200, {"jobs": [_redact_job(j) for j in rows[:limit]]})
-            match = re.fullmatch(r"/v1/jobs/(\d+)(/logs|/cancel|/heartbeat|/artifacts)?", path)
+            match = re.fullmatch(r"/v1/jobs/(\d+)(/logs|/cancel|/heartbeat|/artifacts|/amend)?", path)
             if match:
                 job_id = int(match.group(1))
                 job = store.get(job_id)
@@ -744,6 +744,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.ctx.worker.wake.set()
                     self.ctx.worker.session_wake.set()
                     return self.send_json(200, {"id": job_id, "state": state})
+                if match.group(2) == "/amend" and method == "POST":
+                    try:
+                        result = amend.apply(store, job_id, self.read_json(), who=name, admin=admin)
+                    except amend.AmendError as exc:
+                        return self.send_json(exc.status, {"error": str(exc)})
+                    if result["changed"]:
+                        self.ctx.worker.wake.set()  # a new priority can change which queued job starts next
+                    return self.send_json(200, {"id": job_id, "changed": result["changed"],
+                                                "changes": result["changes"], "job": _redact_job(result["job"])})
                 if match.group(2) == "/heartbeat" and method == "POST":
                     if not admin and job.get("owner") != name:
                         return self.send_json(403, {"error": f"job {job_id} belongs to {job.get('owner') or 'admin'}"})

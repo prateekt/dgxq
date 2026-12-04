@@ -277,6 +277,14 @@ class Store:
         job["run_s"] = round(max(0.0, (job["ended_at"] or now) - run_start), 3) if run_start else None
         if job["state"] == "running":
             job["progress_eta_s"] = progress.remaining_s(job, now)
+            # The limit the worker is enforcing, so an agent can see how long it has and ask for more in time.
+            limit = ((job["metrics"] or {}).get("timeout") or {}).get("limit_s")
+            if limit and job["run_s"] is not None:
+                left = max(0.0, limit - (job["run_s"] - (job.get("paused_s") or 0)))
+                job["timeout_s"] = limit
+                job["timeout_remaining_s"] = round(left, 1)
+                if job["progress_eta_s"] is not None:
+                    job["timeout_at_risk"] = job["progress_eta_s"] > left
         elif job["state"] in ("failed", "lost"):
             job["triage"] = triage.classify(job)
         return job
@@ -377,6 +385,29 @@ class Store:
         sets = ",".join(f"{key}=?" for key in fields)
         with self._lock:
             self._db.execute(f"UPDATE jobs SET {sets} WHERE id=?", [*fields.values(), job_id])
+
+    def amend(self, job_id, decide):
+        """Read a job, let `decide(job)` return (fields, metrics) to write, and write them, all under one lock.
+
+        Returns the job as it was before the change, or None when there is no such job. Whatever `decide` raises
+        propagates and nothing is written."""
+        with self._lock:
+            job = self.get(job_id)
+            if job is None:
+                return None
+            fields, metrics = decide(job)
+            if fields:
+                self.update(job_id, **fields)
+            if metrics:
+                self.merge_metrics(job_id, **metrics)
+            return job
+
+    def timeout_of(self, job_id):
+        """The job's own timeout column (None when it has none), without parsing the whole record. The worker polls
+        this while a job runs so a limit changed with `dgxq extend` takes effect within a second."""
+        with self._lock:
+            row = self._db.execute("SELECT timeout FROM jobs WHERE id=?", (job_id,)).fetchone()
+            return row["timeout"] if row else None
 
     def claim(self, job_id) -> bool:
         """Move a queued job to running. False if it was cancelled or started elsewhere."""
@@ -566,8 +597,11 @@ class Store:
             jobs = [self.view(r) for r in rows]
             starts = self.starts_by_owner(now - DAY_S)
         jobs = fairness.order(jobs, now, starts)
+        aging = fairness.aging_s()
         for position, job in enumerate(jobs, start=1):
             job["position"] = position
+            # What the order is really judged on: the priority it was given plus the levels it has aged into.
+            job["effective_priority"] = fairness.level(job, now, aging)
         return jobs
 
     def recent(self, limit=10, project=None, owner=None, states=TERMINAL, label=None):

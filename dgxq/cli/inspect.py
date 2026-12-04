@@ -26,6 +26,7 @@ from .client import (
     default_owner,
     describe,
     duration,
+    limit_text,
     require_capabilities,
     call_token as token,
 )
@@ -186,10 +187,12 @@ def cmd_status(args) -> int:
     for job in running:
         note = progress.text(job)
         print(f"RUNNING  {describe(job)} running {duration(job['run_s'])} lane={job.get('kind') or 'gpu'}"
-              + (f" [{note}]" if note else ""))
+              + (f" [{note}]" if note else "") + limit_text(job))
     for job in data["queued"]:
         eta = "" if job.get("eta_s") is None else f" eta ~{duration(job['eta_s'])}"
-        print(f"QUEUED   {describe(job)} position {job['position']} waiting {duration(job['queue_wait_s'])}{eta}")
+        effective = job.get("effective_priority")
+        aged = f" (effective {effective})" if effective is not None and effective != job["priority"] else ""
+        print(f"QUEUED   {describe(job)}{aged} position {job['position']} waiting {duration(job['queue_wait_s'])}{eta}")
     for job in data["recent"]:
         print(f"{job['state'].upper():8} {describe(job)} run {duration(job['run_s'])}"
               f" wait {duration(job['queue_wait_s'])} exit {job['exit_code']}")

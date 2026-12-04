@@ -88,8 +88,10 @@ from .submit import (
     _follow_with_lease,
     _needs,
     cmd_cancel,
+    cmd_extend,
     cmd_heartbeat,
     cmd_logs,
+    cmd_priority,
     cmd_progress,
     cmd_stage,
     cmd_submit,
@@ -227,6 +229,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("id", type=int)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_cancel)
+
+    p = sub.add_parser("extend", help="ask for more time for a job that is queued or running (default: this job)")
+    p.add_argument("id", nargs="?", type=int,
+                   help="the job (default: the job this command runs inside, $DGXQ_JOB_ID)")
+    how = p.add_mutually_exclusive_group()
+    how.add_argument("--by", type=parse_duration, metavar="DURATION",
+                     help="add this much to the job's time limit, e.g. 2h (a bare number is minutes)")
+    how.add_argument("--to", type=parse_duration, metavar="DURATION",
+                     help="set the job's total time limit, e.g. 10h. Safe to repeat; a running job's limit can only grow")
+    p.add_argument("--max-wait", type=parse_duration, dest="max_wait", metavar="DURATION",
+                   help="queued job: how long in total it may wait in the queue before it is cancelled")
+    p.add_argument("--reason", help="why, recorded on the job and in the events log")
+    p.add_argument("--force", action="store_true", help="admin only: go past the owner limits (DGXQ_MAX_TIMEOUT_S)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_extend)
+
+    p = sub.add_parser("priority", help="change the priority of a queued job (higher starts first)")
+    p.add_argument("id", type=int)
+    p.add_argument("value", nargs="?", type=int, help="the new priority")
+    p.add_argument("--by", type=int, metavar="N", help="move it up (positive) or down (negative) from where it is")
+    p.add_argument("--reason", help="why, recorded on the job and in the events log")
+    p.add_argument("--force", action="store_true", help="admin only: go past DGXQ_MAX_PRIORITY")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_priority)
 
     p = sub.add_parser("status", help="show the running job, the queue, and recent jobs")
     p.add_argument("--json", action="store_true")

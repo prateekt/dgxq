@@ -115,6 +115,18 @@ dgxq ack-boot           # clear a crash-loop quarantine after checking the host 
 - Owner tokens: `dgxq owner add NAME` prints a token once. Hand it to that owner as `DGXQ_TOKEN`. It can submit (always as NAME), heartbeat and cancel only its own jobs. `dgxq owner list` and `dgxq owner revoke NAME` manage them. Only the admin token manages owners.
 - Every change (any non-GET request) is appended to `audit.jsonl` with who, what, and the outcome.
 
+### Changing a job after it is submitted
+
+A time limit that was wrong at submit time is not final. The owner of a job (or the admin) can change it while the job is queued or running:
+
+- `dgxq extend [ID] --by 2h` adds to the limit, `--to 10h` sets the total (safe to repeat), and `--max-wait 6h` changes how long a queued job may wait. Without an ID it uses `$DGXQ_JOB_ID`, so a job can ask for its own time. A running job's limit can only grow (stopping it is a cancel), and the worker re-reads the limit every second, so the extension takes effect at once. Time spent thermally paused is still not counted against it.
+- `dgxq priority ID N` or `--by N` re-ranks a job that is still queued, and prints its new queue position. The queue is ordered on every tick, so the change applies to the very next start. `dgxq status` shows `(effective N)` when waiting has raised a job above the priority it was given (aging, `DGXQ_AGING_S`).
+- `dgxq status` shows the limit on a running job (`limit 7h00m, 4h46m left`) and, when the job reports `dgxq progress`, warns when it will not finish in time. `--json` has `timeout_s`, `timeout_remaining_s` and `timeout_at_risk`.
+- Before a job hits its limit the worker raises one `timeout_expiring` event (`warn`, with the job, the time left and its progress, and the command to extend). It fires `max(DGXQ_TIMEOUT_WARN_S, a tenth of the limit)` early (default 15 minutes, never more than half the limit) and again for a new limit after an extension. Send it to the webhook with `DGXQ_WEBHOOK_KINDS=timeout_expiring`.
+- Limits: an owner may set a limit up to `DGXQ_MAX_TIMEOUT_S` (default 48 h), a priority up to `DGXQ_MAX_PRIORITY` (default 10; lowering is always allowed), and change one job `DGXQ_MAX_AMENDMENTS` times (default 20). The admin token can pass `--force` to go beyond the first two. A session has a ttl, not a timeout, and is not extended this way.
+- Every change is stored on the job (`metrics.amendments`: who, when, from, to, why, newest 20) and logged as a `job_amended` event, and `dgxq retry` copies the extended limit.
+- API: `POST /v1/jobs/ID/amend` with `timeout` or `extend_by` (seconds), `priority` or `bump`, `max_wait`, `reason`, and `force`. The daemon advertises the `amend` capability, so an older daemon is refused by the client (exit 78) rather than ignoring the request.
+
 ### Agent ergonomics
 
 - `--after ID[,ID]` (repeatable): start only after those jobs finish. If one ends failed or cancelled, the dependent job is cancelled with the reason. A missing id blocks the job too.

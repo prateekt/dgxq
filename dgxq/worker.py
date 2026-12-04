@@ -22,8 +22,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import (capture, docker, ergonomics, models, notify, progress, provenance, reservations, runtimes, sessions,
-               stacks, stages, workspace)
+from . import (capture, common, docker, ergonomics, models, notify, progress, provenance, reservations, runtimes,
+               sessions, stacks, stages, workspace)
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -94,6 +94,15 @@ def read_exit(path) -> dict | None:
         return json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return None
+
+
+LIMIT_RECHECK_S = 1.0  # how often a running job's time limit is re-read, so an extension takes effect at once
+
+
+def timeout_warn_s(limit: float) -> float:
+    """How long before its limit a running job is warned about: a tenth of the limit, at least
+    DGXQ_TIMEOUT_WARN_S (default 15 min), never more than half of it."""
+    return min(limit / 2.0, max(_env_float("DGXQ_TIMEOUT_WARN_S", 900.0), limit / 10.0))
 
 
 def default_timeout(kind: str) -> float | None:
@@ -888,7 +897,13 @@ class Worker(threading.Thread):
         """Monitor a running job until it exits or a watchdog stops it. Returns (exit_code, state, reason)."""
         job_id = job["id"]
         limit = job["timeout"] or default_timeout(job["kind"])
-        deadline = time.monotonic() + limit if limit else None
+        # The limit can change while the job runs (`dgxq extend`), so the deadline is rebuilt from the base time, the
+        # limit now in force, and the time spent thermally paused, instead of being fixed once.
+        limit_base = time.monotonic()
+        paused_total = 0.0
+        deadline = limit_base + limit if limit else None
+        limit_checked, warned_limit = limit_base, None
+        self._publish_limit(job_id, limit)
         stall_s = job["stall_timeout"]
         log_path = self.log_path(job_id)
         max_log = _env_float("DGXQ_LOG_MAX_MB", 512) * 1024 * 1024
@@ -907,10 +922,19 @@ class Worker(threading.Thread):
             now = time.monotonic()
             resumed = self.thermal.tick(job_id, proc.pid)
             if resumed:
-                if deadline:
-                    deadline += resumed  # paused time does not count against the timeout
+                paused_total += resumed  # paused time does not count against the timeout
                 stall_hold = now + (stall_s or 0)
+            if now - limit_checked >= LIMIT_RECHECK_S:
+                limit_checked = now
+                fresh = self._current_limit(job)
+                if fresh != limit:
+                    limit, warned_limit = fresh, None
+                    self._publish_limit(job_id, limit)
+            deadline = limit_base + limit + paused_total if limit else None
             paused = self.thermal.is_paused(job_id)
+            if deadline and not paused and warned_limit != limit and deadline - now <= timeout_warn_s(limit):
+                warned_limit = limit
+                self._warn_timeout(job_id, limit, deadline - now)
             if self.store.is_cancel_requested(job_id):
                 stop_reason = ("cancelled", self.store.cancel_reason(job_id))
             elif deadline and now > deadline and not paused:
@@ -951,6 +975,34 @@ class Worker(threading.Thread):
             return rc, ("done" if rc == 0 else "failed"), None
         state, reason = stop_reason
         return rc, state, reason
+
+    def _current_limit(self, job: dict):
+        """The time limit now in force for a running job: its own timeout column (which `dgxq extend` rewrites),
+        else the lane default. Falls back to the limit it started with if the record cannot be read."""
+        try:
+            raw = self.store.timeout_of(job["id"])
+        except Exception:
+            raw = job.get("timeout")
+        return raw or default_timeout(job["kind"])
+
+    def _publish_limit(self, job_id: int, limit) -> None:
+        """Record the limit being enforced, so status and `dgxq extend` can show and reason about it."""
+        if limit:
+            self.store.merge_metrics(job_id, timeout={"limit_s": float(limit)})
+
+    def _warn_timeout(self, job_id: int, limit: float, left: float) -> None:
+        """Tell whoever watches the events (and the webhook, if it listens for this kind) that a job is about to be
+        stopped by its time limit, while there is still time to ask for more. Once for each limit value."""
+        fresh = self.store.get(job_id) or {"id": job_id}
+        label = fresh.get("label") or (fresh["argv"][0] if fresh.get("argv") else "job")
+        fmt = common.format_duration
+        note = progress.text(fresh)
+        self.store.add_event(
+            "warn", "timeout_expiring",
+            f"job #{job_id} {label} will be stopped by its {fmt(limit)} time limit in {fmt(left)}"
+            + (f" ({note})" if note else "") + f". To give it more time: dgxq extend {job_id} --by 2h",
+            {"job": job_id, "label": fresh.get("label"), "owner": fresh.get("owner"), "limit_s": limit,
+             "remaining_s": round(left, 1), "progress": fresh.get("progress") or None})
 
     def _poll_progress(self, job_id, state) -> None:
         """Copy the job's progress file into the store when it changes, at most once a second. Never raises: a job
