@@ -145,7 +145,10 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
         state = read_state(home, project)
         up, any_running, known = _is_up(project, str(file))
         holders = store.stack_holders(project, exclude=job_id)
-        if up:
+        # A stack with any container running is used as it is, even when some of its containers are
+        # not healthy yet (a leftover init or an exited service). `up -d` over it could fail for
+        # reasons that have nothing to do with this job, for example a checkout with no .env.
+        if up or any_running:
             if state and state.get("compose_sha256") != digest and any(h["state"] == "running" for h in holders):
                 raise StackError(
                     f"stack {project} is running from a different compose file (held by job "
@@ -173,10 +176,11 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
             ours = known and not any_running  # a partly running or unreadable stack belongs to somebody
             _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
                                          "started_by_dgxq": ours, "started_at": time.time(), "started_by_job": job_id})
-        if up and not state:
+        if (up or any_running) and not state:
             _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
                                          "started_by_dgxq": False, "started_at": None, "started_by_job": None})
     return {"project": project, "file": str(file), "started_now": started_now, "owned": ours,
+            "partial": bool(any_running and not up),
             "up_s": round(time.monotonic() - t0, 2)}
 
 

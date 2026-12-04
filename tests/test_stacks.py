@@ -93,6 +93,18 @@ class StackJobTest(StackBase):
         self.assertFalse(job["metrics"]["stack"]["owned"])
         self.assertEqual(job["metrics"]["reaper"]["stack"]["action"], "left")
 
+    def test_a_partly_running_stack_is_used_and_never_brought_up_over(self):
+        # One service runs; a leftover init container is not healthy. `up` over it would fail (for example
+        # a checkout with no .env), so the job must use the stack as it is.
+        self.box.docker_state["containers"][-1]["running"] = True
+        self.box.add_container("p-init", image="app:1", running=False, project="p")
+        self.box.save_docker()
+        job = self.run_job(stack=stack())
+        self.assertEqual(job["state"], "done", job.get("reason"))
+        self.assertEqual(self.calls(), [], "no up and no down over a partly running stack")
+        self.assertTrue(job["metrics"]["stack"]["partial"])
+        self.assertFalse(job["metrics"]["stack"]["owned"])
+
     def test_jobs_in_a_row_keep_the_stack_up_until_the_last_one_ends(self):
         self.start()
         first = self.submit(["true"], cwd=str(self.dir), stack=stack())
