@@ -73,6 +73,9 @@ Check the box:
 | `dgxq report <id> [--json]` | a finished job as markdown: time, power, energy, per-stage table, benchmark validity, cleanup, last output |
 | `dgxq compare <a> <b> [--json]` | two jobs side by side with deltas (B minus A), per-stage change, and a warning when the comparison is not fair (invalid bench, different model) |
 | `dgxq history <label> [-n N] [--json]` | every run of one label with the latest against the median of the earlier runs |
+| `dgxq --target NAME <command>` | use that machine's queue instead of the default (or set `DGXQ_TARGET`). The flag goes before the command. Each target is its own daemon, so one box being busy never blocks another. A remote target gets no local directory or environment, so use `--checkout` with a path or URL it can read |
+| `dgxq targets [list\|add NAME URL [--token-file PATH \| --token-env VAR] [--note TEXT]\|remove NAME] [--json]` | the registry of machines. It stores where a token is, never the token |
+| `dgxq status --all [--json]` | one line per registered target: free, busy, held, or unreachable. Exit 0 if any answered |
 | `dgxq stacks [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
 | `dgxq pins` / `pin <model>` / `unpin <model>` | keep a model resident for a long session; remove your own pin when done |
 

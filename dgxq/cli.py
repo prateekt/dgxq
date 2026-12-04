@@ -27,7 +27,23 @@ def config_dir() -> Path:
     return Path(os.environ.get("DGXQ_CONFIG_DIR") or Path.home() / ".config" / "dgxq")
 
 
+ACTIVE_TARGET: str | None = None  # set by main() from --target or DGXQ_TARGET
+
+
+def _target_entry() -> dict | None:
+    if not ACTIVE_TARGET:
+        return None
+    from . import targets
+    try:
+        return targets.resolve(config_dir(), ACTIVE_TARGET)
+    except targets.TargetError as exc:
+        die(str(exc), EX_USAGE)
+
+
 def base_url() -> str:
+    entry = _target_entry()
+    if entry:
+        return entry["url"]
     if os.environ.get("DGXQ_URL"):
         return os.environ["DGXQ_URL"].rstrip("/")
     path = config_dir() / "url"
@@ -42,6 +58,13 @@ def is_local(url: str) -> bool:
 
 
 def token() -> str:
+    entry = _target_entry()
+    if entry:
+        from . import targets
+        try:
+            return targets.token_for(entry)
+        except targets.TargetError as exc:
+            die(f"target {ACTIVE_TARGET}: {exc}", EX_NOPERM)
     if os.environ.get("DGXQ_TOKEN"):
         return os.environ["DGXQ_TOKEN"].strip()
     path = Path(os.environ.get("DGXQ_TOKEN_FILE") or config_dir() / "token")
@@ -546,7 +569,95 @@ def cmd_wait_free(args) -> int:
     return 0
 
 
+def cmd_targets(args) -> int:
+    from . import targets
+    try:
+        if args.action == "add":
+            if not (args.name and args.url):
+                die("usage: dgxq targets add NAME URL [--token-file PATH | --token-env VAR] [--note TEXT]")
+            entry = targets.add(config_dir(), args.name, args.url, args.token_file, args.token_env, args.note)
+            print(f"target {args.name} -> {entry['url']}")
+            return 0
+        if args.action == "remove":
+            if not args.name:
+                die("usage: dgxq targets remove NAME")
+            if not targets.remove(config_dir(), args.name):
+                die(f"no target named {args.name}", EX_NOINPUT)
+            print(f"target {args.name} removed")
+            return 0
+        rows = targets.load(config_dir())
+    except targets.TargetError as exc:
+        die(str(exc), EX_USAGE)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no targets registered; `dgxq targets add NAME URL --token-file PATH` adds one")
+    for name, entry in sorted(rows.items()):
+        where = entry.get("token_file") or (f"${entry['token_env']}" if entry.get("token_env") else "no token")
+        note = f"  # {entry['note']}" if entry.get("note") else ""
+        print(f"{name:<16} {entry['url']}  token: {where}{note}")
+    return 0
+
+
+def probe_targets(timeout=5.0) -> list[dict]:
+    """One line of state per registered target, never raising: a box that is down is a result, not an error."""
+    global ACTIVE_TARGET
+    from . import targets
+    saved, out = ACTIVE_TARGET, []
+    try:
+        for name in sorted(targets.load(config_dir())):
+            ACTIVE_TARGET = name
+            row = {"target": name, "url": base_url_safe()}
+            try:
+                free = _probe(name, timeout)
+                row.update(reachable=True, brief=free["brief"], exit_code=free["exit_code"])
+            except _Transient as exc:
+                row.update(reachable=False, brief=str(exc), exit_code=EX_UNAVAILABLE)
+            except SystemExit:
+                row.update(reachable=False, brief="refused: check the token and URL", exit_code=EX_NOPERM)
+            out.append(row)
+    finally:
+        ACTIVE_TARGET = saved
+    return out
+
+
+def base_url_safe() -> str:
+    try:
+        return base_url()
+    except SystemExit:
+        return "?"
+
+
+def _probe(name, timeout):
+    req = urllib.request.Request(base_url() + "/v1/free", headers={"Authorization": f"Bearer {token()}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code in (401, 403):
+            raise SystemExit(EX_NOPERM)
+        raise _Transient(f"HTTP {exc.code}")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise _Transient(f"cannot reach {base_url()}: {getattr(exc, 'reason', exc)}")
+
+
+def cmd_status_all(args) -> int:
+    rows = probe_targets()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no targets registered; `dgxq targets add NAME URL --token-file PATH` adds one")
+    for row in rows:
+        print(f"{row['target']:<16} {row['brief']}")
+    return 0 if any(r["reachable"] for r in rows) or not rows else EX_UNAVAILABLE
+
+
 def cmd_status(args) -> int:
+    if getattr(args, "all", False):
+        return cmd_status_all(args)
     if args.brief:
         rep = api("GET", "/v1/free")
         print(rep["brief"])
@@ -856,6 +967,9 @@ def cmd_serve(args) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dgxq", description="Shared job queue for the DGX Spark.")
+    parser.add_argument("--target", default=os.environ.get("DGXQ_TARGET"), metavar="NAME",
+                        help="which machine's queue to use (see dgxq targets). Goes before the command: "
+                             "dgxq --target hiren run ... Default: DGXQ_TARGET, else the usual URL and token")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     def add_submit(name: str, help_text: str):
@@ -965,7 +1079,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.add_argument("--brief", action="store_true",
                    help="one line; exit code is the free/busy code (see dgxq free)")
+    p.add_argument("--all", action="store_true", help="one line per registered target (see dgxq targets)")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("targets", help="the machines running a dgxq daemon: list, add, remove")
+    p.add_argument("action", nargs="?", choices=("list", "add", "remove"), default="list")
+    p.add_argument("name", nargs="?")
+    p.add_argument("url", nargs="?")
+    p.add_argument("--token-file", help="file holding this target's token (the token itself is never stored)")
+    p.add_argument("--token-env", help="environment variable holding this target's token")
+    p.add_argument("--note")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_targets)
 
     p = sub.add_parser("free", help="is the GPU free? exit 0 free, 20 busy, 21 foreign GPU use, 22 held, 23 unknown")
     p.add_argument("--json", action="store_true")
@@ -1087,6 +1212,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    global ACTIVE_TARGET
+    ACTIVE_TARGET = args.target or None
     try:
         return args.func(args) or 0
     except KeyboardInterrupt:

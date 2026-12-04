@@ -25,6 +25,11 @@ def parsers():
     return {name: set(p._option_string_actions) for name, p in subs.choices.items()}
 
 
+def top_level_flags():
+    """Options that go before the command, such as --target."""
+    return set(cli.build_parser()._option_string_actions)
+
+
 def snippets(text):
     """Code the reader would copy: fenced blocks (line by line) and inline code spans."""
     out = []
@@ -42,7 +47,7 @@ class AgentDocsTest(unittest.TestCase):
 
     def test_every_dgxq_command_and_flag_in_the_docs_exists(self):
         by_command = parsers()
-        every_flag = set().union(*by_command.values())
+        every_flag = set().union(*by_command.values()) | top_level_flags()
         problems = []
         for path in DOCS:
             for code in snippets(path.read_text()):
