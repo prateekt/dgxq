@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 
 from . import (capture, common, docker, ergonomics, models, notify, progress, provenance, reservations, runtimes,
-               sessions, stacks, stages, workspace)
+               sessions, stacks, stages, staging, workspace)
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -189,7 +189,8 @@ class Worker(threading.Thread):
         self._notify_at = 0.0
         self.input_details: dict = {}  # job id -> checked inputs, from admission to the start of the run
         self.quarantined = False
-        self.thermal = ThermalGuard(store, self.log_dir.parent / "telemetry" / "thermal.jsonl")
+        self.thermal = ThermalGuard(store, self.log_dir.parent / "telemetry" / "thermal.jsonl",
+                                    containers=self._job_containers)
         self.boot = BootGuard(store)
         self.boot_report: dict = {}
         self.inherited = False
@@ -277,6 +278,16 @@ class Worker(threading.Thread):
         return (not self.stopping.is_set() and bool(job["resumable"]) and job["kind"] != "bench"
                 and job["attempts"] + 1 < job["max_attempts"])
 
+    def _job_containers(self, job_id: int) -> list[str]:
+        """Running containers of the compose stack this job started (never a shared stack it did not start)."""
+        if os.environ.get("DGXQ_THERMAL_PAUSE_CONTAINERS", "1") == "0":
+            return []
+        job = self.store.get(job_id) or {}
+        stack = job.get("stack")
+        if not stack or not stack.get("project"):
+            return []
+        return [row["id"] for row in docker.project_containers(stack["project"]) if row.get("running")]
+
     # -- scheduling -----------------------------------------------------
 
     def schedule(self) -> list[int]:
@@ -287,6 +298,9 @@ class Worker(threading.Thread):
         if self.store.hold() is not None:
             return started  # a person has the box: agents queue behind the hold
         boot_quarantined = self.boot.quarantine() is not None
+        # Pre-launch thermal gate: a GPU or bench job is not started on a box that is already too hot. It would be
+        # paused at once, and a bench started hot is not a valid measurement anyway. Read only when such a job waits.
+        thermal_hold = None
         now = self.store.clock()
         booked = reservations.active(self.store, now) is not None or reservations.upcoming(self.store, now) is not None
         history = self.store.recent_run_times(limit=200) if booked else None
@@ -305,6 +319,13 @@ class Worker(threading.Thread):
                         continue
                 if kind in ("bench", "gpu") and boot_quarantined:
                     continue  # crash loop: GPU and bench wait for `dgxq ack-boot`; light work still runs
+                if kind in ("bench", "gpu"):
+                    if thermal_hold is None:
+                        thermal_hold = self.thermal.start_blocked()
+                if thermal_hold and kind in ("bench", "gpu"):
+                    if kind == "bench":
+                        break  # a bench is a barrier: nothing queued behind it starts while it waits for the box
+                    continue
                 if booked and kind in ("gpu", "bench"):
                     est = ergonomics.run_estimate(self.store, job["label"], kind, history=history)
                     if est is None:
@@ -520,6 +541,15 @@ class Worker(threading.Thread):
         job_dir = self.job_dir(job_id)
         job_dir.mkdir(parents=True, exist_ok=True)
         self.store.update(job_id, job_dir=str(job_dir))
+        staged_dir = None
+        if job.get("staged"):
+            try:
+                staged_dir = staging.directory(self.home, job["staged"])
+            except staging.StageError as exc:
+                self.store.finish(job_id, "failed", None, f"staging: {exc}", ended_at=self.store.clock())
+                self.clean_notes.pop(job_id, None)
+                return
+            job = {**job, "argv": staging.expand(job["argv"], str(staged_dir))}
         ws = None
         if job.get("checkout"):
             ws, job = self._setup_workspace(job, phases)
@@ -566,6 +596,8 @@ class Worker(threading.Thread):
         env["DGXQ_LABEL"] = job["label"] or ""
         env["DGXQ_PROJECT"] = job["project"] or ""
         env["DGXQ_JOB_DIR"] = str(job_dir)
+        if staged_dir is not None:
+            env["DGXQ_STAGED_DIR"] = str(staged_dir)
         env["DGXQ_STAGE_FILE"] = str(job_dir / "stages.jsonl")
         env["DGXQ_PROGRESS"] = str(job_dir / "progress.json")
         env["DGXQ_ATTEMPT"] = str(job["attempts"] + 1)
@@ -703,6 +735,11 @@ class Worker(threading.Thread):
                 report["valid"] = False
                 report["invalid_reasons"] = [*report.get("invalid_reasons", []),
                                              f"thermal_limited: paused {paused_s:.0f}s above the thermal mark"]
+            if ((job.get("checkout") or {}).get("local") or {}).get("patch_sha256"):
+                # --allow-dirty: the uncommitted changes ran, so no commit names this number
+                report["valid"] = False
+                report["invalid_reasons"] = [*report.get("invalid_reasons", []),
+                                             "dirty_checkout: uncommitted changes were applied (--allow-dirty)"]
             report["timings"] = {**report.get("timings", {}), **{k: phases[k] for k in phases
                                                                     if k in ("preflight_s", "run_s", "reaper_s")}}
             run_info["bench"] = report
@@ -780,7 +817,12 @@ class Worker(threading.Thread):
     def _record_provenance(self, job, inputs) -> None:
         """What this result is made from. Never blocks a job: a part that cannot be read is simply absent."""
         try:
-            self.store.merge_metrics(job["id"], provenance=provenance.collect(job, inputs))
+            record = provenance.collect(job, inputs)
+            if job.get("staged"):
+                record["staged"] = (job["staged"] or {}).get("files") or []
+            if (job.get("checkout") or {}).get("local") is not None:
+                record["checkout_local"] = (job["checkout"] or {}).get("local")
+            self.store.merge_metrics(job["id"], provenance=record)
         except Exception as exc:
             log(f"job {job['id']}: provenance failed: {exc!r}")
 
@@ -816,9 +858,16 @@ class Worker(threading.Thread):
         t0 = time.monotonic()
         phases = {"adopted": True}
         info = {}
+        # The job has been running since before this daemon started: its timeout and its paused time carry on from
+        # where the previous daemon left them, rather than starting again from adoption.
+        elapsed = max(0.0, self.store.clock() - job["run_started_at"]) if job.get("run_started_at") else (
+            max(0.0, self.store.clock() - job["started_at"]) if job.get("started_at") else 0.0)
+        prior_paused = float(job.get("paused_s") or 0.0)
+        self.thermal.seed(job_id, prior_paused)
         try:
             proc = AdoptedProc(job["pid"], job["pid_start"], job.get("exit_file"))
-            exit_code, state, reason = self.wait_for(job, proc, info)
+            exit_code, state, reason = self.wait_for(job, proc, info, elapsed_s=elapsed,
+                                                     prior_paused_s=prior_paused)
             if state == "handoff":
                 self._handed_off(job_id, job["pid"])
                 return
@@ -831,7 +880,7 @@ class Worker(threading.Thread):
                 exit_code = None
             elif state == "failed" and proc.record.get("error"):
                 reason = proc.record["error"]
-            run_s = time.monotonic() - t0
+            run_s = elapsed + (time.monotonic() - t0)  # the whole run, including the part before the restart
             phases["run_s"] = round(run_s, 3)
             self._finalize(job, job.get("snapshot") or {"models": {}, "containers": [], "docker": False},
                            state, reason, exit_code, ended_at, phases, info, None, run_s,
@@ -893,15 +942,19 @@ class Worker(threading.Thread):
                                  {"job": job["id"]})
             return {"error": repr(exc)}
 
-    def wait_for(self, job: dict, proc: subprocess.Popen, info: dict):
-        """Monitor a running job until it exits or a watchdog stops it. Returns (exit_code, state, reason)."""
+    def wait_for(self, job: dict, proc: subprocess.Popen, info: dict, elapsed_s: float = 0.0,
+                 prior_paused_s: float = 0.0):
+        """Monitor a running job until it exits or a watchdog stops it. Returns (exit_code, state, reason).
+
+        elapsed_s and prior_paused_s are for an adopted job: the time it already ran, and the time it was already
+        thermally paused, before this daemon took over. Both count toward its timeout."""
         job_id = job["id"]
         limit = job["timeout"] or default_timeout(job["kind"])
         # The limit can change while the job runs (`dgxq extend`), so the deadline is rebuilt from the base time, the
         # limit now in force, and the time spent thermally paused, instead of being fixed once.
-        limit_base = time.monotonic()
-        paused_total = 0.0
-        deadline = limit_base + limit if limit else None
+        limit_base = time.monotonic() - max(0.0, elapsed_s)
+        paused_total = max(0.0, prior_paused_s)
+        deadline = limit_base + limit + paused_total if limit else None
         limit_checked, warned_limit = limit_base, None
         self._publish_limit(job_id, limit)
         stall_s = job["stall_timeout"]

@@ -49,10 +49,10 @@ Run and watch:
 |---|---|
 | `dgxq run [flags] -- <cmd>` | queue, stream output, exit with the job's code |
 | `dgxq submit [flags] -- <cmd>` | queue and print the id (same flags as `run`; add `--json` for the record) |
-| `dgxq wait <id> [-q]` | stream a queued job's output and exit with its code |
+| `dgxq wait <id> [-q] [--slice S]` | stream a queued job's output and exit with its code. With `--slice S` it waits at most S seconds and exits 75 if the job is still running: run it again to keep waiting, so no single shell call runs for hours |
 | `dgxq logs <id> [-f]` | print a job's output, `-f` to follow |
 | `dgxq show <id> [--json]` | full record as JSON: state, reason, metrics, power, bench verdict (job `env` values are redacted to `env_names`) |
-| `dgxq artifacts <id> [--cat PATH] [--out FILE] [--json]` | list files the job left in `$DGXQ_JOB_DIR` (including captured `containers/*.log` and `collected/`), or read one with `--cat PATH` |
+| `dgxq artifacts <id> [--cat PATH] [--out FILE] [--pull LOCAL_DIR] [--json]` | list files the job left in `$DGXQ_JOB_DIR` (including captured `containers/*.log` and `collected/`), read one with `--cat PATH`, or `--pull LOCAL_DIR` to copy all of them down, binary-safe (xlsx, images). Use `--pull` instead of `scp` for anything that is not text |
 | `dgxq session start [flags] [--idle 3m] [--ttl 20m] [--wait]` | queue a multi-step workflow session on the GPU lane (keeps `--needs-stack` and containers alive across turns; auto-closes on idle or TTL). Use this instead of detached `sleep` jobs |
 | `dgxq session start --hold --reason TEXT [--ttl 4h] [--timed] [--wait]` | a HELD session: no GPU, no idle close, stays until you run `session end` (or the `--ttl`, default 4 h, at most 12 h). The queue keeps running around it, and every step is timed |
 | `dgxq session exec <id> [--cwd DIR] [--timeout S] [--shell] -- <cmd>` | run one command inside your open session and stream its output (a failed step leaves the session open for debugging) |
@@ -63,6 +63,7 @@ Run and watch:
 | `dgxq priority <id> <N> \| --by N [--reason TEXT] [--json]` | change the priority of a job that is still queued. `--by 2` moves it up from where it is. Prints the new queue position |
 | `dgxq list [--state S] [--match TEXT] [-n N] [--json]` | recent and current jobs |
 | `dgxq search <text> [-n N] [--json]` | find jobs by label, command, or project |
+| `dgxq containers [--project NAME] [--logs SERVICE] [--tail N] [--json]` | read-only: the Spark's containers (name, state, health, project), or with `--project` and `--logs SERVICE` the recent logs of one compose service. Use this instead of `ssh` with `docker ps` or `docker logs`. Nothing is changed |
 | `dgxq heartbeat <id>` | renew a lease (see Reliability) |
 
 Check the box:
@@ -124,6 +125,12 @@ Flags for `run` and `submit`:
 | `--lease S`, `--max-wait S` | cancel if nobody heartbeats for S seconds, or if still queued after S seconds |
 | `--notify` | send the webhook when this job ends, whatever the outcome (the daemon needs `DGXQ_WEBHOOK_URL`). It is on by default for every bench and for any job with a timeout over 10 minutes. `--no-notify` turns it off |
 | `--checkout REPO@REF`, `--requirements FILE` | run in a clean checkout of that commit instead of whatever is in a directory. REPO is a path or URL the Spark can read, REF a sha, branch or tag; `REPO#12` is pull request 12. `--cwd` is then a path inside the checkout. `--requirements` (a file in the checkout) builds a virtualenv once, shared by every job with the same file, first on `PATH`. The resolved sha is recorded. A failed checkout or install fails the job at once with `tag: setup_failure` and the reason. Use it for anything you will report, so the number names its code |
+| `--script FILE` | upload a local script into the job's staging directory (no `scp`, no `/tmp` copy on the Spark). With no command after `--`, a `.py` runs with `python3` and a `.sh` with `bash`. Use `{staged}/NAME` in your own command to reach it. `--script -` reads stdin and needs an explicit command. The file's sha256 is recorded on the job, and `dgxq retry` replays the same files |
+| `--stage LOCAL[:NAME]` | upload any other local file into the staging directory as NAME (default: its basename), repeatable. Names are plain (no slashes). 16 MB in all by default (`DGXQ_STAGE_MAX_MB` on the daemon). `{staged}` in the command is replaced with that directory when the job starts |
+| `--checkout-local [DIR]` | run on this machine's code, which need not be pushed: a git bundle of HEAD is uploaded and checked out on the Spark, and uncommitted changes travel as a patch. The record names the base sha and the patch digest. Untracked files are not uploaded (the client says how many). Use it to test local edits; use `--checkout` for committed code you will report |
+| `--allow-dirty` | with `--checkout-local`: run even with uncommitted changes. A bench is then marked invalid (`dirty_checkout`). Without it, a bench with uncommitted changes is refused before it queues |
+| `--stack-env-file PATH` | with `--needs-stack`: the env file docker compose reads for the stack's `${VARS}` (what a checkout's `.env` would give). With `--checkout` the path is inside the checkout |
+| `--bench-fail-fast` | bench only: fail at once if the box is not quiet, rather than waiting for it. Without `--bench-wait`, a bench already fails at once when nothing dgxq runs or holds could free the box (an unmanaged stack or process is the cause); say `--bench-wait S` to wait for it instead |
 | `--needs-stack COMPOSE_FILE`, `--stack-project NAME`, `--stack-wait S` | the job needs this compose stack up. dgxq runs `docker compose up -d --wait` first (waiting up to S seconds, default 300), runs your job, saves container logs (`containers/*.log`) into `$DGXQ_JOB_DIR`, and takes the stack down afterward only if dgxq started it and no other queued or running job needs it. A stack that was already running is used and never stopped. With `--checkout` the file is a path inside it. A bench is not made noisy by its own stack. A stack that will not start fails the job at once with `tag: setup_failure`. Do not run `docker compose up` yourself for a job; `dgxq stacks` lists what dgxq started and who needs it |
 | `--collect CONTAINER:PATH` | copy this file out of a container or compose service into `$DGXQ_JOB_DIR/collected/` before teardown (repeatable). Read it afterwards with `dgxq artifacts <id> --cat PATH` |
 | `--resumable`, `--max-attempts N` | requeue at the front if lost to a daemon restart or host reset (default 3 attempts) |
@@ -137,7 +144,7 @@ Provenance is recorded for you on every job (`metrics.provenance` in `dgxq show`
 
 Stage timers: call `dgxq stage load`, `dgxq stage decode` ... at the points you want timed. When the job ends, `dgxq report <id>` shows each stage's time and share, and, for `--timed` and `--bench` jobs, its average and max power, energy, and peak RAM taken from the box. Without the client, append `{"stage": "load", "ts": <epoch seconds>}` as a line to `$DGXQ_STAGE_FILE`. Use stages on every benchmark: "decode took 80% of the run at 150 W" is the finding, not the total.
 
-Inside a job these are set: `DGXQ_PROGRESS`, `DGXQ_WORKTREE` and `DGXQ_CHECKOUT_SHA` (with `--checkout`), `DGXQ_JOB_ID`, `DGXQ_RUN_ID`, `DGXQ_LABEL`, `DGXQ_PROJECT`, `DGXQ_JOB_DIR` (write results and artifacts here), `DGXQ_STAGE_FILE`, `DGXQ_ATTEMPT`.
+Inside a job these are set: `DGXQ_PROGRESS`, `DGXQ_WORKTREE` and `DGXQ_CHECKOUT_SHA` (with `--checkout`), `DGXQ_JOB_ID`, `DGXQ_RUN_ID`, `DGXQ_LABEL`, `DGXQ_PROJECT`, `DGXQ_JOB_DIR` (write results and artifacts here), `DGXQ_STAGE_FILE`, `DGXQ_ATTEMPT`, `DGXQ_STAGED_DIR` (with `--script` or `--stage`).
 
 ## Before you start
 
@@ -236,6 +243,9 @@ dgxq session end <id>                        # release it; then read dgxq report
 | job fails in seconds | setup failure: check `dgxq logs <id>` for cwd, venv, or binary problems |
 | `bench refused: box not quiet` | `dgxq why-busy` names the holder. Wait (`--bench-wait S`), or use `dgxq reserve` if you own the window. Do not `--allow-noisy` a number you will report |
 | `bench refused` for a checkout | commit or stash the changes, or pass `--checkout`. A bench cannot run from a dirty directory |
+| `a bench needs a clean tree` with `--checkout-local` | commit the changes first. `--allow-dirty` runs it, but the result is invalid |
+| `box not quiet`, with no queued or running job and no hold to free it | an unmanaged stack or process holds the box. Find it with `dgxq why-busy`; wait for it with `--bench-wait S` if it will end |
+| `exit 75` from `dgxq wait --slice` | the job is still running. Not a failure: run the same wait again |
 
 ## Where dgxq is
 

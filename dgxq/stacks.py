@@ -46,7 +46,16 @@ def validate(stack: dict, has_checkout: bool) -> dict:
     wait = stack.get("wait", WAIT_DEFAULT_S)
     if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 5 <= wait <= 3600:
         raise ValueError("needs-stack: --stack-wait must be between 5 and 3600 seconds")
-    return {"file": file, "project": project, "wait": float(wait)}
+    out = {"file": file, "project": project, "wait": float(wait)}
+    env_file = stack.get("env_file")
+    if env_file is not None:
+        if not isinstance(env_file, str) or not env_file or "\0" in env_file or "\n" in env_file \
+                or env_file.startswith("-"):
+            raise ValueError("stack-env-file must be a path")
+        if has_checkout and (Path(env_file).is_absolute() or ".." in Path(env_file).parts):
+            raise ValueError("stack-env-file: with --checkout the env file is a relative path inside it")
+        out["env_file"] = env_file
+    return out
 
 
 def _state_path(home, project) -> Path:
@@ -87,9 +96,9 @@ def _row_failed(row: dict) -> str | None:
     return None
 
 
-def _is_up(project, file) -> tuple[bool, bool, bool]:
+def _is_up(project, file, env_file=None) -> tuple[bool, bool, bool]:
     """(everything running/healthy or cleanly exited 0, anything running, docker answered)."""
-    rows = docker.compose_rows(project, file)
+    rows = docker.compose_rows(project, file, env_file=env_file)
     if rows is None:
         # `compose ps` cannot read the file here (a checkout with no .env fails to interpolate). Ask docker
         # which containers of the project run, so a stack that is already up is still seen as up.
@@ -103,9 +112,9 @@ def _is_up(project, file) -> tuple[bool, bool, bool]:
     return bool(any_running and all(_row_ok(r) for r in rows)), any_running, True
 
 
-def _has_clean_init_exit(project, file) -> bool:
+def _has_clean_init_exit(project, file, env_file=None) -> bool:
     """True if compose ps -a shows at least one container exited cleanly (0) and none failed."""
-    rows = docker.compose_rows(project, file, include_all=True)
+    rows = docker.compose_rows(project, file, include_all=True, env_file=env_file)
     if not rows:
         return False
     if any(_row_failed(r) for r in rows):
@@ -113,11 +122,11 @@ def _has_clean_init_exit(project, file) -> bool:
     return any(str(r.get("State", "")).lower() == "exited" and r.get("ExitCode") == 0 for r in rows)
 
 
-def _wait_after_init_exit(project, file, deadline: float) -> tuple[bool, str | None]:
+def _wait_after_init_exit(project, file, deadline: float, env_file=None) -> tuple[bool, str | None]:
     """Docker Compose `--wait` exits 1 when a one-shot init container finishes with code 0.
     Wait until every long-lived service is running/healthy and every init container exited 0."""
     while True:
-        rows = docker.compose_rows(project, file, include_all=True)
+        rows = docker.compose_rows(project, file, include_all=True, env_file=env_file)
         if rows:
             bad = [msg for r in rows if (msg := _row_failed(r))]
             if bad:
@@ -145,10 +154,19 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
             raise StackError(f"compose file escapes checkout directory: {stack['file']}")
     if not file.is_file():
         raise StackError(f"compose file not found: {stack['file']}")
+    env_file = None
+    if stack.get("env_file"):
+        raw_env = Path(stack["env_file"])
+        env_file = str(raw_env if raw_env.is_absolute() else (Path(base) if base else Path.cwd()) / raw_env)
+        if base is not None and not raw_env.is_absolute() and not Path(env_file).resolve().is_relative_to(
+                Path(base).resolve()):
+            raise StackError(f"env file escapes checkout directory: {stack['env_file']}")
+        if not Path(env_file).is_file():
+            raise StackError(f"env file not found: {stack['env_file']}")
     digest = hashlib.sha256(file.read_bytes()).hexdigest()
     with _lock(_state_path(home, project)):
         state = read_state(home, project)
-        up, any_running, known = _is_up(project, str(file))
+        up, any_running, known = _is_up(project, str(file), env_file)
         holders = store.stack_holders(project, exclude=job_id)
         # A stack with any container running is used as it is, even when some of its containers are
         # not healthy yet (a leftover init or an exited service). `up -d` over it could fail for
@@ -163,9 +181,10 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
         else:
             wait = float(stack.get("wait") or WAIT_DEFAULT_S)
             deadline = time.monotonic() + wait
-            rc, out, err = docker.compose_full(project, str(file), "up", ["-d", "--wait"], timeout=wait + 60)
-            if rc != 0 and ("exited (0)" in (err or out or "") or _has_clean_init_exit(project, str(file))):
-                ok, why_wait = _wait_after_init_exit(project, str(file), deadline)
+            rc, out, err = docker.compose_full(project, str(file), "up", ["-d", "--wait"], timeout=wait + 60,
+                                               env_file=env_file)
+            if rc != 0 and ("exited (0)" in (err or out or "") or _has_clean_init_exit(project, str(file), env_file)):
+                ok, why_wait = _wait_after_init_exit(project, str(file), deadline, env_file)
                 if ok:
                     rc = 0
                 elif why_wait:
@@ -174,16 +193,19 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
                 detail = (err or out or "no output").strip().splitlines()
                 # Never tear down a stack that was already partly running (or whose state was unreadable).
                 if known and not any_running:
-                    docker.compose_full(project, str(file), "down", ["--remove-orphans"], timeout=300)
+                    docker.compose_full(project, str(file), "down", ["--remove-orphans"], timeout=300,
+                                        env_file=env_file)
                 why = "no response" if rc is None else f"exit {rc}"
                 raise StackError(f"bringing up stack {project} failed ({why}): " + " | ".join(detail[-4:])[-500:])
             started_now = True
             ours = known and not any_running  # a partly running or unreadable stack belongs to somebody
             _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
-                                         "started_by_dgxq": ours, "started_at": time.time(), "started_by_job": job_id})
+                                         "env_file": env_file, "started_by_dgxq": ours, "started_at": time.time(),
+                                         "started_by_job": job_id})
         if (up or any_running) and not state:
             _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
-                                         "started_by_dgxq": False, "started_at": None, "started_by_job": None})
+                                         "env_file": env_file, "started_by_dgxq": False, "started_at": None,
+                                         "started_by_job": None})
     return {"project": project, "file": str(file), "started_now": started_now, "owned": ours,
             "partial": bool(any_running and not up),
             "up_s": round(time.monotonic() - t0, 2)}
@@ -203,7 +225,8 @@ def release(home, store, project: str, exclude_job=None) -> dict:
             return {"project": project, "action": "left", "why": "it was already running before dgxq"}
         compose_file = state.get("file") or ""
         if compose_file and Path(compose_file).is_file():
-            rc, _, err = docker.compose_full(project, compose_file, "down", ["--remove-orphans"], timeout=300)
+            rc, _, err = docker.compose_full(project, compose_file, "down", ["--remove-orphans"], timeout=300,
+                                             env_file=state.get("env_file"))
             if rc == 0:
                 _state_path(home, project).unlink(missing_ok=True)
                 return {"project": project, "action": "stopped"}

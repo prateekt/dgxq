@@ -217,11 +217,41 @@ def _request_once(method: str, path: str, body: dict | None, timeout: float = 60
     die(f"{method} {path}: HTTP {status} {detail}".strip(), code)
 
 
+# Amend fields that set a value outright. Sending one twice leaves the job as it was after the first, so a lost reply
+# can be retried. extend_by and bump are relative: a retry would add the time or the priority step twice.
+_ABSOLUTE_AMEND = frozenset({"timeout", "priority", "max_wait", "reason", "force"})
+
+
+def repeat_is_harmless(method: str, path: str, body: dict | None) -> bool:
+    """True when sending this request again cannot change the outcome of the first."""
+    if method == "GET" or path.endswith(("/heartbeat", "/cancel")):
+        return True
+    if (body or {}).get("idem_key"):
+        return True
+    if path.endswith("/amend") and body:
+        return set(body) <= _ABSOLUTE_AMEND
+    return False
+
+
+def api_raw(path: str, timeout: float = 120.0) -> bytes:
+    """A GET whose answer is the file itself, not JSON (artifact pulls). Dies with the daemon's reason on failure."""
+    status, raw = _http_exchange(call_base_url(), "GET", path, None, call_token(), timeout)
+    if 200 <= status < 300:
+        return raw
+    try:
+        detail = json.loads(raw.decode("utf-8", errors="replace")).get("error", "")
+    except Exception:
+        detail = ""
+    code = {401: EX_NOPERM, 403: EX_NOPERM, 404: EX_NOINPUT, 413: EX_USAGE}.get(status, EX_UNAVAILABLE)
+    die(f"GET {path}: HTTP {status} {detail}".strip(), code)
+
+
 def api(method: str, path: str, body: dict | None = None, timeout: float = 60.0) -> dict:
     """One API call. Transient failures (daemon down, 502-504) are retried with backoff when the call is safe to
-    repeat: reads, heartbeats, cancels, and submits that carry an idempotency key. DGXQ_RETRIES sets the attempts."""
+    repeat: reads, heartbeats, cancels, submits that carry an idempotency key, and amends that only set absolute
+    values. DGXQ_RETRIES sets the attempts."""
     retries = max(0, int(os.environ.get("DGXQ_RETRIES", "3")))
-    safe = method == "GET" or path.endswith(("/heartbeat", "/cancel")) or bool((body or {}).get("idem_key"))
+    safe = repeat_is_harmless(method, path, body)
     pkg = sys.modules.get("dgxq.cli")
     req_fn = getattr(pkg, "_request_once", _request_once) if pkg is not None else _request_once
     attempt = 0
@@ -369,12 +399,21 @@ def require_capabilities(needs: dict) -> None:
             "benchmark). Nothing was queued. Tell the user the DGX queue needs its rollout.", EX_CONFIG)
 
 
-def resolve_workspace_and_stack(args, *, local: bool) -> tuple[dict | None, dict | None, str | None, dict]:
-    """Shared --checkout / --requirements / --needs-stack / --cwd / --env resolution for submit & session start."""
+def resolve_workspace_and_stack(args, *, local: bool, checkout_local: dict | None = None
+                                ) -> tuple[dict | None, dict | None, str | None, dict]:
+    """Shared --checkout / --requirements / --needs-stack / --cwd / --env resolution for submit & session start.
+    checkout_local is the record of a --checkout-local upload, when there is one."""
     checkout = None
-    if args.requirements and not args.checkout:
+    if args.requirements and not args.checkout and checkout_local is None:
         die("--requirements names a file inside a --checkout")
-    if args.checkout:
+    if checkout_local is not None:
+        from .. import workspace
+        try:
+            workspace.check_subdir(args.cwd)
+        except ValueError as exc:
+            die(str(exc))
+        checkout = checkout_local
+    elif args.checkout:
         from .. import workspace
         try:
             checkout = workspace.parse_spec(args.checkout)
@@ -391,8 +430,12 @@ def resolve_workspace_and_stack(args, *, local: bool) -> tuple[dict | None, dict
             die("--needs-stack needs --stack-project NAME, the compose project to bring up")
         wait = args.stack_wait if args.stack_wait is not None else 300.0  # None: a preset did not fill it
         stack = {"file": args.needs_stack, "project": args.stack_project, "wait": wait}
+        if getattr(args, "stack_env_file", None):
+            stack["env_file"] = args.stack_env_file
     elif args.stack_project:
         die("--stack-project goes with --needs-stack FILE")
+    elif getattr(args, "stack_env_file", None):
+        die("--stack-env-file goes with --needs-stack FILE")
 
     cwd = args.cwd if checkout else (args.cwd or (os.getcwd() if local else None))
     env = {k: os.environ[k] for k in FORWARD_ENV if k in os.environ} if local else {}

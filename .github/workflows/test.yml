@@ -1,0 +1,28 @@
+name: test
+
+# The whole suite runs against fake /proc, /sys, nvidia-smi and docker (tests/support/harness.py). Nothing here
+# touches a DGX or a Spark.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit and integration tests (no GPU, no docker, no network)
+        run: python3 tests/run_all.py --no-retry
+      - name: Deploy scripts parse
+        run: |
+          bash -n deploy/activate.sh
+          bash -n deploy/install.sh
+          bash -n deploy/push.sh

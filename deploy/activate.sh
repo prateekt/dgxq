@@ -10,6 +10,8 @@
 # swap, install, verify, resume if we drained, else roll back.
 # A rollback needs no database restore: the previous code reads and writes the upgraded database (tests/test_upgrade.py).
 set -uo pipefail
+# Files this script creates (the lock, backups, the staged trees) are readable by this user only.
+umask 077
 
 REMOTE_DIR="${REMOTE_DIR:-dgxq}"
 HEALTH_WAIT_S="${HEALTH_WAIT_S:-45}"
@@ -101,21 +103,31 @@ say "tree swapped: $(cat "$cur/VERSION" 2>/dev/null || echo unknown) is live, th
 install_ok=1
 ( cd "$cur" && bash deploy/install.sh ) </dev/null || install_ok=0
 
-# 5. The new daemon must answer, as the new version, on the new endpoints.
-want="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$cur/dgxq/__init__.py" | head -1)"
-healthy() {
-  local first rc
+# 5. The new daemon must answer as the new version, running the tree that was staged (its VERSION is the commit).
+version_of() { sed -n 's/^__version__ = "\(.*\)"/\1/p' "$1/dgxq/__init__.py" | head -1; }
+want="$(version_of "$cur")"
+tries="$(awk -v w="$HEALTH_WAIT_S" -v p="$HEALTH_POLL_S" 'BEGIN { n = int(w / p); if (n < 1) n = 1; print n }')"
+
+# healthy_as VERSION EXPECTED_SHA: the daemon's first status line names VERSION, the live tree's VERSION file is
+# EXPECTED_SHA (when given), and the endpoints answer with a status the client accepts.
+healthy_as() {
+  local version="$1" expect_sha="$2" first rc
   first="$("$dgxq_bin" status 2>/dev/null </dev/null | head -1)" || return 1
-  case "$first" in "dgxq $want "*) ;; *) return 1 ;; esac
+  case "$first" in "dgxq $version "*) ;; *) return 1 ;; esac
+  if [ -n "$expect_sha" ] && [ "$(cat "$cur/VERSION" 2>/dev/null || true)" != "$expect_sha" ]; then
+    return 1
+  fi
   "$dgxq_bin" free >/dev/null 2>&1 </dev/null
   rc=$?
   case "$rc" in 0|20|21|22|23|24) return 0 ;; *) return 1 ;; esac
 }
+expect_sha=""
+if [ -n "${SHA:-}" ] && [ "$SHA" != "unknown" ]; then expect_sha="$SHA"; fi
+
 ok=0
 if [ "$install_ok" = 1 ]; then
-  tries="$(awk -v w="$HEALTH_WAIT_S" -v p="$HEALTH_POLL_S" 'BEGIN { n = int(w / p); if (n < 1) n = 1; print n }')"
   for _ in $(seq 1 "$tries"); do
-    if healthy; then ok=1; break; fi
+    if healthy_as "$want" "$expect_sha"; then ok=1; break; fi
     sleep "$HEALTH_POLL_S"
   done
 fi
@@ -126,23 +138,35 @@ if [ "$ok" = 1 ]; then
     drained_by_us=0
   fi
   rm -rf "$failed"
-  say "new daemon is healthy: $("$dgxq_bin" status 2>/dev/null </dev/null | head -1)"
+  say "new daemon is healthy and runs $(cat "$cur/VERSION" 2>/dev/null || echo unknown): $("$dgxq_bin" status 2>/dev/null </dev/null | head -1)"
   [ -n "$backup" ] && say "pre-deploy backup: $backup"
   say "to roll back: bash $prev/deploy/install.sh   (the previous tree is kept at $prev)"
   exit 0
 fi
 
-# 6. Roll back.
+# 6. Roll back. The queue is resumed only after the previous daemon has been verified as healthy. If it cannot be
+# verified, the queue stays drained: a job must not start on a daemon nobody has checked.
 echo "[activate] the new daemon did not come up as dgxq $want within ${HEALTH_WAIT_S}s. ROLLING BACK." >&2
 if [ "$had_prev" != 1 ]; then
-  echo "[activate] there is no previous tree to restore. Inspect: systemctl --user status dgxq; journalctl --user -u dgxq" >&2
+  drained_by_us=0
+  echo "[activate] there is no previous tree to restore. The queue is LEFT DRAINED. Inspect: systemctl --user status dgxq; journalctl --user -u dgxq" >&2
   exit 1
 fi
 rm -rf "$failed"
 mv "$cur" "$failed"
 mv "$prev" "$cur"
-( cd "$cur" && bash deploy/install.sh ) </dev/null || echo "[activate] the previous install.sh failed too. Inspect by hand." >&2
-sleep "$HEALTH_POLL_S"
-say "previous daemon: $("$dgxq_bin" status 2>/dev/null </dev/null | head -1)"
+( cd "$cur" && bash deploy/install.sh ) </dev/null || echo "[activate] the previous install.sh reported an error. Checking it anyway." >&2
+prev_version="$(version_of "$cur")"
+restored=0
+for _ in $(seq 1 "$tries"); do
+  if healthy_as "$prev_version" ""; then restored=1; break; fi
+  sleep "$HEALTH_POLL_S"
+done
+if [ "$restored" = 1 ]; then
+  say "previous daemon verified healthy: $("$dgxq_bin" status 2>/dev/null </dev/null | head -1)"
+else
+  drained_by_us=0
+  echo "[activate] the previous daemon did NOT verify either. The queue is LEFT DRAINED on purpose: inspect, then run: $dgxq_bin resume" >&2
+fi
 say "the failed tree is kept at $failed. Backup, if you want it: ${backup:-none}"
 exit 1

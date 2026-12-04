@@ -19,8 +19,8 @@ class PhasesTest(unittest.TestCase):
         self.assertEqual(len(listed), len(set(listed)), "a module is in two phases")
 
     def test_a_phase_can_be_found_by_key_or_by_words_in_its_title(self):
-        self.assertEqual(phases.modules_of("early"), ["test_preflight"])
-        self.assertEqual(phases.modules_of("triage"), ["test_preflight"])
+        self.assertEqual(phases.modules_of("early"), ["test_preflight", "test_preflight_shell"])
+        self.assertEqual(phases.modules_of("triage"), ["test_preflight", "test_preflight_shell"])
         self.assertEqual(phases.modules_of("nothing like it"), [])
         self.assertEqual(phases.phase_of("test_bench")[0], "bench")
 

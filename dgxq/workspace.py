@@ -21,7 +21,11 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import staging
+
 REF_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@~^+-]*$")
+LOCAL_REPO_OK = re.compile(r"^local:[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+FULL_SHA_OK = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SETUP_TIMEOUT_S = 1800.0
 
 
@@ -91,6 +95,13 @@ def validate(checkout: dict) -> None:
     """Refuse what could be mistaken for a git option or escape the checkout. The daemon runs this on every
     submission, whatever the client."""
     repo, ref, pr = checkout.get("repo"), checkout.get("ref"), checkout.get("pr")
+    if checkout.get("local") is not None:
+        # A --checkout-local upload: the bundle came with the submit, so there is no URL to allow-list.
+        if not isinstance(repo, str) or not LOCAL_REPO_OK.match(repo) or pr is not None:
+            raise ValueError("checkout-local: the repository name must be a plain name")
+        if not isinstance(ref, str) or not FULL_SHA_OK.match(ref):
+            raise ValueError("checkout-local: the base must be a full commit sha")
+        return
     if not isinstance(repo, str) or not repo or repo.startswith("-") or "\n" in repo or "\0" in repo:
         raise ValueError("checkout repo must be a path or URL that does not start with '-'")
     if repo.startswith("ext::") or "::" in repo:
@@ -242,10 +253,37 @@ def ensure_venv(home, requirements: Path, cwd: Path | None = None) -> tuple[Path
     return venv, True
 
 
+def local_mirror(home, checkout: dict) -> Path:
+    """The mirror for a --checkout-local upload: the commit comes from the bundle the submit brought, not a URL.
+    Objects accumulate in the mirror across uploads, and are removed with the mirror."""
+    local = checkout["local"]
+    bundle = Path(home) / staging_dir(local) / staging.CHECKOUT_BUNDLE
+    if not bundle.is_file():
+        raise WorkspaceError("the checkout bundle for this job is missing from the daemon")
+    mirror = mirror_path(home, checkout["repo"])
+    with _lock(mirror):
+        if not (mirror / "HEAD").exists():
+            tmp = mirror.with_name(mirror.name + ".tmp")
+            shutil.rmtree(tmp, ignore_errors=True)
+            _must(["init", "--bare", "--quiet", str(tmp)], what="creating the local mirror")
+            tmp.rename(mirror)
+        _must(["fetch", "--no-tags", "--quiet", str(bundle), f"HEAD:refs/dgxq/local/{checkout['ref']}"],
+              cwd=mirror, what="reading the uploaded checkout bundle")
+    return mirror
+
+
+def staging_dir(local: dict) -> str:
+    rel = (local or {}).get("dir") or ""
+    if not staging.DIR_OK.match(rel):
+        raise WorkspaceError("the checkout-local upload names no staging directory")
+    return rel
+
+
 def prepare(home, job_id: int, checkout: dict, requirements: str | None = None, subdir: str | None = None) -> dict:
     """Check out the requested commit for one job, and build or reuse its virtualenv. Raises WorkspaceError."""
     t0 = time.monotonic()
-    mirror = sync_mirror(home, checkout["repo"])
+    local = checkout.get("local")
+    mirror = local_mirror(home, checkout) if local is not None else sync_mirror(home, checkout["repo"])
     sha = resolve(mirror, checkout)
     work = work_dir(home, job_id)
     shutil.rmtree(work, ignore_errors=True)
@@ -254,6 +292,15 @@ def prepare(home, job_id: int, checkout: dict, requirements: str | None = None, 
         _git(["worktree", "prune"], cwd=mirror, timeout=30.0)
         _must(["worktree", "add", "--detach", "--", str(work), sha], cwd=mirror, what="checking out")
     resolved_work = work.resolve()
+    patched = False
+    if local is not None and local.get("patch_sha256"):
+        patch = Path(home) / staging_dir(local) / staging.CHECKOUT_PATCH
+        if not patch.is_file():
+            raise WorkspaceError("the uncommitted changes for this job are missing from the daemon")
+        rc, _out, err = _git(["apply", "--whitespace=nowarn", str(patch)], cwd=resolved_work, timeout=120.0)
+        if rc != 0:
+            raise WorkspaceError(f"the uncommitted changes do not apply to {sha[:10]}: {err[-300:]}")
+        patched = True
     cwd = (work / subdir).resolve() if subdir else resolved_work
     if not cwd.is_relative_to(resolved_work):
         raise WorkspaceError(f"--cwd {subdir!r} escapes the checkout directory")
@@ -261,6 +308,10 @@ def prepare(home, job_id: int, checkout: dict, requirements: str | None = None, 
         raise WorkspaceError(f"--cwd {subdir!r} does not exist in the checkout at {sha[:10]}")
     info = {"repo": checkout["repo"], "ref": checkout.get("ref"), "pr": checkout.get("pr"), "sha": sha,
             "worktree": str(resolved_work), "cwd": str(cwd), "venv": None, "venv_built": None, "requirements": None}
+    if local is not None:
+        info["local"] = {"base_sha": sha, "bundle_sha256": local.get("bundle_sha256"),
+                         "patch_sha256": local.get("patch_sha256"), "patch_bytes": local.get("patch_bytes") or 0,
+                         "dirty": patched, "allow_dirty": bool(local.get("allow_dirty"))}
     if requirements:
         req = (work / requirements).resolve()
         if not req.is_relative_to(resolved_work):
@@ -280,6 +331,41 @@ def job_env(info: dict, env: dict) -> dict:
         out["VIRTUAL_ENV"] = info["venv"]
         out["PATH"] = f"{info['venv']}/bin:{env.get('PATH') or os.environ.get('PATH', '')}"
     return out
+
+
+def _tree_bytes(path: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _evict_to_cap(home, store, work_root: Path, cap_bytes: float) -> int:
+    """DGXQ_WORK_MAX_MB: when work/ is over the cap, the worktrees of the longest-finished jobs go first until it fits.
+    Queued and running jobs are never evicted, and their bytes still count toward the cap."""
+    dirs = [p for p in work_root.iterdir() if p.is_dir() and p.name.isdigit()]
+    sizes = {p: _tree_bytes(p) for p in dirs}
+    total = sum(sizes.values())
+    if total <= cap_bytes:
+        return 0
+    finished = []
+    for path in dirs:
+        job = store.get(int(path.name))
+        if job is not None and job["state"] in ("queued", "running"):
+            continue
+        finished.append(((job or {}).get("ended_at") or path.stat().st_mtime, int(path.name), path))
+    evicted = 0
+    for _ended, job_id, path in sorted(finished):
+        if total <= cap_bytes:
+            break
+        if remove_work(home, job_id):
+            total -= sizes[path]
+            evicted += 1
+    return evicted
 
 
 def remove_work(home, job_id: int) -> bool:
@@ -309,6 +395,7 @@ def sweep(home, store, now: float | None = None) -> dict:
     ttl = _float_env("DGXQ_WORKTREE_TTL_S", 7 * 86400)
     venv_ttl = _float_env("DGXQ_VENV_TTL_S", 30 * 86400)
     report = {"worktrees_removed": 0, "venvs_removed": 0}
+    report["staging_removed"] = staging.sweep(home, store, ttl, now)
     work_root = home / "work"
     if work_root.is_dir():
         for path in work_root.iterdir():
@@ -320,6 +407,10 @@ def sweep(home, store, now: float | None = None) -> dict:
             ended = (job or {}).get("ended_at") or path.stat().st_mtime
             if now - ended > ttl and remove_work(home, int(path.name)):
                 report["worktrees_removed"] += 1
+        cap_mb = _float_env("DGXQ_WORK_MAX_MB", 0)
+        if cap_mb > 0:
+            report["worktrees_evicted"] = _evict_to_cap(home, store, work_root, cap_mb * 1024 * 1024)
+            report["worktrees_removed"] += report["worktrees_evicted"]
     venv_root = home / "venvs"
     if venv_root.is_dir():
         for path in venv_root.iterdir():

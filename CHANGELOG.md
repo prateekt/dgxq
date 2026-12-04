@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.6.0
+
+Added
+
+- **Files the submit brings: `--script FILE` and `--stage LOCAL[:NAME]`.** The files are sent with the submit, checked by name and size (16 MB in all, `DGXQ_STAGE_MAX_MB`), stored in a private staging directory on the Spark, and recorded by sha256 on the job. `{staged}` in a command becomes that directory when the job starts (`DGXQ_STAGED_DIR` is also set). With no command, `--script` runs a `.py` with `python3` and a `.sh` with `bash`. `dgxq retry` copies the earlier job's files after checking each digest. This replaces scp-to-`/tmp` and base64 workarounds.
+- **`--checkout-local [DIR]`** runs a job on this machine's code without pushing it. A git bundle of HEAD is uploaded and checked out in a managed worktree, and uncommitted changes go as a `git diff --binary` patch that is applied on the Spark. The record names the base sha and the patch digest. Untracked files are not uploaded, and the client says how many. A bench with uncommitted changes is refused before queueing unless `--allow-dirty`, which marks the bench invalid (`dirty_checkout`).
+- **`--stack-env-file PATH`** (with `--needs-stack`) passes `--env-file` to every compose call for the stack, so a checkout without a `.env` can still interpolate `${VARS}`.
+- **`--bench-fail-fast`**, and a default change for benches: a bench fails at once when the box is not quiet and nothing dgxq runs or holds could free it (an unmanaged stack or process is the cause). With `--bench-wait S` it still waits.
+- **`dgxq wait ID --slice S`** waits at most S seconds and exits 75 if the job is still running, so a caller polls instead of holding one long shell call.
+- **`dgxq containers [--project P] [--logs SERVICE] [--tail N] [--json]`** is a read-only view of the Spark's containers, and of one service's recent logs. It replaces `ssh` with `docker ps` and `docker logs`.
+- **`dgxq artifacts ID --pull LOCAL_DIR`** copies every artifact down, binary-safe, with each path kept inside LOCAL_DIR. Files over 64 MB are refused by the daemon.
+- **Compose stacks found through docker.** Ollama containers are discovered (`DGXQ_OLLAMA_DISCOVER_CONTAINERS=1`), a model at `size_vram=0` is reported as a silent CPU fallback, and doctor probes NVML inside each GPU container.
+- **Shell preflight that understands quotes, heredocs and subshells**, and refuses an empty command. A refused 4xx is recorded in `audit.jsonl` with its reason, which never includes a secret.
+- **Per-address rate limit for failed authentications.** After `DGXQ_AUTH_FAIL_LIMIT` (20) failures in `DGXQ_AUTH_FAIL_WINDOW_S` (60 s) from one address, that address gets `429` with `Retry-After`. Only failures count: a valid token is accepted at any time.
+- **`/v1/status` reports `daemon.sha` and the thermal state.** The deploy checks the expected sha before it counts a deploy as healthy.
+- **A cap on `work/`** (`DGXQ_WORK_MAX_MB`): when it is over, the worktrees of the longest-finished jobs are removed first. Queued and running jobs are never removed.
+- **Richer `/dashboard`:** a thermal chip, the running table with time left and at-risk flags, held sessions, the queue, and recent warnings and alerts.
+- **Thermal control:** a pre-launch gate holds GPU and bench jobs while the GPU is above `DGXQ_THERMAL_HIGH_C`, and job-owned containers are paused with the job. Thermal pauses are a warning, escalating to an alert once sustained past `DGXQ_THERMAL_ALERT_S`. Paused time is flushed to the database while the job runs.
+- **CI:** `.github/workflows/test.yml` runs the suite on Python 3.12 and 3.13 and syntax-checks the deploy scripts.
+
+Security
+
+- Child processes of the daemon are raised by `max(0, inherited) + bump` in `oom_score_adj`, so the daemon's `-900` no longer blocks the bump. `dgxq doctor` reads the real daemon score and warns when memory floors or earlyoom are not set.
+- Deploy: `activate.sh` runs under `umask 077`, verifies the deployed sha, and on rollback re-verifies the previous daemon before resuming the queue (otherwise it leaves the queue drained and says so). `install.sh` makes the state directories `0700`. `push.sh --force` lists the files it overwrites.
+
+Changed
+
+- Schema v12: `jobs.staged` and `jobs.bench_fail_fast` (migrated automatically).
+- `dgxq/__init__.py` version 0.6.0. Daemon capabilities add `staging`, `checkout-local`, `stack-env`, `bench-fail-fast`, `containers` and `artifact-pull`. Older daemons are refused with exit 78 by the flags that need them.
+- A bench whose box is not quiet no longer waits the full `DGXQ_BENCH_WAIT_S` when nothing it could wait for is running. Pass `--bench-wait` to keep waiting.
+- The client does not retry an amend that is relative (`extend_by`, `bump`). Absolute amends (`timeout`, `priority`, `max_wait`) are repeated safely on a transient failure.
+
+Fixed
+
+- Adopted jobs (after a daemon restart) keep their time limit and paused time instead of getting a fresh limit.
+- `test_cleanup` is no longer flaky: it is anchored on `run_started_at`.
+
 ## Unreleased
 
 Added

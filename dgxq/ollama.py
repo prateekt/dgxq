@@ -18,12 +18,38 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
+DISCOVER_TTL_S = 30.0
+_DISCOVERED = {"at": None, "urls": []}
+
+
+def discover_enabled() -> bool:
+    """Opt-in (DGXQ_OLLAMA_DISCOVER_CONTAINERS=1): also treat running Ollama containers as endpoints."""
+    return os.environ.get("DGXQ_OLLAMA_DISCOVER_CONTAINERS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def discovered_urls() -> list[str]:
+    """http://IP:11434 for running Ollama containers. Cached for DISCOVER_TTL_S so a `docker ps` is not paid per call."""
+    now = time.monotonic()
+    if _DISCOVERED["at"] is not None and now - _DISCOVERED["at"] < DISCOVER_TTL_S:
+        return list(_DISCOVERED["urls"])
+    from . import docker
+    try:
+        urls = [u.rstrip("/") for u in docker.ollama_urls_from_containers()]
+    except Exception:  # discovery is best effort; a docker problem must not take the configured endpoints down
+        urls = []
+    _DISCOVERED.update(at=now, urls=urls)
+    return list(urls)
+
+
 def endpoints(extra=None) -> list[str]:
-    """Configured endpoints (DGXQ_OLLAMA_URLS, comma separated; empty string means none), plus extra."""
+    """Configured endpoints (DGXQ_OLLAMA_URLS, comma separated; empty string means none), plus containers when
+    discovery is on, plus extra."""
     if "DGXQ_OLLAMA_URLS" in os.environ:
         configured = [u.strip().rstrip("/") for u in os.environ["DGXQ_OLLAMA_URLS"].split(",") if u.strip()]
     else:
         configured = [DEFAULT_URL]
+    if discover_enabled():
+        configured = [*configured, *discovered_urls()]
     out = []
     for url in [*configured, *([extra] if extra else [])]:
         url = url.rstrip("/")
@@ -64,6 +90,26 @@ def resident(url) -> list[str] | None:
     if data is None:
         return None
     return [m.get("name") or m.get("model") or "" for m in data.get("models", [])]
+
+
+def resident_details(url) -> list[dict] | None:
+    """Resident models with their size and the bytes of that size held in VRAM, or None when unreachable."""
+    data = _call(url, "/api/ps", timeout=5.0)
+    if data is None:
+        return None
+    return [{"name": m.get("name") or m.get("model") or "",
+             "size": int(m.get("size") or 0),
+             "size_vram": int(m.get("size_vram") or 0)} for m in data.get("models", [])]
+
+
+def cpu_fallback(url) -> list[str] | None:
+    """Resident models that hold bytes in RAM but none in VRAM. Ollama does this when it cannot reach the GPU
+    (for example NVML failing inside a container), so the model runs on CPU at a fraction of the speed.
+    None when the endpoint does not answer."""
+    details = resident_details(url)
+    if details is None:
+        return None
+    return [d["name"] for d in details if d["size"] > 0 and d["size_vram"] == 0]
 
 
 def available(url) -> dict | None:

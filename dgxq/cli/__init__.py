@@ -51,6 +51,7 @@ from .inspect import (
     cmd_why_busy,
     cmd_watch,
     cmd_artifacts,
+    cmd_containers,
     cmd_compare,
     cmd_digest,
     cmd_doctor,
@@ -186,6 +187,21 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("-e", "--env", action="append", help="KEY=VALUE for the job, repeatable")
         p.add_argument("--shell", action="store_true", help="run the command through bash -lc")
         p.add_argument("--wait", action="store_true", help="stream logs and exit with the job's exit code")
+        p.add_argument("--script", metavar="FILE",
+                       help="upload this local file into the job's $DGXQ_STAGED_DIR (use {staged}/NAME in the command). "
+                            "With no command, a .py runs with python3 and a .sh with bash. '-' reads stdin and needs a command")
+        p.add_argument("--stage", action="append", metavar="LOCAL[:NAME]",
+                       help="upload a local file into the job's staging directory as NAME (default: its basename); "
+                            "repeatable, 16 MB in all by default")
+        p.add_argument("--checkout-local", nargs="?", const=".", default=None, dest="checkout_local", metavar="DIR",
+                       help="run on this machine's commit (default: the current repository): a git bundle of HEAD is "
+                            "uploaded, and uncommitted changes as a patch. The job is checked out on the Spark")
+        p.add_argument("--allow-dirty", action="store_true", dest="allow_dirty",
+                       help="with --checkout-local: run even with uncommitted changes; a bench is then marked invalid")
+        p.add_argument("--stack-env-file", metavar="PATH", dest="stack_env_file",
+                       help="with --needs-stack: the env file docker compose reads (its variables, like a checkout's .env)")
+        p.add_argument("--bench-fail-fast", action="store_true", dest="bench_fail_fast",
+                       help="bench only: fail at once if the box is not quiet, instead of waiting for it")
         p.add_argument("command", nargs=argparse.REMAINDER, help="-- command and arguments")
         return p
 
@@ -205,14 +221,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("id", type=int)
     p.add_argument("--cat", metavar="PATH", help="read and print one artifact file (e.g. containers/api.log)")
     p.add_argument("--out", metavar="FILE", help="with --cat: write the artifact to this local file")
+    p.add_argument("--pull", metavar="LOCAL_DIR",
+                   help="copy every artifact into LOCAL_DIR, binary-safe (xlsx, images, anything)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_artifacts)
+    p = sub.add_parser("containers", help="read-only: the Spark's containers, or one service's recent logs")
+    p.add_argument("--project", metavar="NAME", help="only the containers of this compose project")
+    p.add_argument("--logs", metavar="SERVICE", help="print this service's recent logs (needs --project)")
+    p.add_argument("--tail", type=int, default=200, help="log lines per container (default 200, at most 2000)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_containers)
     add_submit("run", "queue a job, stream its output, exit with its exit code").set_defaults(
         func=lambda a: cmd_submit(a, wait=True))
 
     p = sub.add_parser("wait", help="wait for a job and stream its output")
     p.add_argument("id", type=int)
     p.add_argument("-q", "--quiet", action="store_true", help="do not stream output")
+    p.add_argument("--slice", type=float, metavar="S", default=None,
+                   help="wait at most S seconds, then exit 75 if the job is still running (poll again with the same "
+                        "command). Keeps a single shell call short")
     p.set_defaults(func=cmd_wait)
 
     p = sub.add_parser("logs", help="print a job's output")

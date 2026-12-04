@@ -19,6 +19,80 @@ def _check(name, ok, detail, **extra):
     return {"name": name, "ok": bool(ok), "detail": detail, **extra}
 
 
+def _advisory(name, ok, detail, **extra):
+    """A host setting that protects the box but does not by itself stop a job. Reported, never fails `ok`."""
+    return _check(name, ok, detail, advisory=True, **extra)
+
+
+def earlyoom_running() -> bool:
+    """True when an earlyoom process is in /proc. Read from /proc so it needs no systemctl and works in a sandbox."""
+    try:
+        entries = list(sysinfo.proc_root().iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            if (entry / "comm").read_text().strip() == "earlyoom":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def container_gpu_checks() -> list[dict]:
+    """For each running Ollama container: can `nvidia-smi -L` see the GPU from inside it? NVML failing inside a
+    container is what makes Ollama silently fall back to CPU. Read-only; advisory."""
+    from . import docker
+    out = []
+    running = docker.running_ids()
+    if running is None:
+        return [_advisory("container gpu", False, "docker unavailable: container NVML not checked")]
+    for row in docker.inspect(running):
+        if "ollama" not in row["image"]:
+            continue
+        ok, tail = docker.exec_in(row["id"], ["nvidia-smi", "-L"])
+        out.append(_advisory(f"container {row['name'] or row['id'][:12]} gpu", ok,
+                             "NVML sees the GPU" if ok else f"NVML unavailable in container: {tail}"))
+    return out
+
+
+def _host_state(checks: list[dict]) -> dict:
+    """The live readings guardrails needs, taken from the advisory checks just made."""
+    by_name = {c["name"]: c for c in checks}
+    floors = [c for c in checks if c["name"].startswith("floor:")]
+    return {"daemon_oom": by_name.get("daemon_oom_score", {}).get("score"),
+            "earlyoom": by_name.get("earlyoom", {}).get("ok", False),
+            "floors_set": bool(floors) and all(c["ok"] for c in floors)}
+
+
+def oom_and_floor_checks() -> list[dict]:
+    """Host memory protection, read live: the daemon's real oom_score_adj, earlyoom, and the memory floors. Advisory."""
+    from . import common
+    out = []
+    daemon = common.read_oom_score("self")
+    if daemon is None:
+        out.append(_advisory("daemon_oom_score", True, "unreadable from /proc: not checked", score=None))
+    else:
+        out.append(_advisory("daemon_oom_score", daemon <= 0,
+                             f"daemon oom_score_adj {daemon}" + (
+                                 "" if daemon <= 0 else
+                                 "; above 0 the kernel OOM killer picks the daemon first. Set OOMScoreAdjust=-900 "
+                                 "in the unit (deploy/dgxq.service)"), score=daemon))
+    early = earlyoom_running()
+    out.append(_advisory("earlyoom", early, "earlyoom running" if early else
+                         "earlyoom not running: a runaway process can freeze the host before the kernel reacts"))
+    for var in ("DGXQ_MEM_FLOOR_MB", "DGXQ_RUN_MEM_FLOOR_MB"):
+        try:
+            value = float(os.environ.get(var, "0") or 0)
+        except ValueError:
+            value = 0.0
+        out.append(_advisory(f"floor:{var}", value > 0,
+                             f"{var}={value:g}" if value > 0 else f"{var} is 0 (no memory floor set)"))
+    return out
+
+
 def report(store, home, worker=None, janitor=None) -> dict:
     from . import reservations
     checks = []
@@ -71,6 +145,7 @@ def report(store, home, worker=None, janitor=None) -> dict:
                          available_mb=avail, floor_mb=floor))
     checks.append(_check("swap", swap is not None, "unreadable" if swap is None else f"{swap:.0f} MB used",
                          swap_used_mb=swap))
+    checks.extend(oom_and_floor_checks())
 
     disk = sysinfo.free_disk_mb(Path(home))
     checks.append(_check("disk", disk is not None and disk >= MIN_FREE_DISK_MB,
@@ -79,10 +154,19 @@ def report(store, home, worker=None, janitor=None) -> dict:
 
     resident = {}
     for url in ollama.endpoints():
-        names = ollama.resident(url)
+        details = ollama.resident_details(url)
+        names = None if details is None else [d["name"] for d in details]
         resident[url] = names
         checks.append(_check(f"ollama {url}", names is not None,
                              "unreachable" if names is None else f"{len(names)} resident: {', '.join(names) or 'none'}"))
+        # A model resident with no VRAM is running on CPU: the GPU was not reachable when it loaded. Advisory, because
+        # it is slow rather than unsafe, but it is the symptom an NVML failure in a container leaves behind.
+        cpu = [] if details is None else [d["name"] for d in details if d["size"] > 0 and d["size_vram"] == 0]
+        if cpu:
+            checks.append(_advisory(f"ollama {url} vram", False,
+                                    f"on CPU, no VRAM: {', '.join(cpu)} (GPU unreachable to Ollama)", cpu_models=cpu))
+    if ollama.discover_enabled():
+        checks.extend(container_gpu_checks())
 
     lanes = store.lanes()
     now = store.clock()
@@ -96,13 +180,14 @@ def report(store, home, worker=None, janitor=None) -> dict:
         active_holds.append({"owner": live_res.get("owner"), "reason": live_res.get("reason"),
                              "until": live_res.get("end"), "kind": "reservation"})
     return {
-        "ok": all(c["ok"] for c in checks if c["name"] not in ("gpu_users", "gpu_throttle")),
+        "ok": all(c["ok"] for c in checks if c["name"] not in ("gpu_users", "gpu_throttle")
+                  and not c.get("advisory")),
         "checks": checks,
         "lanes": {k: ([j["id"] for j in v] if isinstance(v, list) else (v["id"] if v else None))
                   for k, v in lanes.items()},
         "resident": resident,
         "pins": [{"url": u, "model": m} for u, m in reaper.pins(store)],
         "holds": active_holds,
-        "recommendations": guardrails.recommendations(),
+        "recommendations": guardrails.recommendations(_host_state(checks)),
         "generated_at": store.clock(),
     }

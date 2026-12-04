@@ -16,7 +16,7 @@ from . import fairness, progress, triage
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -69,6 +69,10 @@ JOB_COLUMNS = {
     "collect": "TEXT",
     # version 11: the job this one retries (dgxq retry), so a chain of attempts can be read back
     "retry_of": "INTEGER",
+    # version 12: files the submit brought (--script, --stage, --checkout-local): {dir, files: [{name, sha256, ...}]},
+    # and a bench that fails at once instead of waiting for a box that nothing will free
+    "staged": "TEXT",
+    "bench_fail_fast": "INTEGER NOT NULL DEFAULT 0",
 }
 
 EVENTS_SQL = """
@@ -119,7 +123,7 @@ CREATE INDEX IF NOT EXISTS session_steps_job_state ON session_steps (job_id, sta
 """
 
 JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress", "checkout", "stack",
-               "session", "collect")
+               "session", "collect", "staged")
 
 
 def run_seconds(job) -> float | None:
@@ -258,7 +262,8 @@ class Store:
         job = dict(row)
         for field in JSON_FIELDS:
             value = job.get(field)
-            default = {} if field in ("env", "metrics", "snapshot", "progress", "checkout", "stack", "session") else []
+            default = {} if field in ("env", "metrics", "snapshot", "progress", "checkout", "stack", "session",
+                                      "staged") else []
             job[field] = json.loads(value) if value else default
         job["timed"] = bool(job["timed"])
         job["cancel_requested"] = bool(job["cancel_requested"])

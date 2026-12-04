@@ -18,13 +18,16 @@ from .client import (
     EX_NOINPUT,
     EX_NOPERM,
     EX_UNAVAILABLE,
+    EX_USAGE,
     _Transient,
+    api_raw,
     call_api as api,
     call_base_url as base_url,
     base_url_safe,
     config_dir,
     default_owner,
     describe,
+    die,
     duration,
     limit_text,
     require_capabilities,
@@ -56,6 +59,8 @@ def cmd_list(args) -> int:
 
 
 def cmd_artifacts(args) -> int:
+    if getattr(args, "pull", None):
+        return _pull_artifacts(args)
     if getattr(args, "cat", None):
         require_capabilities({"collect": "dgxq artifacts --cat"})
         qs = urllib.parse.urlencode({"path": args.cat})
@@ -81,6 +86,66 @@ def cmd_artifacts(args) -> int:
         print(f"{row['bytes']:>12}  {row['path']}")
     if not rows:
         print("no artifacts (write files to $DGXQ_JOB_DIR)")
+    return 0
+
+
+def _pull_artifacts(args) -> int:
+    """Copy every artifact of a job into a local directory, binary-safe. Paths come from the daemon's listing, and
+    each one must stay inside the chosen directory."""
+    require_capabilities({"artifact-pull": "dgxq artifacts --pull"})
+    rows = api("GET", f"/v1/jobs/{args.id}/artifacts")["artifacts"]
+    dest = Path(args.pull).expanduser().resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    pulled = 0
+    for row in rows:
+        target = (dest / row["path"]).resolve()
+        if not target.is_relative_to(dest):
+            print(f"dgxq: skipped {row['path']}: it would land outside {dest}", file=sys.stderr)
+            continue
+        data = api_raw(f"/v1/jobs/{args.id}/artifacts?" + urllib.parse.urlencode({"path": row["path"], "raw": "1"}))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        pulled += 1
+        if not args.json:
+            print(f"{len(data):>12}  {target}")
+    if args.json:
+        print(json.dumps({"id": args.id, "dir": str(dest), "pulled": pulled}))
+    elif not rows:
+        print("no artifacts to pull (write files to $DGXQ_JOB_DIR)")
+    return 0
+
+
+def cmd_containers(args) -> int:
+    """Read-only look at the Spark's containers: the list, or the recent logs of one compose service."""
+    require_capabilities({"containers": "dgxq containers"})
+    qs = {}
+    if args.project:
+        qs["project"] = args.project
+    if args.logs:
+        if not args.project:
+            die("dgxq containers --logs SERVICE needs --project NAME to say which stack", EX_USAGE)
+        qs["logs"] = args.logs
+        qs["tail"] = str(args.tail)
+    res = api("GET", "/v1/containers" + ("?" + urllib.parse.urlencode(qs) if qs else ""))
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.logs:
+        for item in res["containers"]:
+            print(f"== {item['name']} ({'running' if item['running'] else 'stopped'})")
+            sys.stdout.write(item["logs"])
+            if item["logs"] and not item["logs"].endswith("\n"):
+                sys.stdout.write("\n")
+        return 0
+    rows = res["containers"]
+    if not rows:
+        print("no containers")
+        return 0
+    print(f"{'NAME':<40} {'STATE':<10} {'HEALTH':<10} {'PROJECT':<18} IMAGE")
+    for row in rows:
+        state = "running" if row["running"] else "stopped"
+        print(f"{row['name'][:40]:<40} {state:<10} {str(row['health'] or '-'):<10} "
+              f"{str(row['project'] or '-')[:18]:<18} {row['image']}")
     return 0
 
 

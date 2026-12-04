@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -9,10 +10,12 @@ import sys
 import threading
 import time
 
-from .. import presets, progress, triage
+from .. import presets, progress, staging, triage
+from . import local_checkout
 from .client import (
     EX_NOINPUT,
     EX_NOPERM,
+    EX_TEMPFAIL,
     EX_USAGE,
     call_api as api,
     call_base_url as base_url,
@@ -65,6 +68,14 @@ def _needs(args, kind: str) -> dict:
         needs["collect"] = "--collect"
     if args.check or args.dry_run:
         needs["check"] = "--check" if args.check else "--dry-run"
+    if getattr(args, "_staged_files", None):
+        needs["staging"] = "--script/--stage"
+    if getattr(args, "checkout_local", None) is not None:
+        needs["checkout-local"] = "--checkout-local"
+    if getattr(args, "stack_env_file", None):
+        needs["stack-env"] = "--stack-env-file"
+    if getattr(args, "bench_fail_fast", False):
+        needs["bench-fail-fast"] = "--bench-fail-fast"
     return needs
 
 
@@ -80,16 +91,71 @@ def _wants_notify(args, kind: str) -> bool:
     return kind == "bench" or (args.timeout or 0) > LONG_JOB_S
 
 
+def _read_local(path: str, what: str) -> bytes:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        die(f"{what}: cannot read {path}: {exc}", EX_NOINPUT)
+
+
+def _staged_files(args) -> tuple[list[dict], list[str]]:
+    """Files named by --script and --stage, read here so the job never depends on a copy in /tmp on the Spark.
+    Returns (files as {name, data (bytes), mode}, the default command for --script when none is given)."""
+    files: list[dict] = []
+    default_command: list[str] = []
+    if args.script:
+        if args.script == "-":
+            if not args.command or args.command == ["--"]:
+                die("--script - reads the script from stdin, so give the command that runs it: "
+                    "dgxq submit --script - -- bash {staged}/script")
+            files.append({"name": "script", "data": sys.stdin.buffer.read(), "mode": "x"})
+        else:
+            name = os.path.basename(args.script)
+            if not staging.NAME_OK.match(name) or name in staging.RESERVED:
+                die(f"--script: the file name {name!r} must be plain: letters, digits, . _ + -")
+            files.append({"name": name, "data": _read_local(args.script, "--script"), "mode": "x"})
+            target = "{staged}/" + name
+            interpreter = {".py": ["python3"], ".sh": ["bash"]}.get(os.path.splitext(name)[1], [])
+            default_command = [*interpreter, target]
+    for item in args.stage or []:
+        path, sep, rel = item.rpartition(":")
+        if not sep:
+            path, rel = item, os.path.basename(item)
+        if not staging.NAME_OK.match(rel) or rel in staging.RESERVED:
+            die(f"--stage: the name {rel!r} must be plain: letters, digits, . _ + - (no slashes)")
+        if any(f["name"] == rel for f in files):
+            die(f"--stage: {rel!r} is given twice")
+        mode = "x" if os.access(path, os.X_OK) else ""
+        files.append({"name": rel, "data": _read_local(path, "--stage"), "mode": mode})
+    total = sum(len(f["data"]) for f in files)
+    if total > staging.limit_bytes():
+        die(f"--script and --stage total {total // (1024 * 1024)} MB, more than the daemon takes "
+            f"({staging.limit_bytes() // (1024 * 1024)} MB); fetch big inputs on the Spark instead")
+    return files, default_command
+
+
 def cmd_submit(args, wait: bool = False) -> int:
     command = list(args.command)
     if command and command[0] == "--":
         command = command[1:]
+    files, default_command = _staged_files(args)
     if not command:
-        die("no command given. Usage: dgxq submit [options] -- <command>")
+        if not default_command:
+            die("no command given. Usage: dgxq submit [options] -- <command>")
+        command = default_command
     if args.shell or len(command) == 1 and re.search(r"\s", command[0]):
         command = ["bash", "-lc", " ".join(command)]
     if args.bench and args.no_gpu:
         die("--bench and --no-gpu are different lanes; pick one")
+    if args.checkout and args.checkout_local is not None:
+        die("--checkout and --checkout-local both choose the code; pick one")
+    if args.allow_dirty and args.checkout_local is None:
+        die("--allow-dirty goes with --checkout-local")
+    if args.bench_fail_fast and not args.bench:
+        die("--bench-fail-fast only applies to --bench")
+    if args.bench_fail_fast and args.bench_wait is not None:
+        die("--bench-fail-fast and --bench-wait disagree: fail-fast does not wait; drop one")
     if not args.bench and (args.allow_noisy or args.bench_wait is not None or args.expect_count is not None):
         die("--allow-noisy, --bench-wait and --expect-count only apply to --bench jobs")
     if args.bench and args.resumable:
@@ -115,9 +181,23 @@ def cmd_submit(args, wait: bool = False) -> int:
             spec = os.path.abspath(spec)
         require_inputs.append(spec)
     kind = "bench" if args.bench else "light" if args.no_gpu else "gpu"
+    checkout_local = None
+    if args.checkout_local is not None:
+        checkout_local, local_files, summary = local_checkout.build(args.checkout_local, args.allow_dirty)
+        if summary["dirty"] and kind == "bench" and not args.allow_dirty:
+            die("a bench needs a clean tree: commit your changes, or pass --allow-dirty (the result is then marked "
+                "invalid). Nothing was queued.")
+        files = [*files, *local_files]
+        if not args.json:
+            state = "uncommitted changes included" if summary["dirty"] else "clean"
+            print(f"dgxq: checkout-local {summary['name']} at {summary['sha'][:12]} ({state})", file=sys.stderr)
+            if summary["untracked"]:
+                print(f"dgxq: note: {len(summary['untracked'])} untracked file(s) were not uploaded; "
+                      "git add them to include them", file=sys.stderr)
+    args._staged_files = files
     require_capabilities(_needs(args, kind))
 
-    checkout, stack, cwd, env = resolve_workspace_and_stack(args, local=local)
+    checkout, stack, cwd, env = resolve_workspace_and_stack(args, local=local, checkout_local=checkout_local)
     after_ids = []
     for chunk in args.after or []:
         for item in chunk.split(","):
@@ -159,7 +239,11 @@ def cmd_submit(args, wait: bool = False) -> int:
         "collect": args.collect or None,
         "check": not getattr(args, "no_check", False),  # preflight by default: a refusal now beats one after the wait
         "dry_run": bool(args.dry_run),
+        "bench_fail_fast": bool(args.bench_fail_fast),
     }
+    if files:
+        body["files"] = [{"name": f["name"], "data": base64.b64encode(f["data"]).decode("ascii"),
+                          "mode": f["mode"]} for f in files]
     if args.dry_run:
         result = api("POST", "/v1/jobs", body)
         if args.json:
@@ -222,10 +306,11 @@ def cmd_heartbeat(args) -> int:
     return 0
 
 
-def follow(job_id: int, show_logs: bool) -> int:
+def follow(job_id: int, show_logs: bool, slice_s: float | None = None) -> int:
     offset = 0
     announced = False
     delay = 0.25
+    deadline = time.monotonic() + slice_s if slice_s else None
     while True:
         job = api("GET", f"/v1/jobs/{job_id}")
         if job["state"] != "queued" and not announced:
@@ -263,12 +348,18 @@ def follow(job_id: int, show_logs: bool) -> int:
                 verdict = "valid" if bench.get("valid") else "INVALID: " + "; ".join(bench.get("invalid_reasons", []))
                 print(f"dgxq: bench {verdict} (isolation={job.get('isolation')})", file=sys.stderr)
             return exit_code_for(job)
+        if deadline is not None and time.monotonic() >= deadline:
+            print(f"dgxq: #{job_id} is {job['state']} after {slice_s:g}s; still running. Wait again with "
+                  f"`dgxq wait {job_id} --slice {slice_s:g}`, or read it with `dgxq logs {job_id}`", file=sys.stderr)
+            return EX_TEMPFAIL
         delay = 0.25 if got_data else min(1.0, delay * 1.5)
         time.sleep(delay)
 
 
 def cmd_wait(args) -> int:
-    return follow(args.id, show_logs=not args.quiet)
+    """Wait for a job. With --slice, wait at most that long and exit 75 (still running) so a caller can poll again
+    without holding one long shell call open."""
+    return follow(args.id, show_logs=not args.quiet, slice_s=args.slice)
 
 
 def cmd_logs(args) -> int:
@@ -432,7 +523,7 @@ def cmd_retry(args) -> int:
         "collect": old.get("collect") or None, "notify": bool(old.get("notify")),
         "resumable": bool(old.get("resumable")),
         "max_attempts": old.get("max_attempts") if old.get("resumable") else None,
-        "check": True, "retry_of": args.id,
+        "check": True, "retry_of": args.id, "bench_fail_fast": bool(old.get("bench_fail_fast")),
     }
     job = api("POST", "/v1/jobs", body)
     print(f"dgxq: retry of #{args.id} queued as #{job['id']}", file=sys.stderr)

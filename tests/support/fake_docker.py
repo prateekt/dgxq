@@ -85,6 +85,28 @@ def main(argv):
             })
         print(json.dumps(out))
         return 0
+    if cmd in ("pause", "unpause"):
+        ids = [a for a in argv[1:] if not a.startswith("-")]
+        found = [c for c in state["containers"] if matches(c, ids)]
+        if len(found) != len(ids):
+            print("Error: No such container", file=sys.stderr)
+            return 1
+        for c in found:
+            c["paused"] = cmd == "pause"
+        save(state)
+        return 0
+    if cmd == "exec":
+        # exec <id> <argv...>. A container with "nvml": "fail" reproduces NVML failing inside the container.
+        cid = argv[1]
+        found = [c for c in state["containers"] if matches(c, [cid]) and c["running"]]
+        if not found:
+            print(f"Error: No such container: {cid}", file=sys.stderr)
+            return 1
+        if found[0].get("nvml", "ok") != "ok":
+            print("Failed to initialize NVML: Unknown Error", file=sys.stderr)
+            return 1
+        print("GPU 0: NVIDIA GB10 (UUID: GPU-fake)")
+        return 0
     if cmd == "logs":
         cid = argv[-1]
         found = [c for c in state["containers"] if matches(c, [cid])]

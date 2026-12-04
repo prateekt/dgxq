@@ -19,13 +19,47 @@ import sys
 import time
 
 
-def _reset_oom_score() -> None:
-    """Keep the daemon's OOMScoreAdjust=-900 from protecting runaway child GPU jobs."""
+OOM_SCORE_MAX = 1000
+DEFAULT_CHILD_OOM_BUMP = 300
+
+
+def child_oom_target(current: int, bump: int = DEFAULT_CHILD_OOM_BUMP) -> int:
+    """The oom_score_adj a job's child gets: above the score it inherits, so a runaway job is killed before the daemon.
+
+    An unprivileged process may raise its own oom_score_adj but not lower it. Writing 0 failed silently whenever the
+    daemon's unit set a negative score (OOMScoreAdjust=-900 protects the daemon, and its children inherit that), and
+    the job stayed as protected as the daemon. The target is the larger of 0 and the inherited score, plus `bump`,
+    capped at 1000. It is never below the inherited score, so the write is always allowed. Kept in step with
+    `dgxq.common.child_oom_target`; tests/test_oom.py checks both agree.
+    """
+    return min(OOM_SCORE_MAX, max(0, int(current)) + max(0, int(bump)))
+
+
+def read_oom_score(pid="self"):
+    """/proc/<pid>/oom_score_adj as an int, or None when it cannot be read."""
     try:
-        with open("/proc/self/oom_score_adj", "w", encoding="ascii") as handle:
-            handle.write("0\n")
-    except OSError:
-        pass
+        with open(f"/proc/{pid}/oom_score_adj", encoding="ascii") as handle:
+            return int(handle.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _bump() -> int:
+    try:
+        return int(os.environ.get("DGXQ_CHILD_OOM_BUMP", DEFAULT_CHILD_OOM_BUMP))
+    except ValueError:
+        return DEFAULT_CHILD_OOM_BUMP
+
+
+def make_child_preexec(target: int):
+    """A preexec_fn that raises the child's own score to `target`. Runs in the child before exec."""
+    def _raise_oom_score() -> None:
+        try:
+            with open("/proc/self/oom_score_adj", "w", encoding="ascii") as handle:
+                handle.write(f"{target}\n")
+        except OSError:
+            pass  # the parent reads the score back and records what the child actually got
+    return _raise_oom_score
 
 
 def write_record(path: str, record: dict) -> None:
@@ -62,13 +96,17 @@ def main(argv) -> int:
         except (OSError, ValueError):
             pass
     record = {"started": time.time(), "pid": os.getpid()}
+    current = read_oom_score()
+    target = child_oom_target(current if current is not None else 0, _bump())
+    record["child_oom_target"] = target
     try:
-        child = subprocess.Popen(command, preexec_fn=_reset_oom_score)
+        child = subprocess.Popen(command, preexec_fn=make_child_preexec(target))
     except OSError as exc:
         record.update(exit_code=127, error=f"cannot start: {exc}", ended=time.time())
         write_record(exit_file, record)
         return 127
     record["child_pid"] = child.pid
+    record["child_oom_adj"] = read_oom_score(child.pid)
     rc = child.wait()
     record.update(exit_code=rc, ended=time.time())
     write_record(exit_file, record)

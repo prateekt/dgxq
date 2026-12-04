@@ -379,25 +379,44 @@ class BenchRun:
         wait_s = self.job.get("bench_wait")
         if wait_s is None:
             wait_s = _env_float("DGXQ_BENCH_WAIT_S", 600)
-        deadline = time.monotonic() + float(wait_s)
+        started = time.monotonic()
+        deadline = started + float(wait_s)
         own = [(self.job.get("stack") or {}).get("project")]  # the stack this bench asked for is the system under test
         allow = [p for p in own if p]
         offenders = quiet_check(allow_projects=allow)
+        # Waiting only helps when something will end. With --bench-fail-fast, or with no --bench-wait given and nothing
+        # dgxq runs or holds (an unmanaged stack or process is the offender), there is nothing to wait for.
+        if offenders and not self.job.get("allow_noisy") and (
+                self.job.get("bench_fail_fast") or (self.job.get("bench_wait") is None and not self._can_clear())):
+            deadline = time.monotonic()
         while offenders and time.monotonic() < deadline and not self.should_stop():
             time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
             offenders = quiet_check(allow_projects=allow)
         self.quiet_offenders = offenders
-        self.report["quiet"] = {"quiet": not offenders, "offenders": offenders, "waited_s": round(
-            float(wait_s) - max(0.0, deadline - time.monotonic()), 2)}
+        self.report["quiet"] = {"quiet": not offenders, "offenders": offenders,
+                                "waited_s": round(time.monotonic() - started, 2)}
         if offenders and not self.job.get("allow_noisy"):
             held = self._held_sessions()
             held_text = f"; held by {held}" if held else ""
+            if self.job.get("bench_fail_fast") or self.job.get("bench_wait") is None and not self._can_clear():
+                why = ("--bench-fail-fast: not waiting" if self.job.get("bench_fail_fast") else
+                       "nothing dgxq runs or holds will free it, so not waiting")
+                return False, ("box not quiet: " + "; ".join(offenders) + held_text
+                               + f" ({why}; `dgxq why-busy` names who holds the box)")
             return False, ("box not quiet: " + "; ".join(offenders) + held_text
                            + " (`dgxq why-busy` names who holds the GPU; "
                            f"--bench-wait S waits longer, now {float(wait_s):g}s)")
         if self.should_stop():
             return False, "stopped while waiting for a quiet box"
         return True, None
+
+    def _can_clear(self) -> bool:
+        """True when a dgxq job or a hold could end and free the box: then waiting for it is worth the time."""
+        try:
+            others = [j for j in self.store.running() if j["id"] != self.job["id"]]
+            return bool(others) or self.store.hold() is not None
+        except Exception:  # cannot tell: keep the patient behaviour, the wait is bounded anyway
+            return True
 
     def _held_sessions(self) -> str:
         """Held sessions running now, as `#id owner (reason)`: the person to ask to release a stack that is in the way."""

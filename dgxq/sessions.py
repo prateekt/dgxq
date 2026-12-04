@@ -15,7 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import stages, sysinfo
+from . import common, stages, sysinfo
 
 DEFAULT_IDLE_S = 180.0
 DEFAULT_TTL_S = 1200.0
@@ -32,12 +32,16 @@ _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PROTECTED_ENV_PREFIX = "DGXQ_"
 
 
-def _reset_oom_score() -> None:
-    try:
-        with open("/proc/self/oom_score_adj", "w", encoding="ascii") as handle:
-            handle.write("0\n")
-    except OSError:
-        pass
+def _child_preexec(target: int):
+    """A preexec_fn that raises a step's own oom_score_adj to `target`, above what it inherits, so a runaway step dies
+    before the daemon. See common.child_oom_target for why this is not a reset to 0."""
+    def _raise_oom_score() -> None:
+        try:
+            with open("/proc/self/oom_score_adj", "w", encoding="ascii") as handle:
+                handle.write(f"{target}\n")
+        except OSError:
+            pass  # the step still runs; doctor reports the score it really has
+    return _raise_oom_score
 
 
 def _env_float(name: str, default: float) -> float:
@@ -204,7 +208,8 @@ def _run_step(worker, job: dict, step: dict, job_dir: Path, env: dict, default_c
             proc = subprocess.Popen(
                 step["argv"], cwd=step_cwd, env=step_env,
                 stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
-                start_new_session=True, preexec_fn=_reset_oom_score,
+                start_new_session=True,
+                preexec_fn=_child_preexec(common.child_oom_target(common.read_oom_score() or 0, common.child_bump())),
             )
     except OSError as exc:
         msg = f"could not start command: {exc}"

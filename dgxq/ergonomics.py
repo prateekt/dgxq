@@ -143,11 +143,14 @@ def prometheus(store, worker, janitor=None) -> str:
     return "\n".join(lines) + "\n"
 
 
+# The dashboard as of 0.6.0: what a person watching the box needs at a glance. Everything it shows is read from
+# /v1/status and /v1/events, the same endpoints the CLI uses, so it cannot show anything the CLI would not.
 DASHBOARD = """<!doctype html>
 <meta charset="utf-8"><title>dgxq</title>
-<style>body{font:14px/1.4 -apple-system,sans-serif;margin:24px;max-width:960px}
-table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:4px 8px;text-align:left}
-.bad{color:#b00}.ok{color:#080}</style>
+<style>body{font:14px/1.4 -apple-system,sans-serif;margin:24px;max-width:1100px}
+table{border-collapse:collapse;width:100%;margin-bottom:8px}td,th{border-bottom:1px solid #ddd;padding:4px 8px;text-align:left;vertical-align:top}
+.bad{color:#b00}.ok{color:#080}.warn{color:#a60}.muted{color:#777}
+.chip{display:inline-block;border:1px solid #ccc;border-radius:4px;padding:2px 8px;margin-right:8px}</style>
 <h2>dgxq</h2>
 <p>Token: <input id=t type=password size=40> <button onclick="save()">use</button>
 <span id=err class=bad></span></p>
@@ -159,15 +162,50 @@ function save(){ token = document.getElementById("t").value; sessionStorage.setI
 async function get(path){ const r = await fetch(path, {headers: {Authorization: "Bearer " + token}});
   if(!r.ok) throw new Error(path + " HTTP " + r.status); return r.json(); }
 function esc(s){ return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function left(s){ if (s == null || isNaN(Number(s))) return "-"; const t = Math.max(0, Math.round(Number(s)));
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60); return h ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`; }
+function short(v, n = 60){ const t = typeof v === "string" ? v : JSON.stringify(v ?? ""); return esc(t.length > n ? t.slice(0, n) + "..." : t); }
+function ago(ts){ if (!ts) return ""; const s = Math.max(0, Date.now() / 1000 - Number(ts)); return s < 3600 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; }
+function risk(j){ return j.timeout_at_risk ? ' <b class=bad>at risk</b>' : ""; }
+function heldCell(j){
+  const spec = j.session || {};
+  if (!spec.hold) return "";
+  const ttl = ((j.metrics || {}).session || {}).ttl_left_s;
+  return `<b class=warn>HELD</b> ${esc(spec.reason || "")}${ttl != null ? " (" + left(ttl) + " left)" : ""}`;
+}
+function thermalChip(th){
+  if (!th || th.temp_c == null) return `<span class="chip bad">temperature unreadable</span>`;
+  const hot = th.temp_c >= th.high_c, cls = hot ? "bad" : (th.temp_c >= th.low_c ? "warn" : "ok");
+  const paused = (th.paused_jobs || []).length ? th.paused_jobs.map(id => "#" + esc(id)).join(", ") : "none";
+  const gate = th.start_gate_closed ? ` <b class=bad>new GPU/bench starts held</b>` : "";
+  return `<span class="chip ${cls}">${Number(th.temp_c).toFixed(0)} C (pause at ${esc(th.high_c)})</span>` +
+    `<span class=chip>thermal-paused: ${paused}</span>${gate}`;
+}
 async function refresh(){
   try {
-    const s = await get("/v1/status");
+    const [s, ev] = await Promise.all([get("/v1/status"), get("/v1/events?limit=40").catch(() => ({events: []}))]);
     document.getElementById("err").textContent = "";
-    const rows = (s.queued || []).map(j => `<tr><td>#${esc(j.id)}</td><td>${esc(j.label)}</td><td>${esc(j.owner)}</td><td>${esc(j.kind)}</td><td>${esc(j.eta_s ?? "")}</td></tr>`).join("");
-    const run = (s.running_all || []).map(j => `<tr><td>#${esc(j.id)}</td><td>${esc(j.label)}</td><td>${esc(j.owner)}</td><td>${esc(j.kind)}</td><td>${Math.round(Number(j.run_s)||0)} s</td></tr>`).join("");
-    document.getElementById("out").innerHTML = `<p>control: <b>${esc(s.control)}</b></p>
-      <h3>running</h3><table><tr><th>id</th><th>label</th><th>owner</th><th>lane</th><th>run</th></tr>${run || "<tr><td colspan=5>none</td></tr>"}</table>
-      <h3>queued</h3><table><tr><th>id</th><th>label</th><th>owner</th><th>lane</th><th>eta s</th></tr>${rows || "<tr><td colspan=5>none</td></tr>"}</table>`;
+    const d = s.daemon || {};
+    const head = `<p><span class=chip>control: <b>${esc(s.control)}</b></span>` +
+      `<span class=chip>daemon ${esc(d.version || "?")}${d.sha ? " @ " + esc(d.sha) : ""}</span>` +
+      `${thermalChip(s.thermal)}</p>`;
+    const run = (s.running_all || []).map(j =>
+      `<tr><td>#${esc(j.id)}</td><td>${esc(j.label)}</td><td>${esc(j.owner)}</td><td>${esc(j.kind)}</td>` +
+      `<td>${Math.round(Number(j.run_s) || 0)} s</td><td>${left(j.timeout_remaining_s)}${risk(j)}</td>` +
+      `<td>${short(j.progress)}</td><td>${heldCell(j)}</td></tr>`).join("");
+    const rows = (s.queued || []).map(j =>
+      `<tr><td>#${esc(j.id)}</td><td>${esc(j.label)}</td><td>${esc(j.owner)}</td><td>${esc(j.kind)}</td>` +
+      `<td>${esc(j.eta_s ?? "")}</td></tr>`).join("");
+    const alerts = (ev.events || []).filter(e => e.severity === "alert" || e.severity === "warn").slice(0, 12).map(e =>
+      `<tr><td class="${e.severity === "alert" ? "bad" : "warn"}">${esc(e.severity)}</td><td>${esc(e.kind)}</td>` +
+      `<td>${esc(e.message)}</td><td class=muted>${esc(ago(e.ts))}</td></tr>`).join("");
+    document.getElementById("out").innerHTML = head +
+      `<h3>running</h3><table><tr><th>id</th><th>label</th><th>owner</th><th>lane</th><th>run</th>` +
+      `<th>limit left</th><th>progress</th><th>held</th></tr>${run || "<tr><td colspan=8>none</td></tr>"}</table>` +
+      `<h3>queued</h3><table><tr><th>id</th><th>label</th><th>owner</th><th>lane</th><th>eta s</th></tr>` +
+      `${rows || "<tr><td colspan=5>none</td></tr>"}</table>` +
+      `<h3>recent warnings and alerts</h3><table><tr><th>level</th><th>kind</th><th>message</th><th>when</th></tr>` +
+      `${alerts || "<tr><td colspan=4 class=muted>none</td></tr>"}</table>`;
   } catch (e) { document.getElementById("err").textContent = e.message; }
 }
 setInterval(() => { if (token) refresh(); }, 5000);

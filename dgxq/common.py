@@ -61,6 +61,35 @@ def format_duration(seconds: float | None) -> str:
     return f"{secs}s"
 
 
+OOM_SCORE_MAX = 1000
+DEFAULT_CHILD_OOM_BUMP = 300
+
+
+def child_oom_target(current: int, bump: int = DEFAULT_CHILD_OOM_BUMP) -> int:
+    """The oom_score_adj a job's child gets: above the score it inherits, so a runaway job is killed before the daemon.
+
+    An unprivileged process may raise its own oom_score_adj but not lower it. Writing 0 failed silently whenever the
+    daemon's unit set a negative score (OOMScoreAdjust=-900 protects the daemon, and its children inherit that), and
+    the job stayed as protected as the daemon. The target is the larger of 0 and the inherited score, plus `bump`,
+    capped at 1000. It is never below the inherited score, so the write is always allowed.
+    runner.py carries the same rule (it runs as a bare script and cannot import this package).
+    """
+    return min(OOM_SCORE_MAX, max(0, int(current)) + max(0, int(bump)))
+
+
+def read_oom_score(pid: int | str = "self") -> int | None:
+    """/proc/<pid>/oom_score_adj as an int, or None when it cannot be read."""
+    try:
+        return int((sysinfo.proc_root() / str(pid) / "oom_score_adj").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def child_bump() -> int:
+    """DGXQ_CHILD_OOM_BUMP, the points added above the inherited score for a job's child (default 300)."""
+    return max(0, env_int("DGXQ_CHILD_OOM_BUMP", DEFAULT_CHILD_OOM_BUMP))
+
+
 def proc_stat_fields(pid: int) -> list[str] | None:
     """Fields after `(comm)` from /proc/<pid>/stat, or None if unavailable."""
     try:

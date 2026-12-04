@@ -95,13 +95,18 @@ if [ "$FORCE" = 0 ]; then
   fi
 fi
 
-# 2. Drift check: the Spark copy must match the manifest written by the last deploy.
-if [ "$FORCE" = 0 ]; then
-  if ssh "$HOST" "test -f $REMOTE_DIR/MANIFEST.sha256"; then
-    if ! ssh "$HOST" "cd $REMOTE_DIR && shasum -a 256 -c --quiet MANIFEST.sha256" >/dev/null 2>&1; then
-      echo "refusing: files on the Spark differ from the last deploy (hand edits?). Inspect them, or pass --force." >&2
+# 2. Drift check: the Spark copy must match the manifest written by the last deploy. Without --force a difference
+# refuses; with --force it is still reported, so a forced deploy never hides hand edits.
+if ssh "$HOST" "test -f $REMOTE_DIR/MANIFEST.sha256"; then
+  if ! ssh "$HOST" "cd $REMOTE_DIR && shasum -a 256 -c --quiet MANIFEST.sha256" >/dev/null 2>&1; then
+    drift="$(ssh "$HOST" "cd $REMOTE_DIR && shasum -a 256 -c MANIFEST.sha256 2>&1 | grep -v ': OK$' | head -5" || true)"
+    if [ "$FORCE" = 0 ]; then
+      echo "refusing: files on the Spark differ from the last deploy (hand edits?). Inspect them, or pass --force:" >&2
+      printf '%s\n' "$drift" | sed 's/^/  /' >&2
       exit 1
     fi
+    echo "warning: --force is deploying over files on the Spark that differ from the last deploy:" >&2
+    printf '%s\n' "$drift" | sed 's/^/  /' >&2
   fi
 fi
 

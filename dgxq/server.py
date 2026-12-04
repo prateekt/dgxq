@@ -18,15 +18,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import CAPABILITIES, __version__
+from . import CAPABILITIES, __version__, build_sha
 from .store import TERMINAL, Store
-from . import (amend, auth, capture, durable, ergonomics, models, notify, ollama, preflight, reaper, reservations,
-               sdnotify, sessions, stacks, usage, webhook, workspace)
+from . import (amend, auth, authlimit, capture, docker, durable, ergonomics, models, notify, ollama, preflight, reaper,
+               reservations, sdnotify, sessions, stacks, staging, usage, webhook, workspace)
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
 
 MAX_BODY = 1 << 20
+ARTIFACT_RAW_MAX = 64 << 20  # a file pulled with `dgxq artifacts --pull`
 KINDS = ("gpu", "bench", "light")
 MAX_LOG_CHUNK = 1 << 20
 MAX_LIMIT = 1000
@@ -49,6 +50,20 @@ def _clamp_limit(raw, default: int, maximum: int = MAX_LIMIT) -> int:
     if value < 1:
         raise ValueError("limit must be at least 1")
     return min(value, maximum)
+
+
+_SECRET_IN_REASON = re.compile(r"(?i)\b(bearer|token|passphrase|password|secret|api[_-]?key)(\s*[=:]\s*|\s+)\S+")
+
+
+def _audit_reason(payload) -> str | None:
+    """Why a request was refused, for audit.jsonl: the error sentence, one line, with anything that looks like a
+    credential replaced. Only refusals (4xx) carry a reason; successes are not described."""
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, str) or not error:
+        return None
+    text = " ".join(error.split())
+    text = _SECRET_IN_REASON.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", text)
+    return text[:300]
 
 
 def _redact_job(job: dict | None) -> dict | None:
@@ -141,6 +156,7 @@ class Context:
         self.home = home
         self.started_at = time.time()
         self.probes = _ProbeCache()
+        self.auth_failures = authlimit.FailureWindow()
 
 
 class DGXQServer(ThreadingHTTPServer):
@@ -179,6 +195,37 @@ def _env(name: str, default: float) -> float:
 
 
 MODEL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
+
+
+def _validate_local(local, files, retry_of, kind: str) -> dict:
+    """The record of a --checkout-local upload. The client sends the sizes and digests of its bundle and patch; the
+    daemon checks they match the files it received. A retry copies the earlier job's files instead, so it needs none."""
+    if not isinstance(local, dict):
+        raise ValueError("checkout-local must be an object")
+    names = {f["name"]: f for f in files or []}
+    if files is None and retry_of is None:
+        raise ValueError("checkout-local needs its bundle uploaded with the submit")
+    bundle_sha = local.get("bundle_sha256")
+    if files is not None:
+        bundle = names.get(staging.CHECKOUT_BUNDLE)
+        if bundle is None or bundle["sha256"] != bundle_sha:
+            raise ValueError("checkout-local: the bundle did not arrive intact (its sha256 does not match)")
+    patch_sha = local.get("patch_sha256")
+    if patch_sha is not None:
+        if files is not None:
+            patch = names.get(staging.CHECKOUT_PATCH)
+            if patch is None or patch["sha256"] != patch_sha:
+                raise ValueError("checkout-local: the patch did not arrive intact (its sha256 does not match)")
+        if kind == "bench" and not local.get("allow_dirty"):
+            raise ValueError("a bench needs a clean tree: commit the changes, or pass --allow-dirty (the result is "
+                             "then marked invalid)")
+    if not isinstance(bundle_sha, str) or len(bundle_sha) != 64:
+        raise ValueError("checkout-local: the bundle sha256 is missing")
+    base = local.get("base_sha")
+    if not isinstance(base, str) or not workspace.FULL_SHA_OK.match(base):
+        raise ValueError("checkout-local: the base sha is missing")
+    return {"base_sha": base, "bundle_sha256": bundle_sha, "patch_sha256": patch_sha,
+            "patch_bytes": int(local.get("patch_bytes") or 0), "allow_dirty": bool(local.get("allow_dirty"))}
 
 
 def validate_submission(body: dict) -> dict:
@@ -257,10 +304,21 @@ def validate_submission(body: dict) -> dict:
     clean["keep_warm"] = float(keep or 0)
     checkout = body.get("checkout")
     requirements = body.get("requirements")
+    retry_of = body.get("retry_of")
+    files = body.get("files")
+    if files is not None:
+        try:
+            clean["_files"] = staging.validate_files(files, allow_reserved=isinstance(checkout, dict)
+                                                     and checkout.get("local") is not None)
+        except staging.StageError as exc:
+            raise ValueError(str(exc)) from None
     if checkout is not None:
         if not isinstance(checkout, dict):
             raise ValueError("checkout must be an object with repo and ref or pr")
+        local = checkout.get("local")
         checkout = {"repo": checkout.get("repo"), "ref": checkout.get("ref"), "pr": checkout.get("pr")}
+        if local is not None:
+            checkout["local"] = _validate_local(local, clean.get("_files"), retry_of, clean["kind"])
         workspace.validate(checkout)
         workspace.check_subdir(cwd)
     if requirements is not None:
@@ -276,6 +334,12 @@ def validate_submission(body: dict) -> dict:
         if not isinstance(stack, dict):
             raise ValueError("stack must be an object with file and project")
         clean["stack"] = stacks.validate(stack, has_checkout=checkout is not None)
+    fail_fast = body.get("bench_fail_fast", False)
+    if not isinstance(fail_fast, bool):
+        raise ValueError("bench_fail_fast must be true or false")
+    if fail_fast and (clean["kind"] != "bench" or bench_wait is not None):
+        raise ValueError("bench_fail_fast applies to a bench and cannot combine with --bench-wait")
+    clean["bench_fail_fast"] = fail_fast
     if session_spec is not None:
         held = isinstance(session_spec, dict) and bool(session_spec.get("hold"))
         if held and clean["kind"] != "light":
@@ -369,9 +433,12 @@ class Handler(BaseHTTPRequestHandler):
             # Written before the reply, so a client that has its answer can rely on the audit line being there.
             # Unauthenticated 401s are still audited, but without fsync so unauthenticated spam cannot DoS disk I/O.
             who, _admin = self.who()
-            durable.append_jsonl(Path(self.ctx.home) / "audit.jsonl", {
-                "ts": time.time(), "who": who, "method": self._method, "path": self.path, "status": code},
-                sync=(code != 401))
+            line = {"ts": time.time(), "who": who, "method": self._method, "path": self.path, "status": code}
+            if 400 <= code < 500 and code != 401:  # a refusal says why; a 401 says nothing about the caller's input
+                reason = _audit_reason(payload)
+                if reason:
+                    line["reason"] = reason
+            durable.append_jsonl(Path(self.ctx.home) / "audit.jsonl", line, sync=(code != 401))
         if getattr(self, "_method", "GET") != "GET" and code < 400 and hasattr(self.ctx, "probes"):
             self.ctx.probes.clear()
         self.send_response(code)
@@ -401,16 +468,45 @@ class Handler(BaseHTTPRequestHandler):
     def who(self) -> tuple[str, bool]:
         return self._who or ("unauthenticated", False)
 
+    def _stage(self, store, home, body: dict, files) -> dict | None:
+        """Store the files this submit brings, or copy an earlier job's files for a retry. Points a checkout-local
+        upload at its staging directory. The returned record is kept on the job."""
+        staged = staging.write(home, files) if files else None
+        try:
+            if staged is None and body.get("retry_of") is not None:
+                old = store.get(body["retry_of"])
+                if old and old.get("staged"):
+                    staged = staging.copy(home, old["staged"])
+            local = (body.get("checkout") or {}).get("local") if isinstance(body.get("checkout"), dict) else None
+            if local is not None:
+                if staged is None:
+                    raise staging.StageError("checkout-local: the uploaded files for this checkout are missing")
+                local["dir"] = staged["dir"]
+        except Exception:
+            staging.discard(home, staged)
+            raise
+        return staged
+
     def submit_job(self, body: dict, notes: list | None = None) -> None:
         """Idempotent, quota- and rate-limited submission. The same idem_key from the same owner returns the job it
         already made, so a retried request cannot queue a duplicate."""
         store = self.ctx.store
+        home = self.ctx.worker.home
         owner = body.get("owner")
         quota = int(_env("DGXQ_MAX_QUEUED_PER_OWNER", 50))
         rate = int(_env("DGXQ_MAX_SUBMITS_PER_MIN", 60))
+        files = body.pop("_files", None)
+        try:
+            staged = self._stage(store, home, body, files)
+        except staging.StageError as exc:
+            return self.send_json(422, {"error": f"staging: {exc}", "problems": [str(exc)]})
+        if staged is not None:
+            body["staged"] = staged
         job_id, prior, err_kind = store.submit_checked(
             idem_window_s=IDEM_WINDOW_S, max_queued=quota, rate_limit=rate, rate_window_s=60.0, **body
         )
+        if prior is not None or err_kind is not None:
+            staging.discard(home, staged)  # nothing was queued with these files
         if prior is not None:
             return self.send_json(200, {**_redact_job(prior), "replayed": True})
         extra = {"notes": notes} if notes else {}
@@ -423,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
         self.ctx.worker.wake.set()
         return self.send_json(201, {**_redact_job(store.get(job_id)), **extra})
 
-    def read_json(self) -> dict:
+    def read_json(self, limit: int = MAX_BODY) -> dict:
         self._body_read = True
         if (self.headers.get("Transfer-Encoding") or "").strip():
             self.close_connection = True
@@ -437,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
         if length < 0:
             self.close_connection = True
             raise ValueError("invalid Content-Length")
-        if length > MAX_BODY:
+        if length > limit:
             self.close_connection = True
             raise ValueError("request body too large")
         data = json.loads(self.rfile.read(length) or b"{}", parse_constant=_reject_non_finite)
@@ -470,12 +566,20 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": alive and tick_age < 60, "version": __version__, "worker_alive": alive,
                 "last_tick_age_s": round(tick_age, 1), "control": self.ctx.store.control_state()})
         if not self.authorized():
+            address = self.client_address[0] if self.client_address else "?"
+            wait = self.ctx.auth_failures.blocked(address)
+            if wait:
+                return self.send_json(429, {"error": "too many failed authentications from this address; wait and retry"},
+                                      headers={"Retry-After": str(int(wait) + 1)})
+            self.ctx.auth_failures.record(address)
             return self.send_json(401, {"error": "unauthorized"})
         store = self.ctx.store
         if method == "GET" and path == "/metrics":
             return self.send_text(200, ergonomics.prometheus(store, self.ctx.worker, self.ctx.janitor),
                                   "text/plain; version=0.0.4")
         try:
+            if method == "GET" and path == "/v1/containers":
+                return self.send_containers(query)
             if method == "GET" and path == "/v1/status":
                 running = store.running()
                 running_redacted = [_redact_job(j) for j in running]
@@ -493,12 +597,13 @@ class Handler(BaseHTTPRequestHandler):
                     "reservations": reservations.listing(store),
                     "queued": [_redact_job(j) for j in self._queued_with_eta(running)],
                     "recent": [_redact_job(j) for j in store.recent(5)],
-                    "daemon": {"version": __version__, "capabilities": list(CAPABILITIES),
+                    "thermal": self.ctx.worker.thermal.snapshot(),
+                    "daemon": {"version": __version__, "sha": build_sha(), "capabilities": list(CAPABILITIES),
                                "host": socket.gethostname(),
                                "bind": self.ctx.bind, "started_at": self.ctx.started_at},
                 })
             if method == "POST" and path == "/v1/jobs":
-                body = self.read_json()
+                body = self.read_json(limit=staging.body_limit())
                 name, admin = self.who()
                 if not admin:
                     body["owner"] = name  # an owner token cannot submit as someone else
@@ -721,6 +826,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, _redact_job(job))
                 if match.group(2) == "/artifacts" and method == "GET":
                     rel = query.get("path", [None])[0]
+                    if rel is not None and query.get("raw", ["0"])[0] == "1":
+                        try:
+                            data, truncated = capture.read_artifact(job.get("job_dir"), rel,
+                                                                    max_bytes=ARTIFACT_RAW_MAX)
+                        except FileNotFoundError as exc:
+                            return self.send_json(404, {"error": str(exc)})
+                        if truncated:
+                            return self.send_json(413, {"error": "artifact is larger than 64 MB: copy it another way"})
+                        return self.send_bytes(200, data, "application/octet-stream")
                     if rel is not None:
                         try:
                             data, truncated = capture.read_artifact(job.get("job_dir"), rel)
@@ -785,6 +899,39 @@ class Handler(BaseHTTPRequestHandler):
         for job in queued:
             job["eta_s"] = eta.get(job["id"])
         return queued
+
+    def send_bytes(self, code: int, data: bytes, content_type: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_containers(self, query: dict) -> None:
+        """Read-only view of the Spark's containers: the list, or one service's recent logs. Replaces ssh + docker ps."""
+        project = (query.get("project") or [None])[0]
+        service = (query.get("logs") or [None])[0]
+        if project is not None and not stacks.PROJECT_OK.match(project):
+            raise ValueError("project must be a compose project name")
+        if service is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", service):
+            raise ValueError("logs must name a compose service")
+        tail = _clamp_limit((query.get("tail") or [None])[0], 200, 2000)
+        if project is not None:
+            rows = docker.project_containers(project)
+        else:
+            rows = docker.inspect((docker.all_ids() or [])[:200])
+        if service is not None:
+            found = [r for r in rows if r.get("service") == service]
+            if not found:
+                return self.send_json(404, {"error": f"no container of service {service!r} in project {project!r}"})
+            return self.send_json(200, {"service": service, "containers": [
+                {"name": r["name"], "running": r["running"], "logs": docker.logs(r["id"], tail=tail)} for r in found]})
+        return self.send_json(200, {"containers": [
+            {"name": r["name"], "project": r["project"], "service": r["service"], "running": r["running"],
+             "health": r["health"], "image": r["image"], "started": r["started"], "exit_code": r["exit_code"]}
+            for r in rows]})
 
     def send_text(self, code: int, text: str, content_type: str, html: bool = False) -> None:
         body = text.encode()

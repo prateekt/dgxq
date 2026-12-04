@@ -214,15 +214,23 @@ def stop(ids) -> bool:
     return rc == 0
 
 
-def compose(project, compose_file, action, extra=(), timeout=900.0):
+def compose_base(project, compose_file, env_file=None) -> list[str]:
+    """`compose -p P -f FILE [--env-file E]`: the env file supplies the variables a checkout's .env would have."""
+    args = ["compose", "-p", project, "-f", compose_file]
+    if env_file:
+        args += ["--env-file", env_file]
+    return args
+
+
+def compose(project, compose_file, action, extra=(), timeout=900.0, env_file=None):
     """Run `docker compose -p PROJECT -f FILE ACTION`. Returns (returncode, stdout)."""
-    args = ["compose", "-p", project, "-f", compose_file, action, *extra]
+    args = [*compose_base(project, compose_file, env_file), action, *extra]
     return _run(args, timeout=timeout)
 
 
-def compose_full(project, compose_file, action, extra=(), timeout=900.0):
+def compose_full(project, compose_file, action, extra=(), timeout=900.0, env_file=None):
     """Like compose(), with stderr, so a failure can say why."""
-    return _run_full(["compose", "-p", project, "-f", compose_file, action, *extra], timeout=timeout)
+    return _run_full([*compose_base(project, compose_file, env_file), action, *extra], timeout=timeout)
 
 
 def project_running(project) -> bool | None:
@@ -236,9 +244,9 @@ def project_running(project) -> bool | None:
     return bool(out.strip())
 
 
-def compose_rows(project, compose_file, include_all=False):
+def compose_rows(project, compose_file, include_all=False, env_file=None):
     extra = ["-a", "--format", "json"] if include_all else ["--format", "json"]
-    rc, out = _run(["compose", "-p", project, "-f", compose_file, "ps", *extra])
+    rc, out = _run([*compose_base(project, compose_file, env_file), "ps", *extra])
     if rc != 0:
         return None
     text = (out or "").strip()
@@ -259,6 +267,31 @@ def compose_rows(project, compose_file, include_all=False):
             except ValueError:
                 continue
     return rows
+
+
+def pause(ids, timeout: float = 60.0) -> bool:
+    """Freeze containers (docker pause: cgroup freezer). False when docker refuses or cannot be asked."""
+    ids = list(ids)
+    if not ids:
+        return True
+    rc, _ = _run(["pause", *ids], timeout=timeout)
+    return rc == 0
+
+
+def unpause(ids, timeout: float = 60.0) -> bool:
+    ids = list(ids)
+    if not ids:
+        return True
+    rc, _ = _run(["unpause", *ids], timeout=timeout)
+    return rc == 0
+
+
+def exec_in(container_id: str, argv, timeout: float = 15.0) -> tuple[bool, str]:
+    """Run a read-only command inside a running container. (ok, tail of the output)."""
+    rc, out, err = _run_full(["exec", container_id, *argv], timeout=timeout)
+    if rc is None:
+        return False, (err or "docker unavailable")[-300:]
+    return rc == 0, ((out or "") + (err or "")).strip()[-300:]
 
 
 def ollama_urls_from_containers(image_hint="ollama", port=11434) -> list[str]:

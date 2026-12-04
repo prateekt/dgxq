@@ -6,6 +6,8 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 umask 077
 mkdir -p "$HOME/.config/dgxq" "$HOME/.local/bin" "$HOME/.config/systemd/user" "$HOME/.local/state/dgxq"
+# Credentials and the queue database live here: the directories are the user's alone, even when they already existed.
+chmod 700 "$HOME/.config/dgxq" "$HOME/.local/state/dgxq"
 
 if [ ! -f "$HOME/.config/dgxq/token" ]; then
   python3 -c 'import secrets; print(secrets.token_hex(32))' > "$HOME/.config/dgxq/token"

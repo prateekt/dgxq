@@ -11,7 +11,6 @@ from __future__ import annotations
 import ast
 import os
 import re
-import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -19,9 +18,9 @@ from pathlib import Path
 from . import ollama, workspace
 from .bench import check_inputs
 
-_SEGMENT = re.compile(r"&&|\|\||;|\|")  # newlines are not split on: heredoc bodies are not commands
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_PLAIN_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$")
+# A program name has a letter or underscore: a bare number such as 1 or 1+2 (arithmetic) is never a command.
+_PLAIN_NAME = re.compile(r"^(?=.*[A-Za-z_])[A-Za-z0-9_][A-Za-z0-9_.+-]*$")
 _FUNCTION = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
 _PYTHON = re.compile(r"^python[0-9.]*$")
 _SHELL = re.compile(r"^(ba|z|k)?sh$")
@@ -80,7 +79,11 @@ def check(job: dict) -> list[str]:
 def _command(argv, env, cwd, checkout, has_requirements) -> list[str]:
     if not argv:
         return []
+    if any("{staged}" in str(a) for a in argv):
+        return []  # the files come with the submit and are written to the staging directory when the job starts
     name = argv[0]
+    if not str(name).strip():
+        return ["the command is empty: it would run nothing (give it a program to run)"]
     path = env.get("PATH") or os.environ.get("PATH", "")
     if env.get("VIRTUAL_ENV"):
         path = f"{env['VIRTUAL_ENV']}/bin:{path}"
@@ -157,6 +160,8 @@ def _python_script(argv, base_dir, path, has_requirements) -> list[str]:
 
 
 def _shell_string(script, path, has_requirements) -> list[str]:
+    if _is_empty_script(script):
+        return ["the shell command is empty: it would run nothing (give it a command, or do not pass -c)"]
     try:
         syntax = subprocess.run(["bash", "-n", "-c", script], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
@@ -166,24 +171,286 @@ def _shell_string(script, path, has_requirements) -> list[str]:
     if has_requirements:
         return []
     known = _builtins()
-    functions = set(_FUNCTION.findall(script))
+    commands, defined = shell_commands(script)
     problems, seen = [], set()
-    for segment in _SEGMENT.split(script):
-        try:
-            words = shlex.split(segment, comments=True)
-        except ValueError:
-            continue
-        while words and _ASSIGN.match(words[0]):
-            words.pop(0)
-        if not words:
-            continue
-        word = words[0]
-        if not _PLAIN_NAME.match(word) or word in known or word in functions or word in seen:
+    for word in commands:
+        if word in known or word in defined or word in seen:
             continue
         seen.add(word)
         if shutil.which(word, path=path) is None:
             problems.append(f"the command {word!r} is used by the job but is not on PATH on this machine")
     return problems
+
+
+def _is_empty_script(script: str) -> bool:
+    """True when a shell string has nothing to run: blank, or only comments."""
+    return all(not line.strip() or line.strip().startswith("#") for line in script.splitlines())
+
+
+# -- reading a shell script --------------------------------------------------
+# A scanner that reads a script the way bash does, far enough to find the command word of every simple command.
+# Quotes, heredoc bodies, comments, redirections and arithmetic are not commands; command substitutions are, and so
+# are commands on later lines and inside subshells. It never executes anything.
+
+_KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time", "!", "{", "}",
+                       "in", "esac"})
+# Lead words whose remaining words are not a command: a loop variable list, a case subject, a test expression.
+_NOT_A_COMMAND = frozenset({"for", "select", "case", "esac", "[[", "[", "(("})
+
+
+def _paren_end(text: str, start: int) -> int:
+    """Index just past the parenthesis that closes the one at text[start]. The text end when it never closes."""
+    depth = 0
+    for j in range(start, len(text)):
+        if text[j] == "(":
+            depth += 1
+        elif text[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return len(text)
+
+
+def _substitutions(script: str) -> tuple[str, list[str]]:
+    """Pull $(...) and `...` out of the script. Returns the script with each replaced by a dynamic word, and the bodies,
+    so each body is read as a script of its own. Single quotes keep them literal."""
+    out, bodies = [], []
+    i, n, mode = 0, len(script), "n"
+    while i < n:
+        ch = script[i]
+        if mode == "s":
+            out.append(ch)
+            if ch == "'":
+                mode = "n"
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(script[i:i + 2])
+            i += 2
+            continue
+        if ch == "'" and mode == "n":
+            mode = "s"
+        elif ch == '"':
+            mode = "d" if mode == "n" else "n"
+        elif ch == "$" and script.startswith("$(", i) and not script.startswith("$((", i):
+            end = _paren_end(script, i + 1)
+            bodies.append(script[i + 2:end - 1] if end <= n and script[end - 1] == ")" else script[i + 2:])
+            out.append("$SUBST")
+            i = end
+            continue
+        elif ch == "`":
+            close = script.find("`", i + 1)
+            if close != -1:
+                bodies.append(script[i + 1:close])
+                out.append("$SUBST")
+                i = close + 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out), bodies
+
+
+class _ShellScan:
+    """One pass over a script with quotes, heredocs, comments, redirections and subshell parentheses understood."""
+
+    def __init__(self, text: str):
+        self.s, self.n, self.i = text, len(text), 0
+        self.mode = "n"  # n: plain, s: single quotes, d: double quotes
+        self.word: list[str] = []
+        self.in_word = False
+        self.dynamic = False
+        self.redirect = None  # None, "target" (the next word is a file), "<<" or "<<-" (heredoc delimiter)
+        self.segment: list[tuple[str, bool]] = []
+        self.heredocs: list[tuple[str, bool]] = []
+        self.commands: list[str] = []
+        self.functions: set[str] = set()
+        self.in_case = False  # inside case ... esac: `pattern)` is not a command
+        self.open_parens = 0  # subshell parentheses opened inside a case clause
+
+    def _add(self, ch: str, dynamic: bool = False) -> None:
+        self.word.append(ch)
+        self.in_word = True
+        self.dynamic = self.dynamic or dynamic
+
+    def finish_word(self) -> None:
+        if not self.in_word:
+            return
+        text, dynamic = "".join(self.word), self.dynamic
+        self.word, self.in_word, self.dynamic = [], False, False
+        if self.redirect is not None:
+            kind, self.redirect = self.redirect, None
+            if kind in ("<<", "<<-"):
+                self.heredocs.append((text, kind == "<<-"))
+            return
+        if text in ("case", "esac") and not self.segment:
+            self.in_case = text == "case"
+        self.segment.append((text, dynamic))
+
+    def _discard_segment(self) -> None:
+        """A case pattern such as `start)` or `a|b)`: the words before the ')' are not a command."""
+        self.finish_word()
+        self.redirect = None
+        self.segment = []
+
+    def _pattern_alternative(self) -> bool:
+        """At a '|' inside case: is this an alternative in a pattern (a|b)? Looks ahead on the same clause head."""
+        j = self.i + 1
+        while j < self.n and self.s[j] not in "\n;&":
+            if self.s[j] == ")":
+                return True
+            j += 1
+        return False
+
+    def end_segment(self) -> None:
+        self.finish_word()
+        self.redirect = None
+        words, self.segment = self.segment, []
+        self._record(words)
+
+    def _record(self, words: list[tuple[str, bool]]) -> None:
+        k = 0
+        while k < len(words) and (words[k][0] in _KEYWORDS or _ASSIGN.match(words[k][0])):
+            k += 1
+        if k >= len(words):
+            return
+        text, dynamic = words[k]
+        if text == "function":
+            if k + 1 < len(words):
+                self.functions.add(words[k + 1][0])
+            return
+        if dynamic or text in _NOT_A_COMMAND or "/" in text or not _PLAIN_NAME.match(text):
+            return
+        self.commands.append(text)
+
+    def skip_heredocs(self) -> None:
+        pending, self.heredocs = self.heredocs, []
+        for delim, strip_tabs in pending:
+            while self.i < self.n:
+                end = self.s.find("\n", self.i)
+                line = self.s[self.i:end if end != -1 else self.n]
+                self.i = end + 1 if end != -1 else self.n
+                if (line.lstrip("\t") if strip_tabs else line) == delim:
+                    break
+
+    def run(self) -> None:
+        s = self.s
+        while self.i < self.n:
+            ch = s[self.i]
+            if self.mode == "s":
+                if ch == "'":
+                    self.mode = "n"
+                else:
+                    self._add(ch)
+                self.i += 1
+                continue
+            if self.mode == "d":
+                if ch == '"':
+                    self.mode = "n"
+                elif ch == "\\" and self.i + 1 < self.n and s[self.i + 1] in '$`"\\\n':
+                    if s[self.i + 1] != "\n":
+                        self._add(s[self.i + 1])
+                    self.i += 2
+                    continue
+                elif ch == "$":
+                    self._add(ch, dynamic=True)
+                else:
+                    self._add(ch)
+                self.i += 1
+                continue
+            if ch == "\\":
+                if self.i + 1 < self.n and s[self.i + 1] != "\n":
+                    self._add(s[self.i + 1])
+                self.i += 2
+                continue
+            if ch == "'":
+                self.in_word, self.mode = True, "s"
+                self.i += 1
+                continue
+            if ch == '"':
+                self.in_word, self.mode = True, "d"
+                self.i += 1
+                continue
+            if ch in " \t\r":
+                self.finish_word()
+                self.i += 1
+                continue
+            if ch == "\n":
+                self.end_segment()
+                self.i += 1
+                if self.heredocs:
+                    self.skip_heredocs()
+                continue
+            if ch == "#" and not self.in_word:
+                while self.i < self.n and s[self.i] != "\n":
+                    self.i += 1
+                continue
+            if s.startswith("$((", self.i):
+                self.i = _paren_end(s, self.i + 1)
+                self._add("$", dynamic=True)
+                continue
+            if s.startswith("((", self.i) and not self.in_word:
+                self.i = _paren_end(s, self.i)  # arithmetic command: (( i++ ))
+                self._add("(", dynamic=True)
+                continue
+            if ch in "<>":
+                if s.startswith("<<<", self.i):
+                    self.finish_word()
+                    self.redirect = "target"
+                    self.i += 3
+                    continue
+                if ch == "<" and s.startswith("<<", self.i):
+                    self.finish_word()
+                    dash = s.startswith("<<-", self.i)
+                    self.redirect = "<<-" if dash else "<<"
+                    self.i += 3 if dash else 2
+                    continue
+                self.finish_word()
+                self.redirect = "target"
+                self.i += 1
+                while self.i < self.n and s[self.i] in ">&|<":
+                    self.i += 1
+                continue
+            if ch == "&" and s.startswith("&>", self.i):
+                self.i += 1  # &> is a redirection; the > is handled above
+                continue
+            if self.in_case:
+                if ch == ")" and self.open_parens == 0:
+                    self._discard_segment()
+                    self.i += 1
+                    continue
+                if ch == "|" and self._pattern_alternative():
+                    self._discard_segment()
+                    self.i += 1
+                    continue
+                if ch == "(":
+                    self.open_parens += 1
+                elif ch == ")":
+                    self.open_parens -= 1
+            if ch in ";&|()`":
+                self.end_segment()
+                self.i += 1
+                continue
+            if ch == "$":
+                self._add(ch, dynamic=True)
+            else:
+                self._add(ch)
+            self.i += 1
+
+
+def shell_commands(script: str) -> tuple[list[str], set[str]]:
+    """The command words a shell script will run, as written (quotes removed), and the functions it defines. Words
+    that expand at run time ($X) are left out, because they cannot be checked here. Includes command substitutions."""
+    text, bodies = _substitutions(script)
+    scan = _ShellScan(text)
+    scan.run()
+    scan.end_segment()
+    commands = list(scan.commands)
+    functions = set(scan.functions) | set(_FUNCTION.findall(script))
+    for body in bodies:
+        sub_commands, sub_functions = shell_commands(body)
+        commands += sub_commands
+        functions |= sub_functions
+    return commands, functions
 
 
 def _builtins() -> set[str]:

@@ -18,6 +18,12 @@ RECOMMENDATIONS = [
         "command": "sudo apt install earlyoom && sudo systemctl enable --now earlyoom",
     },
     {
+        "id": "mem-floors",
+        "text": "Set memory floors in ~/.config/dgxq/env so a job is refused, not started, when RAM is short: "
+                "DGXQ_MEM_FLOOR_MB (admission) and DGXQ_RUN_MEM_FLOOR_MB (run-time watchdog). Both are 0 by default.",
+        "command": "echo 'DGXQ_MEM_FLOOR_MB=4096' >> ~/.config/dgxq/env && echo 'DGXQ_RUN_MEM_FLOOR_MB=2048' >> ~/.config/dgxq/env",
+    },
+    {
         "id": "background-gpu-services",
         "text": "Review user services that hold GPU memory or video encoders and stop them while benchmarks run "
                 "(set DGXQ_WATCH_SERVICES to list specific units to check).",
@@ -26,8 +32,23 @@ RECOMMENDATIONS = [
 ]
 
 
-def recommendations() -> list[dict]:
+def _satisfied(item_id: str, state: dict) -> bool:
+    if item_id == "daemon-oom-priority":
+        score = state.get("daemon_oom")
+        return score is not None and score <= 0
+    if item_id == "earlyoom":
+        return bool(state.get("earlyoom"))
+    if item_id == "mem-floors":
+        return bool(state.get("floors_set"))
+    return False
+
+
+def recommendations(state: dict | None = None) -> list[dict]:
+    """Advice for this host. With `state` (the live readings `doctor` took), items the host already satisfies are
+    dropped: a daemon score at or below 0, earlyoom running, and memory floors set."""
     items = [dict(item) for item in RECOMMENDATIONS]
+    if state is not None:
+        items = [i for i in items if not _satisfied(i["id"], state)]
     extra = [s.strip() for s in os.environ.get("DGXQ_WATCH_SERVICES", "").split(",") if s.strip()]
     for unit in extra:
         items.append({

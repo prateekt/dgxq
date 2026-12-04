@@ -95,9 +95,11 @@ class BenchTest(BenchBase):
         self.assertIsNone(job["pid"])  # the job never started
 
     def test_foreign_gpu_process_blocks_the_bench_and_names_the_offender(self):
+        # With --bench-wait given, the bench waits for the box before it gives up (no dgxq job would free it, so
+        # without the flag it now fails at once; see BenchFailFastTest in test_v07_features).
         self.set_apps([[4242, "python", 3000]])
         self.start()
-        job = self.done(self.bench(["sleep", "0.3"]))
+        job = self.done(self.bench(["sleep", "0.3"], bench_wait=1.0))
         self.assertEqual(job["state"], "failed")
         self.assertIn("box not quiet", job["reason"])
         self.assertIn("foreign GPU process python (pid 4242)", job["reason"])
