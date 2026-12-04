@@ -101,7 +101,17 @@ class CurrentDaemonTest(HttpQueue):
         self.assertEqual(daemon["capabilities"], list(CAPABILITIES))
 
     def test_flags_work_against_a_current_daemon(self):
-        code, out, _ = self.run_cli("submit", "--bench", "--idem", "k1", "-l", "x", "--", "true")
+        import subprocess
+        from pathlib import Path
+        repo = Path(self.box.home) / "bench-repo"  # a bench must name its code: a clean git repository
+        repo.mkdir()
+        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t", "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+        (repo / "f.txt").write_text("x\n")
+        subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True, env=env)
+        code, out, _ = self.run_cli("submit", "--bench", "--idem", "k1", "--cwd", str(repo), "-l", "x", "--", "true")
         self.assertEqual(code, 0)
 
     def test_every_capability_the_client_checks_is_one_the_daemon_advertises(self):

@@ -390,7 +390,8 @@ class BenchRun:
         self.report["quiet"] = {"quiet": not offenders, "offenders": offenders, "waited_s": round(
             float(wait_s) - max(0.0, deadline - time.monotonic()), 2)}
         if offenders and not self.job.get("allow_noisy"):
-            return False, "box not quiet: " + "; ".join(offenders)
+            return False, ("box not quiet: " + "; ".join(offenders) + " (`dgxq why-busy` names who holds the GPU; "
+                           f"--bench-wait S waits longer, now {float(wait_s):g}s)")
         if self.should_stop():
             return False, "stopped while waiting for a quiet box"
         return True, None

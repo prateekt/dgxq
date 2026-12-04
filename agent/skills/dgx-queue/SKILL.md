@@ -88,6 +88,10 @@ Check the box:
 | `dgxq reserve --for 2h [--in 30m] --reason TEXT`, `dgxq reserve`, `dgxq reserve --release ID` | book the GPU for a window: other owners' gpu and bench jobs wait, yours run, light jobs are unaffected, and a running job is never stopped. A job whose history says it cannot finish before a window opens waits for it. `dgxq free` then exits 24. Owners get at most 12 h and 3 windows. Release it when you are done |
 | `dgxq stacks [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
 | `dgxq pins` / `pin <model>` / `unpin <model>` | list pinned models (`pin`/`unpin` require the admin token) |
+| `dgxq why-busy [--json]` | names who holds the GPU: the process, the container (with its compose project) or directory it runs in, its parent, and how long it has run. Exit 0 none, 21 foreign use, 23 unreadable. Read it when a bench says `box not quiet`. It never signals anything |
+| `dgxq watch [--interval 5] [--once]` | a live status view for a terminal (`--once` prints one frame). Exits on Ctrl-C |
+| `dgxq login [--status] [--stdin] [--remove]` | store this machine's queue token in the macOS Keychain. The token is never printed. `--stdin` reads it from a pipe. `--status` says whether one is stored |
+| `dgxq retry <id> [-e KEY=VALUE]... [-l LABEL] [--json] [--wait]` | resubmit an earlier job with the same command, directory, checkout, stack and limits. The new job records `retry_of`. Variables forwarded from your shell (PATH, CONDA_PREFIX ...) are re-read; any other variable the job had must be given again with `-e`, because the queue keeps names, never values |
 | `dgxq --version` | print the client version |
 
 Flags for `run` and `submit`:
@@ -107,6 +111,7 @@ Flags for `run` and `submit`:
 | `--keep-warm S` | leave `--model` resident S seconds after the job (needs `--model`) so the next job on it does not reload it |
 | `--timed` | sample power on a non-bench job (labelled `shared`) |
 | `--bench`, `--no-gpu` | the class, above |
+| `--bench` clean tree | a bench must name its code. `--cwd` must be a git checkout with no changes and no untracked files, or use `--checkout`. Otherwise the daemon refuses it before queueing (422 `bench refused`). Commit first |
 | `--bench-wait S` | bench only: how long to wait for a quiet box (default 600) |
 | `--allow-noisy` | bench only: run on a noisy box. The result is always `valid: false`. Never use it for a number you will report. It still waits the full `--bench-wait` for quiet first, so pair it with `--bench-wait 0` (or a few seconds) when the offender is permanent, such as another compose stack |
 | `--require-input PATH[:SHA256]` | refuse the job (any lane) unless the file exists and matches the hash. The hash is recorded in the job's provenance. Repeatable |
@@ -114,11 +119,14 @@ Flags for `run` and `submit`:
 | `--after ID[,ID]` | start only after these jobs finish successfully. It is cancelled if one fails |
 | `--idem KEY` | a retried submit returns the same job instead of a duplicate |
 | `--lease S`, `--max-wait S` | cancel if nobody heartbeats for S seconds, or if still queued after S seconds |
-| `--notify` | send the webhook when this job ends, whatever the outcome (the daemon needs `DGXQ_WEBHOOK_URL`). Use it on long unattended work |
+| `--notify` | send the webhook when this job ends, whatever the outcome (the daemon needs `DGXQ_WEBHOOK_URL`). It is on by default for every bench and for any job with a timeout over 10 minutes. `--no-notify` turns it off |
 | `--checkout REPO@REF`, `--requirements FILE` | run in a clean checkout of that commit instead of whatever is in a directory. REPO is a path or URL the Spark can read, REF a sha, branch or tag; `REPO#12` is pull request 12. `--cwd` is then a path inside the checkout. `--requirements` (a file in the checkout) builds a virtualenv once, shared by every job with the same file, first on `PATH`. The resolved sha is recorded. A failed checkout or install fails the job at once with `tag: setup_failure` and the reason. Use it for anything you will report, so the number names its code |
 | `--needs-stack COMPOSE_FILE`, `--stack-project NAME`, `--stack-wait S` | the job needs this compose stack up. dgxq runs `docker compose up -d --wait` first (waiting up to S seconds, default 300), runs your job, saves container logs (`containers/*.log`) into `$DGXQ_JOB_DIR`, and takes the stack down afterward only if dgxq started it and no other queued or running job needs it. A stack that was already running is used and never stopped. With `--checkout` the file is a path inside it. A bench is not made noisy by its own stack. A stack that will not start fails the job at once with `tag: setup_failure`. Do not run `docker compose up` yourself for a job; `dgxq stacks` lists what dgxq started and who needs it |
 | `--collect CONTAINER:PATH` | copy this file out of a container or compose service into `$DGXQ_JOB_DIR/collected/` before teardown (repeatable). Read it afterwards with `dgxq artifacts <id> --cat PATH` |
 | `--resumable`, `--max-attempts N` | requeue at the front if lost to a daemon restart or host reset (default 3 attempts) |
+| `--no-check` | skip the preflight. By default a submit checks that the program exists, a shell script parses, a Python script parses and its top-level imports can be found, the `--cwd` exists on the Spark, and a laptop-only path (`/Users/...`) is not used. A job that fails the check is never queued: exit 2, or a 422 with the problems. `--check` is still accepted and is the default. Use `--no-check` only when you know the check is wrong |
+| `--no-notify` | do not send the webhook even when the default would (benches, long jobs) |
+| `--preset privacy` | fills `--needs-stack docker-compose.privacy.yaml`, `--stack-project plato-privacy` and `--stack-wait 900` for the privacy stack, unless you pass those flags yourself |
 | `--json` | print the job record as JSON |
 | `--wait` | on `submit`, stream and exit like `run` |
 
@@ -190,6 +198,8 @@ So:
 | `residue_left` alert | `dgxq events`. Report it to the user with the job id |
 | job `lost` (125) | host reset, or a `--bench` run interrupted by a daemon restart (other jobs are adopted and carry on). Resubmit, or use `--resumable` for long jobs |
 | job fails in seconds | setup failure: check `dgxq logs <id>` for cwd, venv, or binary problems |
+| `bench refused: box not quiet` | `dgxq why-busy` names the holder. Wait (`--bench-wait S`), or use `dgxq reserve` if you own the window. Do not `--allow-noisy` a number you will report |
+| `bench refused` for a checkout | commit or stash the changes, or pass `--checkout`. A bench cannot run from a dirty directory |
 
 ## Where dgxq is
 
@@ -202,5 +212,5 @@ So:
 
 - DGX credentials file: `/Users/tandonp/Desktop/cursor_proj/dgx_creds`
 - API keys file: `/Users/tandonp/Desktop/cursor_proj/api_keys.rtf`
-- The queue client token is `~/.config/dgxq/token` (or `DGXQ_TOKEN`), with the daemon address in `~/.config/dgxq/url` (or `DGXQ_URL`).
+- The queue client token is `~/.config/dgxq/token` (or `DGXQ_TOKEN`), with the daemon address in `~/.config/dgxq/url` (or `DGXQ_URL`). On a Mac, `dgxq login` keeps the token in the Keychain, which the client reads before the file.
 - Read these only when a command needs them. Never print them, paste them into chat, or copy them into code, rules, plans, or commits. Do not echo a file's contents to check its format.

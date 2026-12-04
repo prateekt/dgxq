@@ -8,4 +8,5 @@ __version__ = "0.5.0"
 # daemon to honor it, and map the flag to it in cli._needs.
 CAPABILITIES = ("lanes", "bench", "inputs", "after", "idem", "lease", "resumable", "stall",
                 "hold", "free", "list", "artifacts", "keepwarm", "notify", "last", "digest", "stages", "history",
-                "checkout", "stack", "models", "usage", "progress", "reserve", "check", "session", "collect")
+                "checkout", "stack", "models", "usage", "progress", "reserve", "check", "session", "collect",
+                "retry", "why-busy", "bench-clean")

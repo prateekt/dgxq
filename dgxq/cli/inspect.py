@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import io
 import json
@@ -547,3 +548,50 @@ def cmd_pins(args) -> int:
     if not data["pins"]:
         print("no pins")
     return 0
+
+
+def cmd_why_busy(args) -> int:
+    """Name every foreign GPU process: what it is, where it runs, and how long. Read-only; nothing is stopped."""
+    data = api("GET", "/v1/why-busy")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0 if not data["holders"] else 21
+    if not data["readable"]:
+        print("GPU processes cannot be read on this machine (nvidia-smi is unavailable): nothing to name")
+        return 23
+    if not data["holders"]:
+        print("no foreign process holds the GPU: nothing outside the queue is in the way")
+        return 0
+    for holder in data["holders"]:
+        label = "ORPHAN" if holder.get("orphan") else "FOREIGN"
+        print(f"{label}  {holder['sentence']}")
+        if holder.get("cmdline"):
+            print(f"         command: {holder['cmdline']}")
+        if holder.get("parent_cmdline"):
+            print(f"         started by: {holder['parent_cmdline']}")
+        if holder.get("why"):
+            print(f"         why it counts: {holder['why']}")
+    print("dgxq never stops a process it did not start. If it is yours, stop it; if it is someone else's, ask them.")
+    print("A bench waits for a quiet box (--bench-wait S, default 600) and is refused if it stays busy.")
+    return 21
+
+
+def cmd_watch(args) -> int:
+    """Redraw the status every few seconds until Ctrl-C. --once prints a single frame for a status bar or a script."""
+    interval = max(1.0, float(args.interval))
+    tty = sys.stdout.isatty() and not args.once
+    try:
+        while True:
+            if tty:
+                sys.stdout.write("\033[H\033[2J")
+            print(f"dgxq watch  {time.strftime('%H:%M:%S')}  (every {interval:g}s; Ctrl-C to stop)")
+            try:
+                cmd_status(argparse.Namespace(all=False, brief=False, json=False))
+            except SystemExit as exc:  # the daemon is unreachable: say so and keep watching
+                print(f"daemon not answering (exit {exc.code}); retrying")
+            sys.stdout.flush()
+            if args.once:
+                return 0
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0

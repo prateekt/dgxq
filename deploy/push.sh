@@ -4,29 +4,42 @@
 #   deploy/push.sh --dry-run    show what would be deployed, change nothing
 #   deploy/push.sh              stage HEAD at ~/dgxq.next on the Spark. The running daemon is not touched.
 #   deploy/push.sh --activate   stage, then swap it in, restart the service, verify, and roll back on failure
+#   deploy/push.sh --activate --when-idle
+#                               as --activate, but wait for the queue to empty first instead of refusing. The swap
+#                               itself drains the queue, so no job can start while it runs.
 #   deploy/push.sh --force      skip the idle and drift checks (the daemon restart still never runs under a job)
 #
 # It refuses a dirty tree, a queue with a running job, and Spark files that were edited by hand since the last deploy.
 # The idle check uses `dgxq status`, which every dgxq version has, so it works for the first rollout from 0.1.0.
 #
-# Environment: DGXQ_SPARK_HOST (default dgx-spark), DGXQ_REMOTE_DIR (default dgxq), DGXQ_HEALTH_WAIT_S (default 45), DGXQ_HEALTH_POLL_S (default 1).
+# Environment: DGXQ_SPARK_HOST (default dgx-spark), DGXQ_REMOTE_DIR (default dgxq), DGXQ_HEALTH_WAIT_S (default 45),
+# DGXQ_HEALTH_POLL_S (default 1), DGXQ_WHEN_IDLE_TIMEOUT_S (default 21600: give up waiting after six hours),
+# DGXQ_WHEN_IDLE_POLL_S (default 30).
 set -euo pipefail
 
 HOST="${DGXQ_SPARK_HOST:-dgx-spark}"
 REMOTE_DIR="${DGXQ_REMOTE_DIR:-dgxq}"
 HEALTH_WAIT_S="${DGXQ_HEALTH_WAIT_S:-45}"
 HEALTH_POLL_S="${DGXQ_HEALTH_POLL_S:-1}"
+WHEN_IDLE_TIMEOUT_S="${DGXQ_WHEN_IDLE_TIMEOUT_S:-21600}"
+WHEN_IDLE_POLL_S="${DGXQ_WHEN_IDLE_POLL_S:-30}"
 DRY=0
 FORCE=0
 ACTIVATE=0
+WHEN_IDLE=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY=1 ;;
     --force) FORCE=1 ;;
     --activate) ACTIVATE=1 ;;
+    --when-idle) WHEN_IDLE=1 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
+if [ "$WHEN_IDLE" = 1 ] && [ "$ACTIVATE" = 0 ]; then
+  echo "--when-idle waits before the swap, so it needs --activate" >&2
+  exit 2
+fi
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo"
@@ -42,20 +55,43 @@ echo "deploying $sha to $HOST:$REMOTE_DIR"
 if [ "$DRY" = 1 ]; then
   git ls-files | sed 's/^/  would copy: /'
   [ "$ACTIVATE" = 1 ] && echo "  would then run deploy/activate.sh on $HOST (backup, swap, restart, verify, roll back on failure)"
+  [ "$WHEN_IDLE" = 1 ] && echo "  would first wait for the queue to empty (up to ${WHEN_IDLE_TIMEOUT_S}s, polling every ${WHEN_IDLE_POLL_S}s)"
   exit 0
 fi
 
-# 1. Refuse while a job is running, unless forced. Parsed from `dgxq status`, which old and new clients both have.
-#    A running job prints `RUNNING  #<id> ...`; an idle box prints `RUNNING  none (...)`, which is not a job.
-if [ "$FORCE" = 0 ]; then
-  if ! status_out="$(ssh "$HOST" '~/.local/bin/dgxq status' 2>&1)"; then
-    echo "refusing: could not read the queue on $HOST: $(printf '%s' "$status_out" | head -1). Use --force if the daemon is down." >&2
-    exit 1
+# Running jobs on the queue, from `dgxq status`. A running job prints `RUNNING  #<id> ...`; an idle box prints
+# `RUNNING  none (...)`, which is not a job. Exits non-zero (with a message) if the queue cannot be read.
+running_jobs() {
+  local out
+  if ! out="$(ssh "$HOST" '~/.local/bin/dgxq status' 2>&1)"; then
+    echo "refusing: could not read the queue on $HOST: $(printf '%s' "$out" | head -1). Use --force if the daemon is down." >&2
+    return 2
   fi
-  running="$(printf '%s\n' "$status_out" | grep -cE '^RUNNING +#[0-9]' || true)"
-  if [ "${running:-0}" -ne 0 ]; then
-    echo "refusing: $running job(s) running on the DGX queue. Wait for it to finish; a restart would end it." >&2
-    exit 1
+  printf '%s\n' "$out" | grep -cE '^RUNNING +#[0-9]' || true
+}
+
+# 1. Refuse while a job is running, unless forced; with --when-idle, wait for the queue to empty instead.
+if [ "$FORCE" = 0 ]; then
+  if [ "$WHEN_IDLE" = 1 ]; then
+    waited=0
+    while true; do
+      running="$(running_jobs)" || exit 1
+      [ "${running:-0}" -eq 0 ] && break
+      if [ "$waited" -ge "$WHEN_IDLE_TIMEOUT_S" ]; then
+        echo "refusing: the queue on $HOST is still busy after ${WHEN_IDLE_TIMEOUT_S}s. Nothing was changed." >&2
+        exit 1
+      fi
+      echo "[$(date '+%H:%M:%S')] waiting for $running running job(s) on $HOST to finish before deploying (${waited}s so far)"
+      sleep "$WHEN_IDLE_POLL_S"
+      waited=$((waited + WHEN_IDLE_POLL_S))
+    done
+    echo "[$(date '+%H:%M:%S')] queue on $HOST is empty; deploying"
+  else
+    running="$(running_jobs)" || exit 1
+    if [ "${running:-0}" -ne 0 ]; then
+      echo "refusing: $running job(s) running on the DGX queue. Wait for it to finish (or use --activate --when-idle); a restart would end it." >&2
+      exit 1
+    fi
   fi
 fi
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 
-from .. import __version__
+from .. import __version__, presets
 from .admin import (
     cmd_ack_boot,
     cmd_control,
@@ -48,6 +48,8 @@ from .client import (
 )
 from .inspect import (
     _probe,
+    cmd_why_busy,
+    cmd_watch,
     cmd_artifacts,
     cmd_compare,
     cmd_digest,
@@ -80,7 +82,9 @@ from .session import (
     cmd_session_show,
     cmd_session_start,
 )
+from .login import cmd_login
 from .submit import (
+    cmd_retry,
     _follow_with_lease,
     _needs,
     cmd_cancel,
@@ -148,18 +152,25 @@ def build_parser() -> argparse.ArgumentParser:
                             "after, but only if dgxq started it and no other job needs it. With --checkout the "
                             "file is a path inside the checkout; otherwise relative to --cwd")
         p.add_argument("--stack-project", metavar="NAME", help="the compose project name for --needs-stack")
-        p.add_argument("--stack-wait", type=float, default=300.0, metavar="S",
-                       help="seconds to wait for the stack to be healthy (default 300)")
+        p.add_argument("--stack-wait", type=float, default=None, metavar="S",
+                       help="seconds to wait for the stack to be healthy (default 300; a preset may set it)")
+        p.add_argument("--preset", choices=sorted(presets.PRESETS), metavar="NAME",
+                       help="fill the stack options for a known job kind: " + "; ".join(
+                           f"{name}: {spec['summary']}" for name, spec in sorted(presets.PRESETS.items())))
         p.add_argument("--collect", action="append", metavar="CONTAINER:PATH",
                        help="copy this file out of a container into $DGXQ_JOB_DIR/collected/ before teardown; repeatable")
         p.add_argument("--check", action="store_true",
-                       help="preflight at submit time: refuse the job now if its directory, command, inputs, model, "
-                            "compose file or repository are not there, instead of failing after the queue wait")
+                       help="preflight at submit time (this is the default now; the flag is kept for old scripts)")
+        p.add_argument("--no-check", action="store_true", dest="no_check",
+                       help="skip the submit-time preflight. Only for a job you know the daemon cannot judge")
         p.add_argument("--dry-run", action="store_true", dest="dry_run",
                        help="run the --check preflight, print the result, and queue nothing")
         p.add_argument("--notify", action="store_true",
                        help="send the webhook (DGXQ_WEBHOOK_URL on the daemon) when this job ends, "
-                            "whether it succeeded, failed or was lost")
+                            "whether it succeeded, failed or was lost. On by default for benches and for jobs "
+                            "with --timeout over 10 minutes")
+        p.add_argument("--no-notify", action="store_true", dest="no_notify",
+                       help="do not notify, even for a bench or a long job")
         p.add_argument("--after", action="append", metavar="ID[,ID]",
                        help="start only after these jobs finish successfully; cancelled if one fails")
         p.add_argument("--json", action="store_true", help="print the job record as JSON instead of its id")
@@ -237,6 +248,30 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("free", help="is the GPU free? exit 0 free, 20 busy, 21 foreign GPU use, 22 held, 23 unknown, 24 reserved")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_free)
+
+    p = sub.add_parser("why-busy", help="who holds the GPU when a bench is refused: the process, its container, its directory")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_why_busy)
+
+    p = sub.add_parser("watch", help="a live view of the box and the queue (Ctrl-C to stop)")
+    p.add_argument("--interval", type=float, default=5.0, help="seconds between refreshes (default 5)")
+    p.add_argument("--once", action="store_true", help="print one frame and exit (for a status bar or a script)")
+    p.set_defaults(func=cmd_watch)
+
+    p = sub.add_parser("login", help="keep this machine's queue token in the macOS Keychain instead of a file")
+    p.add_argument("--stdin", action="store_true", help="read the token from standard input (for scripts)")
+    p.add_argument("--status", action="store_true", help="say whether a Keychain token is stored; never print it")
+    p.add_argument("--remove", action="store_true", help="remove the Keychain token")
+    p.set_defaults(func=cmd_login)
+
+    p = sub.add_parser("retry", help="resubmit an earlier job with the same command, directory and settings")
+    p.add_argument("id", type=int, help="the job to repeat")
+    p.add_argument("-e", "--env", action="append", metavar="KEY=VALUE",
+                   help="environment values: the queue keeps only names, so pass each one the job had")
+    p.add_argument("-l", "--label", help="a new label (default: the same)")
+    p.add_argument("--json", action="store_true", help="print the new job record as JSON")
+    p.add_argument("--wait", action="store_true", help="stream the new job and exit with its code")
+    p.set_defaults(func=cmd_retry)
 
     p = sub.add_parser("wait-free", help="wait until the GPU is free (exit 0), or 124 after --timeout")
     p.add_argument("--timeout", type=float, default=3600.0, help="seconds (default 3600)")

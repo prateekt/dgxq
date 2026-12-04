@@ -90,18 +90,31 @@ def is_local(url: str) -> bool:
 
 
 def token() -> str:
+    """Where the token comes from, first match wins: DGXQ_TOKEN, a target's own token file or variable, an explicit
+    DGXQ_TOKEN_FILE, the Keychain (`dgxq login`), then the default token file. The secret is never printed."""
+    from .. import keychain
     entry = _target_entry()
     if entry:
         from .. import targets
-        try:
-            return targets.token_for(entry)
-        except targets.TargetError as exc:
-            die(f"target {_active_target()}: {exc}", EX_NOPERM)
+        if entry.get("token_file") or entry.get("token_env"):
+            try:
+                return targets.token_for(entry)
+            except targets.TargetError as exc:
+                die(f"target {_active_target()}: {exc}", EX_NOPERM)
+        stored = keychain.get(_active_target() or "default")
+        if stored:
+            return stored
+        die(f"target {_active_target()}: no token. Run `dgxq login --target {_active_target()}` or give the target "
+            "a token file", EX_NOPERM)
     if os.environ.get("DGXQ_TOKEN"):
         return os.environ["DGXQ_TOKEN"].strip()
+    if not os.environ.get("DGXQ_TOKEN_FILE"):
+        stored = keychain.get("default")
+        if stored:
+            return stored
     path = Path(os.environ.get("DGXQ_TOKEN_FILE") or config_dir() / "token")
     if not path.exists():
-        die(f"no token: set DGXQ_TOKEN or create {path}")
+        die(f"no token: set DGXQ_TOKEN, run `dgxq login`, or create {path}")
     return path.read_text().strip()
 
 
@@ -336,7 +349,8 @@ def resolve_workspace_and_stack(args, *, local: bool) -> tuple[dict | None, dict
     if args.needs_stack:
         if not args.stack_project:
             die("--needs-stack needs --stack-project NAME, the compose project to bring up")
-        stack = {"file": args.needs_stack, "project": args.stack_project, "wait": args.stack_wait}
+        wait = args.stack_wait if args.stack_wait is not None else 300.0  # None: a preset did not fill it
+        stack = {"file": args.needs_stack, "project": args.stack_project, "wait": wait}
     elif args.stack_project:
         die("--stack-project goes with --needs-stack FILE")
 

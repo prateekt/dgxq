@@ -301,6 +301,10 @@ def validate_submission(body: dict) -> dict:
         raise ValueError("bench jobs are never resumed: their quiet-box precondition does not survive a restart")
     clean["resumable"] = resumable
     clean["max_attempts"] = max_attempts
+    retry_of = body.get("retry_of")
+    if retry_of is not None and (isinstance(retry_of, bool) or not isinstance(retry_of, int) or retry_of < 1):
+        raise ValueError("retry_of must be the id of an earlier job")
+    clean["retry_of"] = retry_of
     for key in ("project", "owner", "label", "model", "ollama_url"):
         value = body.get(key)
         if value is not None and not isinstance(value, str):
@@ -493,6 +497,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not admin:
                     body["owner"] = name  # an owner token cannot submit as someone else
                 clean = validate_submission(body)
+                refusal = preflight.bench_gate(clean)  # always, not only with --check: a bench must name its code
+                if refusal:
+                    return self.send_json(422, {"error": "bench refused: " + refusal, "problems": [refusal]})
                 if body.get("check") or body.get("dry_run"):
                     problems = preflight.check(clean)
                     if body.get("dry_run"):
@@ -527,6 +534,9 @@ class Handler(BaseHTTPRequestHandler):
                 result = store.set_control(target)
                 self.ctx.worker.wake.set()
                 return self.send_json(200, {"control": result})
+            if method == "GET" and path == "/v1/why-busy":
+                from . import whybusy
+                return self.send_json(200, whybusy.report(store))
             if method == "GET" and path == "/v1/free":
                 from . import freeness
                 return self.send_json(200, self.ctx.probes.get_or_compute("free", lambda: freeness.report(store)))

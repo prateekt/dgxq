@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+Added
+
+- **Preflight on by default.** `dgxq submit` and `run` check the job before it queues: the program exists (including the commands inside a shell string, with builtins, keywords, functions and heredocs ignored), a shell script parses (`bash -n`), a Python script parses and its top-level imports can be found (imports inside `try` are skipped), the `--cwd` exists on the Spark, and laptop-only paths such as `/Users/...` are refused. A failed check exits 2 (422 from the daemon) with the problems. Use `--no-check` to skip it. `--check` still works.
+- **Benches must name their code.** A `--bench` without `--checkout` needs a git checkout at `--cwd` with no changes and no untracked files. The daemon refuses anything else with 422 `bench refused` before it queues.
+- **`dgxq why-busy [--json]`** names the process holding the GPU: its command, the container (and compose project) or directory it runs in, its parent, and its age. It never signals a process. `bench` refusals for a busy box now point at it.
+- **`dgxq retry <id>`** resubmits an earlier job with the same command, directory, checkout, stack and limits, and links it through `retry_of` (schema v11). Variables the client forwards from the shell are re-read; any other variable must be passed again with `-e`, because the queue never stores values.
+- **`dgxq watch [--interval S] [--once]`** is a live status view for a terminal. The SwiftBar/xbar plugin `agent/swiftbar/dgxq.5s.sh` shows the same state in the macOS menu bar.
+- **`dgxq login [--status] [--stdin] [--remove]`** stores the owner token in the macOS Keychain through `/usr/bin/security`, which reads it on stdin so it never appears on a command line. The client reads it before `~/.config/dgxq/token`. The token is never printed.
+- **`--preset privacy`** fills the privacy compose file, project and a 900 s stack wait. Flags you pass yourself win.
+- **Notify by default** for every bench and for any job with a timeout over 10 minutes. `--no-notify` turns it off.
+- **`deploy/push.sh --activate --when-idle`** waits until the queue has no running job (`DGXQ_WHEN_IDLE_TIMEOUT_S`, default 6 h; poll `DGXQ_WHEN_IDLE_POLL_S`, default 30 s) and then deploys. Without `--when-idle` a busy queue still refuses to activate.
+
+Changed
+
+- Schema v11: `jobs.retry_of` (migrated automatically).
+- Daemon capabilities add `retry`, `why-busy` and `bench-clean`. Older daemons are refused with exit 78 by commands that need them.
 ## 0.5.0
 
 Production hardening release across correctness, security, performance, maintainability, and deployment safety.

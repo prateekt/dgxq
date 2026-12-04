@@ -16,7 +16,7 @@ from . import fairness, progress, triage
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -67,6 +67,8 @@ JOB_COLUMNS = {
     # version 9: workflow session config {idle_s, ttl_s} and --collect CONTAINER:PATH specs
     "session": "TEXT",
     "collect": "TEXT",
+    # version 11: the job this one retries (dgxq retry), so a chain of attempts can be read back
+    "retry_of": "INTEGER",
 }
 
 EVENTS_SQL = """

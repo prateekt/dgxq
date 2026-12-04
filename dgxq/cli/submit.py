@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from .. import progress, triage
+from .. import presets, progress, triage
 from .client import (
     EX_NOINPUT,
     EX_NOPERM,
@@ -18,6 +18,7 @@ from .client import (
     call_base_url as base_url,
     default_owner,
     default_project,
+    FORWARD_ENV,
     describe,
     die,
     duration,
@@ -65,6 +66,18 @@ def _needs(args, kind: str) -> dict:
     return needs
 
 
+LONG_JOB_S = 600  # a job that may run longer than this notifies when it ends, unless it opts out
+
+
+def _wants_notify(args, kind: str) -> bool:
+    """Notify when asked, and by default for every bench and for any job with a timeout over ten minutes."""
+    if getattr(args, "no_notify", False):
+        return False
+    if args.notify:
+        return True
+    return kind == "bench" or (args.timeout or 0) > LONG_JOB_S
+
+
 def cmd_submit(args, wait: bool = False) -> int:
     command = list(args.command)
     if command and command[0] == "--":
@@ -83,6 +96,12 @@ def cmd_submit(args, wait: bool = False) -> int:
         die("--max-attempts only applies with --resumable")
     if args.keep_warm and not args.model:
         die("--keep-warm keeps a model resident, so it needs --model")
+    try:
+        filled = presets.apply(args)
+    except ValueError as exc:
+        die(str(exc))
+    if filled and not args.json:
+        print(f"dgxq: preset {args.preset} filled {', '.join(filled)}", file=sys.stderr)
 
     local = is_local(base_url())
     require_inputs = []
@@ -133,10 +152,10 @@ def cmd_submit(args, wait: bool = False) -> int:
         "require_inputs": require_inputs,
         "model": args.model,
         "keep_warm": args.keep_warm,
-        "notify": bool(args.notify),
+        "notify": _wants_notify(args, kind),
         "ollama_url": args.ollama_url,
         "collect": args.collect or None,
-        "check": bool(args.check or args.dry_run),
+        "check": not getattr(args, "no_check", False),  # preflight by default: a refusal now beats one after the wait
         "dry_run": bool(args.dry_run),
     }
     if args.dry_run:
@@ -299,3 +318,53 @@ def cmd_stage(args) -> int:
         print(f"dgxq stage: cannot write {path}: {exc}", file=sys.stderr)
         return 1
     return 0
+
+
+def cmd_retry(args) -> int:
+    """Resubmit an earlier job. The queue keeps environment names but never their values, so each one must be given
+    again with -e; everything else (command, directory, checkout, stack, limits, notify) is copied from the record."""
+    require_capabilities({"retry": "dgxq retry"})
+    old = api("GET", f"/v1/jobs/{args.id}")
+    if old.get("session"):
+        die(f"#{args.id} was a workflow session; start a new one with `dgxq session start`")
+    given = {}
+    for item in args.env or []:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            die(f"bad -e value {item!r}, expected KEY=VALUE")
+        given[key] = value
+    # The shell variables a local submit forwards (PATH, CONDA_PREFIX, ...) are re-read from this shell, the same way
+    # the original submit read them. Anything else must be passed again with -e.
+    for name in old.get("env_names") or []:
+        if name not in given and name in FORWARD_ENV and name in os.environ:
+            given[name] = os.environ[name]
+    missing = [name for name in old.get("env_names") or [] if name not in given]
+    if missing:
+        die(f"#{args.id} had environment variables {', '.join(missing)}. The queue never keeps their values, so pass "
+            "each one again: -e NAME=VALUE")
+    body = {
+        "argv": old["argv"], "cwd": old.get("cwd"), "env": given,
+        "label": args.label or old.get("label"), "project": old.get("project"),
+        "owner": default_owner(), "priority": old.get("priority") or 0,
+        "timeout": old.get("timeout"), "stall_timeout": old.get("stall_timeout"),
+        "timed": bool(old.get("timed")), "kind": old.get("kind") or "gpu",
+        "allow_noisy": bool(old.get("allow_noisy")), "bench_wait": old.get("bench_wait"),
+        "expect_count": old.get("expect_count"), "require_inputs": old.get("require_inputs") or [],
+        "model": old.get("model"), "keep_warm": old.get("keep_warm") or None,
+        "ollama_url": old.get("ollama_url"), "checkout": old.get("checkout") or None,
+        "requirements": old.get("requirements"), "stack": old.get("stack") or None,
+        "collect": old.get("collect") or None, "notify": bool(old.get("notify")),
+        "resumable": bool(old.get("resumable")),
+        "max_attempts": old.get("max_attempts") if old.get("resumable") else None,
+        "check": True, "retry_of": args.id,
+    }
+    job = api("POST", "/v1/jobs", body)
+    print(f"dgxq: retry of #{args.id} queued as #{job['id']}", file=sys.stderr)
+    if args.wait:
+        return follow(job["id"], show_logs=True)
+    if args.json:
+        print(json.dumps(job))
+    else:
+        print(job["id"])
+    return 0
+
