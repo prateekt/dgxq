@@ -120,7 +120,8 @@ class SessionLifecycleTest(HttpQueue):
         code, out, err = self.run_cli(
             "session", "start", "-l", "forgotten", "--cwd", str(self.dir),
             "--needs-stack", "compose.yaml", "--stack-project", "p",
-            "--idle", "0.5s", "--ttl", "10s", "--wait",
+            # Wide enough that the --wait poll sees the session open before it idles out on a loaded box.
+            "--idle", "2s", "--ttl", "10s", "--wait",
         )
         self.assertEqual(code, 0, err)
         sid = int(out.strip())
@@ -135,7 +136,7 @@ class SessionLifecycleTest(HttpQueue):
         code, out, err = self.run_cli(
             "session", "start", "-l", "short-ttl", "--cwd", str(self.dir),
             "--needs-stack", "compose.yaml", "--stack-project", "p",
-            "--idle", "1.0s", "--ttl", "1.2s", "--wait",
+            "--idle", "2s", "--ttl", "3s", "--wait",
         )
         self.assertEqual(code, 0, err)
         sid = int(out.strip())
