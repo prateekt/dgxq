@@ -7,6 +7,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+import os  # noqa: E402
+
+from dgxq.workspace import REPO_ENV  # noqa: E402
+
+# The suite runs from a git hook, which points git at the repository being committed. Tests make their own repos, so
+# none of that may leak into them.
+for _name in REPO_ENV:
+    os.environ.pop(_name, None)
+
 from dgxq.store import TERMINAL, Store  # noqa: E402
 from dgxq.worker import Worker  # noqa: E402
 from support.harness import Sandbox  # noqa: E402

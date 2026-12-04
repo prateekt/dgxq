@@ -66,7 +66,9 @@ def write(path: Path, text: str, mode=0o644):
 
 
 def git(cwd, *args):
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+    from dgxq.workspace import clean_env
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                          env=clean_env()).stdout
 
 
 class DeployBase(unittest.TestCase):

@@ -1,0 +1,298 @@
+"""Managed workspaces: a job asks for `--checkout REPO@REF` (or REPO#PR) and gets a clean checkout of exactly that
+commit, with an optional virtualenv built once per requirements file and shared. The commit is recorded, so a result
+names the code that made it, and nobody has to `git pull` on the shared box and hope.
+
+Layout under the dgxq home:
+  repos/<id>.git      one bare mirror per repository, fetched on demand
+  work/<job id>/      the job's worktree, a detached checkout of the resolved sha (removed after a TTL)
+  venvs/<hash>/       a virtualenv per requirements hash, reused by every job that needs the same packages
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+REF_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@~^+-]*$")
+SETUP_TIMEOUT_S = 1800.0
+
+
+class WorkspaceError(Exception):
+    """The checkout cannot be made. The message is shown to the person who asked, so it says what to change."""
+
+
+def _float_env(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+# -- the request -----------------------------------------------------------
+
+def parse_spec(spec: str) -> dict:
+    """`REPO@REF` (a sha, branch or tag), `REPO#N` (pull request N), or a bare REPO (its HEAD).
+
+    A ref cannot contain ':', which tells `git@github.com:org/repo.git` (a user, no ref) from `repo@main`. A URL with a
+    user part and no ref, such as `https://user@host/repo`, must say `@HEAD` so its user is not read as a ref."""
+    spec = (spec or "").strip()
+    if not spec:
+        raise ValueError("--checkout needs REPO@REF or REPO#PR")
+    match = re.fullmatch(r"(.+)#(\d+)", spec)
+    if match:
+        out = {"repo": match.group(1), "ref": None, "pr": int(match.group(2))}
+    else:
+        repo, sep, ref = spec.rpartition("@")
+        if sep and repo and ref and ":" not in ref:
+            out = {"repo": repo, "ref": ref, "pr": None}
+        else:
+            out = {"repo": spec, "ref": "HEAD", "pr": None}
+    validate(out)
+    return out
+
+
+def validate(checkout: dict) -> None:
+    """Refuse what could be mistaken for a git option or escape the checkout. The daemon runs this on every
+    submission, whatever the client."""
+    repo, ref, pr = checkout.get("repo"), checkout.get("ref"), checkout.get("pr")
+    if not isinstance(repo, str) or not repo or repo.startswith("-") or "\n" in repo or "\0" in repo:
+        raise ValueError("checkout repo must be a path or URL that does not start with '-'")
+    if repo.startswith("ext::") or "::" in repo:
+        raise ValueError("checkout repo: git transport helpers are not allowed")
+    if pr is not None:
+        if isinstance(pr, bool) or not isinstance(pr, int) or pr <= 0:
+            raise ValueError("checkout pr must be a positive pull request number")
+    elif not isinstance(ref, str) or not REF_OK.match(ref) or ".." in ref:
+        raise ValueError(f"checkout ref {ref!r} is not a plain sha, branch or tag")
+    allow = [p.strip() for p in os.environ.get("DGXQ_CHECKOUT_ALLOW", "").split(",") if p.strip()]
+    if allow and not any(repo.startswith(p) for p in allow):
+        raise ValueError(f"checkout repo {repo!r} is not under an allowed prefix: {', '.join(allow)}")
+
+
+def check_subdir(cwd) -> None:
+    """With a checkout, --cwd is a directory inside it."""
+    if cwd is None:
+        return
+    p = Path(cwd)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError("with --checkout, --cwd must be a relative path inside the checkout")
+
+
+def default_project(checkout: dict) -> str:
+    name = re.split(r"[/:]", checkout["repo"].rstrip("/"))[-1]
+    return re.sub(r"\.git$", "", name) or "unknown"
+
+
+# -- git -------------------------------------------------------------------
+
+# Variables that point git at one particular repository. A daemon started from inside a git hook, or by a tool that
+# set them, would otherwise aim every command here at that repository instead of the mirror it names.
+REPO_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_NAMESPACE", "GIT_QUARANTINE_PATH")
+
+
+def clean_env(env=None):
+    return {k: v for k, v in (os.environ if env is None else env).items() if k not in REPO_ENV}
+
+
+def _git(args, cwd=None, timeout=300.0):
+    env = {**clean_env(), "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file:https:ssh:git",
+           "GIT_ASKPASS": "true", "LC_ALL": "C"}
+    try:
+        out = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise WorkspaceError(f"git {args[0]} timed out after {timeout:.0f}s") from None
+    except OSError as exc:
+        raise WorkspaceError(f"cannot run git: {exc}") from None
+    return out.returncode, out.stdout.strip(), out.stderr.strip()
+
+
+def _must(args, cwd=None, timeout=300.0, what=None):
+    rc, out, err = _git(args, cwd, timeout)
+    if rc != 0:
+        raise WorkspaceError(f"{what or 'git ' + args[0]} failed: {(err or out)[-400:]}")
+    return out
+
+
+@contextmanager
+def _lock(path: Path):
+    """One writer at a time for a mirror or a venv; other jobs wait, then find the work done."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(path) + ".lock", "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def mirror_path(home, repo: str) -> Path:
+    return Path(home) / "repos" / (hashlib.sha256(repo.encode()).hexdigest()[:16] + ".git")
+
+
+def sync_mirror(home, repo: str) -> Path:
+    mirror = mirror_path(home, repo)
+    with _lock(mirror):
+        if (mirror / "HEAD").exists():
+            _must(["remote", "update", "--prune"], cwd=mirror, what=f"fetching {repo}")
+        else:
+            tmp = mirror.with_name(mirror.name + ".tmp")
+            shutil.rmtree(tmp, ignore_errors=True)
+            _must(["clone", "--mirror", "--", repo, str(tmp)], what=f"cloning {repo}")
+            tmp.rename(mirror)
+    return mirror
+
+
+def resolve(mirror: Path, checkout: dict) -> str:
+    """The full sha the request names, or an error saying what was not found."""
+    if checkout.get("pr") is not None:
+        candidates = [f"refs/pull/{checkout['pr']}/head"]
+        label = f"pull request {checkout['pr']}"
+    else:
+        ref = checkout["ref"]
+        candidates = [ref, f"refs/heads/{ref}", f"refs/tags/{ref}", f"refs/remotes/origin/{ref}"]
+        label = f"ref {ref!r}"
+    for candidate in candidates:
+        rc, out, _ = _git(["rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"], cwd=mirror, timeout=30.0)
+        if rc == 0 and out:
+            return out
+    raise WorkspaceError(f"{label} not found in {checkout['repo']}")
+
+
+# -- one job's workspace ---------------------------------------------------
+
+def work_dir(home, job_id: int) -> Path:
+    return Path(home) / "work" / str(job_id)
+
+
+def venv_key(requirements: Path) -> str:
+    """Same file contents and same Python, same venv."""
+    digest = hashlib.sha256()
+    digest.update(requirements.read_bytes())
+    digest.update(sys.version.encode())
+    return digest.hexdigest()[:20]
+
+
+def ensure_venv(home, requirements: Path) -> tuple[Path, bool]:
+    """(venv path, whether it was built now). A venv is built once; a failed build leaves nothing behind."""
+    if not requirements.is_file():
+        raise WorkspaceError(f"requirements file not found in the checkout: {requirements.name}")
+    venv = Path(home) / "venvs" / venv_key(requirements)
+    marker = venv / ".dgxq-ok"
+    with _lock(venv):
+        if marker.exists():
+            marker.touch()  # last use, for the TTL sweep
+            return venv, False
+        shutil.rmtree(venv, ignore_errors=True)
+        timeout = _float_env("DGXQ_SETUP_TIMEOUT_S", SETUP_TIMEOUT_S)
+        try:
+            for args, what in (([sys.executable, "-m", "venv", str(venv)], "creating the virtualenv"),
+                               ([str(venv / "bin" / "pip"), "install", "--disable-pip-version-check", "-r",
+                                 str(requirements)], "installing requirements")):
+                out = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+                if out.returncode != 0:
+                    tail = "\n".join((out.stderr or out.stdout).strip().splitlines()[-6:])
+                    raise WorkspaceError(f"{what} failed:\n{tail}")
+            marker.write_text(requirements.read_text(errors="replace")[:4000])
+        except subprocess.TimeoutExpired:
+            shutil.rmtree(venv, ignore_errors=True)
+            raise WorkspaceError(f"building the virtualenv took longer than {timeout:.0f}s") from None
+        except WorkspaceError:
+            shutil.rmtree(venv, ignore_errors=True)
+            raise
+        except OSError as exc:
+            shutil.rmtree(venv, ignore_errors=True)
+            raise WorkspaceError(f"cannot build the virtualenv: {exc}") from None
+    return venv, True
+
+
+def prepare(home, job_id: int, checkout: dict, requirements: str | None = None, subdir: str | None = None) -> dict:
+    """Check out the requested commit for one job, and build or reuse its virtualenv. Raises WorkspaceError."""
+    t0 = time.monotonic()
+    mirror = sync_mirror(home, checkout["repo"])
+    sha = resolve(mirror, checkout)
+    work = work_dir(home, job_id)
+    shutil.rmtree(work, ignore_errors=True)
+    work.parent.mkdir(parents=True, exist_ok=True)
+    with _lock(mirror):  # worktree registration writes the mirror's metadata
+        _git(["worktree", "prune"], cwd=mirror, timeout=30.0)
+        _must(["worktree", "add", "--detach", "--", str(work), sha], cwd=mirror, what="checking out")
+    cwd = work / subdir if subdir else work
+    if not cwd.is_dir():
+        raise WorkspaceError(f"--cwd {subdir!r} does not exist in the checkout at {sha[:10]}")
+    info = {"repo": checkout["repo"], "ref": checkout.get("ref"), "pr": checkout.get("pr"), "sha": sha,
+            "worktree": str(work), "cwd": str(cwd), "venv": None, "venv_built": None, "requirements": None}
+    if requirements:
+        req = (work / requirements).resolve()
+        if work.resolve() not in req.parents:
+            raise WorkspaceError("the requirements file must be inside the checkout")
+        venv, built = ensure_venv(home, req)
+        info.update(venv=str(venv), venv_built=built, requirements=requirements)
+    info["setup_s"] = round(time.monotonic() - t0, 2)
+    return info
+
+
+def job_env(info: dict, env: dict) -> dict:
+    """Environment additions for a prepared workspace: the venv first on PATH, and where the checkout is."""
+    out = dict(env)
+    out["DGXQ_WORKTREE"] = info["worktree"]
+    out["DGXQ_CHECKOUT_SHA"] = info["sha"]
+    if info.get("venv"):
+        out["VIRTUAL_ENV"] = info["venv"]
+        out["PATH"] = f"{info['venv']}/bin:{env.get('PATH') or os.environ.get('PATH', '')}"
+    return out
+
+
+def remove_work(home, job_id: int) -> bool:
+    """Delete a job's worktree and its registration. True when something was removed."""
+    work = work_dir(home, job_id)
+    if not work.exists():
+        return False
+    mirror = None
+    try:
+        gitfile = (work / ".git").read_text().strip()
+        if gitfile.startswith("gitdir:"):
+            mirror = Path(gitfile[7:].strip()).parent.parent
+    except OSError:
+        pass
+    shutil.rmtree(work, ignore_errors=True)
+    if mirror and mirror.is_dir():
+        _git(["worktree", "prune"], cwd=mirror, timeout=30.0)
+    return True
+
+
+def sweep(home, store, now: float | None = None) -> dict:
+    """Delete worktrees of jobs that ended more than DGXQ_WORKTREE_TTL_S ago (default 7 days), worktrees whose job no
+    longer exists, and venvs unused for DGXQ_VENV_TTL_S (default 30 days). A running job's worktree is never touched."""
+    now = time.time() if now is None else now
+    home = Path(home)
+    ttl = _float_env("DGXQ_WORKTREE_TTL_S", 7 * 86400)
+    venv_ttl = _float_env("DGXQ_VENV_TTL_S", 30 * 86400)
+    report = {"worktrees_removed": 0, "venvs_removed": 0}
+    work_root = home / "work"
+    if work_root.is_dir():
+        for path in work_root.iterdir():
+            if not path.name.isdigit():
+                continue
+            job = store.get(int(path.name))
+            if job is not None and job["state"] in ("queued", "running"):
+                continue
+            ended = (job or {}).get("ended_at") or path.stat().st_mtime
+            if now - ended > ttl and remove_work(home, int(path.name)):
+                report["worktrees_removed"] += 1
+    venv_root = home / "venvs"
+    if venv_root.is_dir():
+        for path in venv_root.iterdir():
+            marker = path / ".dgxq-ok"
+            if path.is_dir() and marker.exists() and now - marker.stat().st_mtime > venv_ttl:
+                shutil.rmtree(path, ignore_errors=True)
+                report["venvs_removed"] += 1
+    return report

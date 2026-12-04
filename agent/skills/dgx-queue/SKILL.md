@@ -100,6 +100,7 @@ Flags for `run` and `submit`:
 | `--idem KEY` | a retried submit returns the same job instead of a duplicate |
 | `--lease S`, `--max-wait S` | cancel if nobody heartbeats for S seconds, or if still queued after S seconds |
 | `--notify` | send the webhook when this job ends, whatever the outcome (the daemon needs `DGXQ_WEBHOOK_URL`). Use it on long unattended work |
+| `--checkout REPO@REF`, `--requirements FILE` | run in a clean checkout of that commit instead of whatever is in a directory. REPO is a path or URL the Spark can read, REF a sha, branch or tag; `REPO#12` is pull request 12. `--cwd` is then a path inside the checkout. `--requirements` (a file in the checkout) builds a virtualenv once, shared by every job with the same file, first on `PATH`. The resolved sha is recorded. A failed checkout or install fails the job at once with `tag: setup_failure` and the reason. Use it for anything you will report, so the number names its code |
 | `--resumable`, `--max-attempts N` | requeue at the front if lost to a daemon restart or host reset (default 3 attempts) |
 | `--json` | print the job record as JSON |
 | `--wait` | on `submit`, stream and exit like `run` |
@@ -108,7 +109,7 @@ Provenance is recorded for you on every job (`metrics.provenance` in `dgxq show`
 
 Stage timers: call `dgxq stage load`, `dgxq stage decode` ... at the points you want timed. When the job ends, `dgxq report <id>` shows each stage's time and share, and, for `--timed` and `--bench` jobs, its average and max power, energy, and peak RAM taken from the box. Without the client, append `{"stage": "load", "ts": <epoch seconds>}` as a line to `$DGXQ_STAGE_FILE`. Use stages on every benchmark: "decode took 80% of the run at 150 W" is the finding, not the total.
 
-Inside a job these are set: `DGXQ_JOB_ID`, `DGXQ_RUN_ID`, `DGXQ_LABEL`, `DGXQ_PROJECT`, `DGXQ_JOB_DIR` (write results and artifacts here), `DGXQ_STAGE_FILE`, `DGXQ_ATTEMPT`.
+Inside a job these are set: `DGXQ_WORKTREE` and `DGXQ_CHECKOUT_SHA` (with `--checkout`), `DGXQ_JOB_ID`, `DGXQ_RUN_ID`, `DGXQ_LABEL`, `DGXQ_PROJECT`, `DGXQ_JOB_DIR` (write results and artifacts here), `DGXQ_STAGE_FILE`, `DGXQ_ATTEMPT`.
 
 ## Before you start
 

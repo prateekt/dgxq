@@ -48,8 +48,15 @@ class OldDaemonTest(HttpQueue):
                 self.assertIn("does not support", err)
 
     def test_the_new_commands_check_capabilities_the_daemon_really_advertises(self):
-        for needed in ("notify", "last", "digest", "stages", "history"):
+        for needed in ("notify", "last", "digest", "stages", "history", "checkout"):
             self.assertIn(needed, CAPABILITIES)
+
+    def test_checkout_is_refused_by_an_old_daemon_rather_than_run_in_the_wrong_directory(self):
+        # An old daemon would drop the checkout, and the job would run in no directory at all.
+        code, err, posted = self.run_against_old("submit", "--checkout", "/srv/r@main", "-l", "x", "--", "true")
+        self.assertEqual(code, cli.EX_CONFIG)
+        self.assertIn("does not support", err)
+        self.assertEqual(posted, [], "nothing may be queued")
 
     def test_bench_refusal_explains_the_silent_downgrade(self):
         code, err, posted = self.run_against_old("submit", "--bench", "-l", "x", "--", "true")
@@ -87,7 +94,7 @@ class CurrentDaemonTest(HttpQueue):
     def test_every_capability_the_client_checks_is_one_the_daemon_advertises(self):
         import argparse
         ns = argparse.Namespace(require_input=["/x"], expect_count=1, after=["1"], idem="k", lease=1.0,
-                                max_wait=1.0, resumable=True, stall_timeout=1.0, keep_warm=1.0, notify=True)
+                                max_wait=1.0, resumable=True, stall_timeout=1.0, keep_warm=1.0, notify=True, checkout="r@m")
         for kind in ("bench", "light", "gpu"):
             self.assertLessEqual(set(cli._needs(ns, kind)), set(CAPABILITIES))
 

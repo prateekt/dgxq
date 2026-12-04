@@ -11,6 +11,7 @@ import shutil
 import time
 from pathlib import Path
 
+from . import workspace
 from .store import TERMINAL, Store
 
 DAY_S = 86400.0
@@ -69,6 +70,7 @@ def run(store: Store, home, now: float | None = None) -> dict:
                 shutil.rmtree(path, ignore_errors=True)
                 report["job_dirs_removed"] += 1
 
+    report.update(workspace.sweep(home, store, now))
     report["backup"] = backup_daily(store, home, now)
     pruned = store.prune(row_cutoff)
     report["rows_removed"] = pruned["jobs"]

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import statistics
 import time
+from pathlib import Path
 
 from . import provenance
 from .store import run_seconds
@@ -165,6 +166,13 @@ def render(job: dict) -> str:
         out += ["", f"Most time went to `{slowest['stage']}` ({fmt_s(slowest['duration_s'])}, "
                     f"{100 * slowest.get('share', 0):.0f}% of the run)."]
 
+    ws = metrics.get("workspace")
+    if ws:
+        out += ["", "## Workspace", "",
+                f"- checked out {ws['repo']} " + (f"pull request {ws['pr']}" if ws.get("pr") else f"@ {ws.get('ref')}")
+                + f" as {ws['sha'][:10]} in {ws['setup_s']}s",
+                f"- virtualenv: " + (f"{Path(ws['venv']).name} ({'built now' if ws.get('venv_built') else 'reused'}, "
+                                     f"from {ws['requirements']})" if ws.get("venv") else "none")]
     out += _provenance_lines(s["provenance"])
 
     reaper = metrics.get("reaper") or {}

@@ -16,7 +16,7 @@ from . import fairness
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -59,6 +59,9 @@ JOB_COLUMNS = {
     "lease_s": "REAL NOT NULL DEFAULT 0",
     # version 6: tell the webhook when this job ends, whatever its outcome
     "notify": "INTEGER NOT NULL DEFAULT 0",
+    # version 7: a managed checkout (repo, ref or pr) and the requirements file for its cached virtualenv
+    "checkout": "TEXT",
+    "requirements": "TEXT",
 }
 
 EVENTS_SQL = """
@@ -85,7 +88,7 @@ CREATE TABLE IF NOT EXISTS kv (
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, priority, id);
 """
 
-JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress")
+JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress", "checkout")
 
 
 def run_seconds(job) -> float | None:
@@ -209,7 +212,7 @@ class Store:
         job = dict(row)
         for field in JSON_FIELDS:
             value = job.get(field)
-            default = {} if field in ("env", "metrics", "snapshot", "progress") else []
+            default = {} if field in ("env", "metrics", "snapshot", "progress", "checkout") else []
             job[field] = json.loads(value) if value else default
         job["timed"] = bool(job["timed"])
         job["cancel_requested"] = bool(job["cancel_requested"])

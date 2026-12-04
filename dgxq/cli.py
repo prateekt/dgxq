@@ -139,6 +139,11 @@ def describe(job: dict) -> str:
 # -- commands ----------------------------------------------------------
 
 
+def workspace_project(checkout: dict) -> str:
+    from . import workspace
+    return workspace.default_project(checkout)
+
+
 def default_owner() -> str:
     return os.environ.get("DGXQ_OWNER") or f"{getpass.getuser()}@{socket.gethostname()}"
 
@@ -177,6 +182,8 @@ def _needs(args, kind: str) -> dict:
         needs["keepwarm"] = "--keep-warm"
     if args.notify:
         needs["notify"] = "--notify"
+    if args.checkout:
+        needs["checkout"] = "--checkout"
     return needs
 
 
@@ -223,7 +230,23 @@ def cmd_submit(args, wait: bool = False) -> int:
     kind = "bench" if args.bench else "light" if args.no_gpu else "gpu"
     require_capabilities(_needs(args, kind))
     local = is_local(base_url())
-    cwd = args.cwd or (os.getcwd() if local else None)
+    checkout = None
+    if args.requirements and not args.checkout:
+        die("--requirements names a file inside a --checkout")
+    if args.checkout:
+        from . import workspace
+        try:
+            checkout = workspace.parse_spec(args.checkout)
+            workspace.check_subdir(args.cwd)
+        except ValueError as exc:
+            die(str(exc))
+        # A relative path on this machine means nothing to a daemon that may run elsewhere, but when the daemon is
+        # here it is the same machine, so make it absolute.
+        here = os.path.expanduser(checkout["repo"])
+        if local and "://" not in here and ":" not in here and os.path.isdir(here):
+            checkout["repo"] = os.path.abspath(here)
+    # With a checkout, the job runs inside it: --cwd is a path within, never this machine's directory.
+    cwd = args.cwd if checkout else (args.cwd or (os.getcwd() if local else None))
     env = {}
     if local:
         env.update({k: os.environ[k] for k in FORWARD_ENV if k in os.environ})
@@ -246,7 +269,10 @@ def cmd_submit(args, wait: bool = False) -> int:
         "env": env,
         "label": args.label or (command[2].split()[0] if command[:2] == ["bash", "-lc"] and command[2].split()
                                 else os.path.basename(command[0])),
-        "project": args.project or os.environ.get("DGXQ_PROJECT") or (default_project(cwd) if cwd else None),
+        "project": args.project or os.environ.get("DGXQ_PROJECT") or (
+            workspace_project(checkout) if checkout else (default_project(cwd) if cwd else None)),
+        "checkout": checkout,
+        "requirements": args.requirements,
         "owner": args.owner or default_owner(),
         "priority": args.priority,
         "timeout": args.timeout,
@@ -840,6 +866,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--keep-warm", type=float, dest="keep_warm", metavar="SECONDS",
                        help="leave --model resident this long after the job ends, so the next job on it "
                             "does not reload it (default: unload at once)")
+        p.add_argument("--checkout", metavar="REPO@REF|REPO#PR",
+                       help="run in a clean checkout of this commit (a path or URL the Spark can read; REF is a sha, "
+                            "branch or tag; REPO#12 is pull request 12). --cwd becomes a path inside it")
+        p.add_argument("--requirements", metavar="FILE",
+                       help="with --checkout: a requirements file inside it; its virtualenv is built once and reused")
         p.add_argument("--notify", action="store_true",
                        help="send the webhook (DGXQ_WEBHOOK_URL on the daemon) when this job ends, "
                             "whether it succeeded, failed or was lost")

@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import CAPABILITIES, __version__, docker, ollama, sysinfo
+from . import CAPABILITIES, __version__, docker, ollama, sysinfo, workspace
 
 MAX_DIFF_BYTES = 50 * 1024 * 1024
 HOST_TTL_S = 60.0
@@ -25,7 +25,8 @@ _host_cache: dict = {}
 
 def _git(cwd, *args, timeout=5.0):
     try:
-        out = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, timeout=timeout)
+        out = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, timeout=timeout,
+                             env=workspace.clean_env())
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout if out.returncode == 0 else None

@@ -22,7 +22,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import ergonomics, notify, provenance, stages
+from . import ergonomics, notify, provenance, stages, workspace
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -443,6 +443,10 @@ class Worker(threading.Thread):
             parts.append(f"{url} " + ("unreachable" if names is None else (", ".join(names) or "none")))
         return "; ".join(parts) or "no Ollama endpoints"
 
+    @property
+    def home(self) -> Path:
+        return self.log_dir.parent
+
     def job_dir(self, job_id: int) -> Path:
         return self.log_dir.parent / "jobs" / str(job_id)
 
@@ -466,6 +470,11 @@ class Worker(threading.Thread):
         job_dir = self.job_dir(job_id)
         job_dir.mkdir(parents=True, exist_ok=True)
         self.store.update(job_id, job_dir=str(job_dir))
+        ws = None
+        if job.get("checkout"):
+            ws, job = self._setup_workspace(job, phases)
+            if ws is None:
+                return
         snap = reaper.snapshot(self.store, job.get("ollama_url"))
         self.store.update(job_id, snapshot=snap)
         loaded = {}
@@ -473,6 +482,8 @@ class Worker(threading.Thread):
             loaded[url] = ollama.is_loaded(url, job["model"]) if job["model"] else None
         run_id = f"{job_id}-{uuid.uuid4().hex[:12]}"  # unique per execution; children inherit it
         metrics = {"phases": phases, "loaded_at_start": loaded, "run_id": run_id}
+        if ws is not None:
+            metrics["workspace"] = ws
         notes = self.clean_notes.pop(job_id, None)
         if notes:
             metrics["clean_slate"] = notes
@@ -482,6 +493,8 @@ class Worker(threading.Thread):
 
         env = os.environ.copy()
         env.update(job["env"])
+        if ws is not None:
+            env = workspace.job_env(ws, env)
         env["DGXQ_JOB_ID"] = str(job_id)
         env["DGXQ_RUN_ID"] = run_id
         env["DGXQ_LABEL"] = job["label"] or ""
@@ -600,6 +613,28 @@ class Worker(threading.Thread):
         self.store.finish(job_id, state, exit_code, reason,
                           reason_tail=tail(log_path) if state != "done" else None, ended_at=ended_at)
         log(f"job {job_id} {state} exit={exit_code} {reason or ''}".rstrip())
+
+    def _setup_workspace(self, job, phases):
+        """Check out the requested commit and build or reuse its virtualenv, before the job's snapshot and any
+        measurement. Returns (workspace info, job with its cwd inside the checkout), or (None, job) after finishing
+        a job that could not be set up."""
+        job_id = job["id"]
+        try:
+            ws = workspace.prepare(self.home, job_id, job["checkout"], job.get("requirements"), job.get("cwd"))
+        except workspace.WorkspaceError as exc:
+            workspace.remove_work(self.home, job_id)
+            reason = f"workspace: {exc}"
+            self.store.update(job_id, tag="setup_failure")
+            self.store.finish(job_id, "failed", None, reason, reason_tail=str(exc)[-2000:],
+                              ended_at=self.store.clock())
+            self.store.add_event("warn", "workspace_failed", f"job {job_id}: {reason}"[:300], {"job": job_id})
+            log(f"job {job_id} {reason}")
+            return None, job
+        phases["setup_s"] = ws["setup_s"]
+        if self.store.is_cancel_requested(job_id):
+            self.store.finish(job_id, "cancelled", None, "cancelled by request", ended_at=self.store.clock())
+            return None, job
+        return ws, {**job, "cwd": ws["cwd"]}
 
     def _record_provenance(self, job, inputs) -> None:
         """What this result is made from. Never blocks a job: a part that cannot be read is simply absent."""

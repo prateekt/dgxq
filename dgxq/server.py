@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import CAPABILITIES, __version__
 from .store import TERMINAL, Store
-from . import auth, durable, ergonomics, notify, ollama, reaper, sdnotify, webhook
+from . import auth, durable, ergonomics, notify, ollama, reaper, sdnotify, webhook, workspace
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -137,6 +137,23 @@ def validate_submission(body: dict) -> dict:
     if keep is not None and (isinstance(keep, bool) or not isinstance(keep, (int, float)) or not 0 <= keep <= 86400):
         raise ValueError("keep_warm must be between 0 and 86400 seconds")
     clean["keep_warm"] = float(keep or 0)
+    checkout = body.get("checkout")
+    requirements = body.get("requirements")
+    if checkout is not None:
+        if not isinstance(checkout, dict):
+            raise ValueError("checkout must be an object with repo and ref or pr")
+        checkout = {"repo": checkout.get("repo"), "ref": checkout.get("ref"), "pr": checkout.get("pr")}
+        workspace.validate(checkout)
+        workspace.check_subdir(cwd)
+    if requirements is not None:
+        if checkout is None:
+            raise ValueError("requirements needs a checkout: it names a file inside it")
+        if not isinstance(requirements, str) or not requirements or Path(requirements).is_absolute() \
+                or ".." in Path(requirements).parts:
+            raise ValueError("requirements must be a relative path inside the checkout")
+    if checkout is not None:
+        clean["checkout"] = checkout
+    clean["requirements"] = requirements
     want_notify = body.get("notify", False)
     if not isinstance(want_notify, bool):
         raise ValueError("notify must be true or false")
