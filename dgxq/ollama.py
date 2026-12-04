@@ -95,6 +95,18 @@ def version(url) -> str | None:
     return None if data is None else data.get("version")
 
 
+def describe(url, model) -> dict | None:
+    """Digest, size and family of an installed model, or None when it is not installed or the endpoint is down."""
+    data = _call(url, "/api/tags", timeout=10.0)
+    for item in (data or {}).get("models", []):
+        if _same(item.get("name", ""), model):
+            details = item.get("details") or {}
+            return {"digest": item.get("digest"), "size_bytes": int(item.get("size") or 0),
+                    "family": details.get("family"), "parameters": details.get("parameter_size"),
+                    "quantization": details.get("quantization_level")}
+    return None
+
+
 def model_size(url, model) -> int | None:
     names = available(url)
     if names is None:

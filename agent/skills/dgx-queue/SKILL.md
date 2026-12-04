@@ -94,7 +94,7 @@ Flags for `run` and `submit`:
 | `--bench`, `--no-gpu` | the class, above |
 | `--bench-wait S` | bench only: how long to wait for a quiet box (default 600) |
 | `--allow-noisy` | bench only: run on a noisy box. The result is always `valid: false`. Never use it for a number you will report. It still waits the full `--bench-wait` for quiet first, so pair it with `--bench-wait 0` (or a few seconds) when the offender is permanent, such as another compose stack |
-| `--require-input PATH[:SHA256]` | refuse the job unless the file exists (and matches the hash). Repeatable |
+| `--require-input PATH[:SHA256]` | refuse the job (any lane) unless the file exists and matches the hash. The hash is recorded in the job's provenance. Repeatable |
 | `--expect-count N` | bench only: `result.json` in `$DGXQ_JOB_DIR` must report N items, or the bench is invalid |
 | `--after ID[,ID]` | start only after these jobs finish successfully. It is cancelled if one fails |
 | `--idem KEY` | a retried submit returns the same job instead of a duplicate |
@@ -103,6 +103,8 @@ Flags for `run` and `submit`:
 | `--resumable`, `--max-attempts N` | requeue at the front if lost to a daemon restart or host reset (default 3 attempts) |
 | `--json` | print the job record as JSON |
 | `--wait` | on `submit`, stream and exit like `run` |
+
+Provenance is recorded for you on every job (`metrics.provenance` in `dgxq show`, and a section in `dgxq report`): git sha, branch and dirty flag with a hash of uncommitted changes, GPU driver, CUDA, kernel and Ollama versions, the model's digest, input hashes, and the images of running containers. Environment variable names are kept, never values. Run benchmarks from a clean commit: a dirty run's sha does not identify its code, and `dgxq compare` says so. It also warns when two jobs differ in code, model digest, driver or data.
 
 Stage timers: call `dgxq stage load`, `dgxq stage decode` ... at the points you want timed. When the job ends, `dgxq report <id>` shows each stage's time and share, and, for `--timed` and `--bench` jobs, its average and max power, energy, and peak RAM taken from the box. Without the client, append `{"stage": "load", "ts": <epoch seconds>}` as a line to `$DGXQ_STAGE_FILE`. Use stages on every benchmark: "decode took 80% of the run at 150 W" is the finding, not the total.
 

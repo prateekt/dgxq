@@ -22,6 +22,7 @@ class FakeOllama:
     def __init__(self, available=None):
         self.available = dict(available or {"qwen3.5:122b": 80 * 2**30, "small:1b": 2**30})
         self.resident = {}
+        self.digests = {}  # model name -> digest, to simulate a model changing under the same name
         self.down = False
         self.refuse_unload = False
         self.load_delay = 0.0
@@ -50,7 +51,9 @@ class FakeOllama:
                     return self._send(200, {"version": "0.0-fake"})
                 if self.path == "/api/tags":
                     return self._send(200, {"models": [
-                        {"name": n, "size": s} for n, s in fake.available.items()]})
+                        {"name": n, "size": s, "digest": fake.digests.get(n, "sha256:" + n.encode().hex().ljust(64, "0")),
+                         "details": {"family": "fake", "parameter_size": "1B", "quantization_level": "Q4_K_M"}}
+                        for n, s in fake.available.items()]})
                 if self.path == "/api/ps":
                     with fake.lock:
                         return self._send(200, {"models": [

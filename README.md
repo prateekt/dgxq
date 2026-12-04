@@ -39,6 +39,10 @@ dgxq pins
 
 `doctor`, `events`, `pins`, `status`, `last` and `digest` take `--json`. `show` always prints JSON.
 
+### Provenance
+
+Every job records what it was produced from in `metrics.provenance` before it starts: the git state of its `--cwd` (sha, branch, a dirty flag, and a hash of the uncommitted diff, so two dirty runs on one commit can still be told apart), host facts (GPU, driver, CUDA, kernel, Ollama version, Python, dgxq version), the digest of the `--model` as Ollama reports it (a model re-pulled under the same name gets a new digest), the sha256 of every `--require-input`, and the images of the containers running at the time. Environment variable names are recorded and values never are. `--require-input` is enforced on every lane: a missing file or a hash mismatch refuses the job. `dgxq report` prints the section, and `dgxq compare` warns when code, model digest, driver, or input data differ between two jobs, or when either ran with uncommitted changes.
+
 ### Stage timers, reports and comparisons
 
 A job marks where it is with `dgxq stage load`, `dgxq stage decode`, and so on (or appends `{"stage": ..., "ts": ...}` lines to `$DGXQ_STAGE_FILE`, which every job has). Each stage runs from its mark to the next one, and the last to the job's end. When the job finishes, `metrics.stages` has one row per stage: time and share of the run, and, for `--timed` and `--bench` jobs, average and max power, energy, and the most RAM taken from the box (how far available memory fell below what it was when the job started). A stage with no sample in its window reports no power rather than a guess.

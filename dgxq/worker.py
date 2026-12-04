@@ -22,11 +22,11 @@ import time
 import uuid
 from pathlib import Path
 
-from . import ergonomics, notify, stages
+from . import ergonomics, notify, provenance, stages
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
-from .bench import BenchRun, is_ollama
+from .bench import BenchRun, check_inputs, is_ollama
 from .store import Store
 
 TERM_GRACE_S = 10.0
@@ -161,6 +161,7 @@ class Worker(threading.Thread):
         self.stopping = threading.Event()
         self.last_tick = time.monotonic()
         self._notify_at = 0.0
+        self.input_details: dict = {}  # job id -> checked inputs, from admission to the start of the run
         self.quarantined = False
         self.thermal = ThermalGuard(store, self.log_dir.parent / "telemetry" / "thermal.jsonl")
         self.boot = BootGuard(store)
@@ -401,6 +402,11 @@ class Worker(threading.Thread):
             fit = self._fit_check(job)
             if fit:
                 return False, fit
+        if job["require_inputs"] and job["kind"] != "bench":  # a bench checks its own, as part of its preflight
+            ok, why, details = check_inputs(job["require_inputs"])
+            if not ok:
+                return False, why
+            self.input_details[job["id"]] = details
         if job["check_only"]:
             cwd = job["cwd"]
             if cwd and not Path(cwd).is_dir():
@@ -449,6 +455,7 @@ class Worker(threading.Thread):
         t0 = time.monotonic()
         ok, reason = self.admit(job)
         phases["admission_s"] = round(time.monotonic() - t0, 3)
+        inputs = self.input_details.pop(job_id, [])
         if not ok:
             self.clean_notes.pop(job_id, None)
             self.store.finish(job_id, "failed", None, reason, ended_at=self.store.clock())
@@ -494,6 +501,8 @@ class Worker(threading.Thread):
         bench = None
         ended_at = None
         run_s = 0.0
+        if job["kind"] != "bench":
+            self._record_provenance(job, inputs)  # before power sampling starts, so it is not in the numbers
         if job["kind"] == "bench":
             bench = BenchRun(self.store, job, job_dir, lambda: self._stop_wanted(job_id))
             bench.start()
@@ -507,6 +516,8 @@ class Worker(threading.Thread):
                 state = "cancelled" if self.store.is_cancel_requested(job_id) else "failed"
                 reason = pre_reason
                 ended_at = self.store.clock()
+            else:
+                self._record_provenance(job, bench.report.get("inputs") or [])
         elif job["timed"]:
             run_info["power_limit_query"] = power.power_limit_probe()
             run_info["power_cap_changed_by_dgxq"] = False
@@ -589,6 +600,13 @@ class Worker(threading.Thread):
         self.store.finish(job_id, state, exit_code, reason,
                           reason_tail=tail(log_path) if state != "done" else None, ended_at=ended_at)
         log(f"job {job_id} {state} exit={exit_code} {reason or ''}".rstrip())
+
+    def _record_provenance(self, job, inputs) -> None:
+        """What this result is made from. Never blocks a job: a part that cannot be read is simply absent."""
+        try:
+            self.store.merge_metrics(job["id"], provenance=provenance.collect(job, inputs))
+        except Exception as exc:
+            log(f"job {job['id']}: provenance failed: {exc!r}")
 
     def _add_stages(self, job, snap, ended_at, run_info, bench) -> None:
         """Turn the job's stage marks into per-stage time, power and RAM. Absent marks mean no stages, and a failure

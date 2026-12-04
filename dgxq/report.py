@@ -7,6 +7,7 @@ from __future__ import annotations
 import statistics
 import time
 
+from . import provenance
 from .store import run_seconds
 
 
@@ -66,6 +67,7 @@ def summary(job: dict) -> dict:
         "bench_valid": None if bench is None else bool(bench.get("valid")),
         "invalid_reasons": [] if bench is None else list(bench.get("invalid_reasons") or []),
         "stages": stages,
+        "provenance": metrics.get("provenance"),
         "ended_at": job.get("ended_at"),
     }
 
@@ -79,6 +81,39 @@ def _stage_table(stages: list[dict]) -> list[str]:
             wh=_num(s.get("energy_wh"), digits=3),
             ram=fmt_mb(s.get("peak_ram_mb"))))
     return rows
+
+
+def _provenance_lines(p) -> list[str]:
+    if not p:
+        return []
+    out = ["", "## Provenance", ""]
+    git = p.get("git")
+    if git:
+        line = f"- code: {git.get('branch') or '?'} @ {(git.get('sha') or '?')[:10]}"
+        if git.get("dirty"):
+            line += f" **DIRTY** ({len(git.get('dirty_files') or [])} changed files"
+            line += f", diff {git['diff_sha256'][:10]})" if git.get("diff_sha256") else ")"
+        out.append(line)
+    else:
+        out.append("- code: not in a git repository")
+    host = p.get("host") or {}
+    if host:
+        out.append(f"- host: {host.get('hostname')}, {host.get('gpu') or 'GPU ?'}, driver {host.get('driver') or '?'}, "
+                   f"CUDA {host.get('cuda') or '?'}, kernel {host.get('kernel') or '?'}")
+        versions = ", ".join(f"{v}" for v in (host.get("ollama") or {}).values() if v)
+        if versions:
+            out.append(f"- Ollama: {versions}")
+    model = p.get("model")
+    if model:
+        digest = (model.get("digest") or "unknown")[:12]
+        extra = ", ".join(str(model[k]) for k in ("parameters", "quantization") if model.get(k))
+        out.append(f"- model: {model['name']} digest {digest}" + (f" ({extra})" if extra else ""))
+    for item in p.get("inputs") or []:
+        out.append(f"- input: {item['path']} sha256 {(item.get('sha256') or '?')[:12]}")
+    if p.get("images"):
+        out.append(f"- {len(p['images'])} containers were running: "
+                   + ", ".join(sorted({i['image'] for i in p['images']}))[:300])
+    return out
 
 
 def render(job: dict) -> str:
@@ -129,6 +164,8 @@ def render(job: dict) -> str:
         slowest = max(s["stages"], key=lambda r: r["duration_s"])
         out += ["", f"Most time went to `{slowest['stage']}` ({fmt_s(slowest['duration_s'])}, "
                     f"{100 * slowest.get('share', 0):.0f}% of the run)."]
+
+    out += _provenance_lines(s["provenance"])
 
     reaper = metrics.get("reaper") or {}
     notes = []
@@ -212,6 +249,7 @@ def compare(a: dict, b: dict) -> dict:
             cautions.append(f"job {tag} (#{s['id']}) was sampled on a shared box, not a strict benchmark")
     if sa["model"] != sb["model"]:
         cautions.append(f"different models: {sa['model'] or '-'} vs {sb['model'] or '-'}")
+    cautions.extend(provenance.differences(sa["provenance"], sb["provenance"]))
     return {"a": sa, "b": sb, "rows": rows, "stages": stage_rows, "cautions": cautions}
 
 

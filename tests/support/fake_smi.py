@@ -62,7 +62,8 @@ def main(argv):
     if "power.draw" in joined:
         print(f"{state.get('power_w', 30.0)}, {state.get('util', 80)}")
         return 0
-    print("")
+    print("+-----------------------------------------------------------------------------------------+\n"
+          "| NVIDIA-SMI 580.126.09             Driver Version: 580.126.09     CUDA Version: 13.0     |")
     return 0
 
 
