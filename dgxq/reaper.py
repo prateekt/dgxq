@@ -317,12 +317,28 @@ class Janitor(threading.Thread):
         while not self.stopping.is_set():
             try:
                 self.sweep()
+                self.sweep_stacks()
                 self.housekeep()
                 self.last_error = None
             except Exception as exc:  # the janitor must never die quietly
                 self.last_error = repr(exc)
                 self.store.add_event("alert", "janitor_error", f"janitor sweep failed: {exc!r}")
             self.stopping.wait(self.interval)
+
+    def sweep_stacks(self) -> list:
+        """Take down stacks dgxq started that no job needs any more (a cancelled queue entry, a daemon that died)."""
+        if self.home is None or any(j["kind"] == "bench" for j in self.store.running()):
+            return []
+        from . import stacks
+        gone = stacks.sweep_orphans(self.home, self.store)
+        for item in gone:
+            if item["action"] == "stopped":
+                self.store.add_event("info", "stack_stopped", f"stack {item['project']} stopped: nothing needed it",
+                                     item)
+            elif item["action"] == "failed":
+                self.store.add_event("warn", "stack_teardown_failed",
+                                     f"stack {item['project']}: {item.get('why')}"[:300], item)
+        return gone
 
     def housekeep(self, force=False) -> dict | None:
         """Retention, at most once per housekeeping interval. Only when a home directory is known."""

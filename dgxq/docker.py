@@ -23,6 +23,17 @@ def _run(args, timeout=30.0):
         return None, ""
 
 
+def _run_full(args, timeout=30.0):
+    """(returncode, stdout, stderr), or (None, "", reason) when docker is missing or hangs."""
+    try:
+        out = subprocess.run([exe(), *args], capture_output=True, text=True, timeout=timeout)
+        return out.returncode, out.stdout, out.stderr
+    except subprocess.TimeoutExpired:
+        return None, "", f"docker {args[0]} timed out after {timeout:.0f}s"
+    except OSError as exc:
+        return None, "", f"cannot run docker: {exc}"
+
+
 def available() -> bool:
     rc, _ = _run(["version"], timeout=10.0)
     return rc == 0
@@ -91,6 +102,11 @@ def compose(project, compose_file, action, extra=(), timeout=900.0):
     """Run `docker compose -p PROJECT -f FILE ACTION`. Returns (returncode, stdout)."""
     args = ["compose", "-p", project, "-f", compose_file, action, *extra]
     return _run(args, timeout=timeout)
+
+
+def compose_full(project, compose_file, action, extra=(), timeout=900.0):
+    """Like compose(), with stderr, so a failure can say why."""
+    return _run_full(["compose", "-p", project, "-f", compose_file, action, *extra], timeout=timeout)
 
 
 def compose_rows(project, compose_file):

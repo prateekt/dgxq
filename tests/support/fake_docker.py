@@ -2,7 +2,8 @@
 
 State: {"containers": [{"id", "name", "image", "created" (RFC3339), "running" (bool),
         "ip", "labels": {}, "health": "healthy"|"unhealthy"|"none"}],
-        "compose": {"<project>": {"up": bool}}, "fail": "none"|"hang"}
+        "compose": {"<project>": {"up": bool}}, "fail": "none"|"hang", "fail_up": bool,
+        "calls": [[action, project], ...]  (compose up/down/stop, in order)}
 
 Commands dgxq uses:
   ps -q | ps -aq | ps -q --filter ... (filters ignored)
@@ -76,6 +77,12 @@ def main(argv):
         action = [a for a in argv if a in ("up", "stop", "down", "ps")]
         action = action[0] if action else ""
         proj = state.setdefault("compose", {}).setdefault(project, {"up": False})
+        if action in ("up", "down", "stop"):
+            state.setdefault("calls", []).append([action, project])
+        if action == "up" and state.get("fail_up"):
+            save(state)
+            print("pull access denied for nothing/real-image", file=sys.stderr)
+            return 1
         if action == "up":
             proj["up"] = True
             for c in state["containers"]:

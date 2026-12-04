@@ -48,7 +48,7 @@ class OldDaemonTest(HttpQueue):
                 self.assertIn("does not support", err)
 
     def test_the_new_commands_check_capabilities_the_daemon_really_advertises(self):
-        for needed in ("notify", "last", "digest", "stages", "history", "checkout"):
+        for needed in ("notify", "last", "digest", "stages", "history", "checkout", "stack"):
             self.assertIn(needed, CAPABILITIES)
 
     def test_checkout_is_refused_by_an_old_daemon_rather_than_run_in_the_wrong_directory(self):
@@ -57,6 +57,13 @@ class OldDaemonTest(HttpQueue):
         self.assertEqual(code, cli.EX_CONFIG)
         self.assertIn("does not support", err)
         self.assertEqual(posted, [], "nothing may be queued")
+
+    def test_needs_stack_is_refused_by_an_old_daemon_rather_than_run_without_its_stack(self):
+        code, err, posted = self.run_against_old("submit", "--needs-stack", "c.yaml", "--stack-project", "p",
+                                                 "-l", "x", "--", "true")
+        self.assertEqual(code, cli.EX_CONFIG)
+        self.assertIn("does not support", err)
+        self.assertEqual(posted, [])
 
     def test_bench_refusal_explains_the_silent_downgrade(self):
         code, err, posted = self.run_against_old("submit", "--bench", "-l", "x", "--", "true")
@@ -94,7 +101,7 @@ class CurrentDaemonTest(HttpQueue):
     def test_every_capability_the_client_checks_is_one_the_daemon_advertises(self):
         import argparse
         ns = argparse.Namespace(require_input=["/x"], expect_count=1, after=["1"], idem="k", lease=1.0,
-                                max_wait=1.0, resumable=True, stall_timeout=1.0, keep_warm=1.0, notify=True, checkout="r@m")
+                                max_wait=1.0, resumable=True, stall_timeout=1.0, keep_warm=1.0, notify=True, checkout="r@m", needs_stack="c.yaml")
         for kind in ("bench", "light", "gpu"):
             self.assertLessEqual(set(cli._needs(ns, kind)), set(CAPABILITIES))
 

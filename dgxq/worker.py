@@ -22,7 +22,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import ergonomics, notify, provenance, stages, workspace
+from . import ergonomics, notify, provenance, stacks, stages, workspace
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -475,6 +475,11 @@ class Worker(threading.Thread):
             ws, job = self._setup_workspace(job, phases)
             if ws is None:
                 return
+        stack = None
+        if job.get("stack"):
+            stack = self._acquire_stack(job, ws, phases)
+            if stack is None:
+                return  # the job is finished; its worktree stays for inspection until the sweep
         snap = reaper.snapshot(self.store, job.get("ollama_url"))
         self.store.update(job_id, snapshot=snap)
         loaded = {}
@@ -484,6 +489,8 @@ class Worker(threading.Thread):
         metrics = {"phases": phases, "loaded_at_start": loaded, "run_id": run_id}
         if ws is not None:
             metrics["workspace"] = ws
+        if stack is not None:
+            metrics["stack"] = stack
         notes = self.clean_notes.pop(job_id, None)
         if notes:
             metrics["clean_slate"] = notes
@@ -606,6 +613,8 @@ class Worker(threading.Thread):
             run_info["power"] = bench.power_view()
             log(f"job {job_id} bench valid={report['valid']}"
                 + ("" if report["valid"] else f": {'; '.join(report['invalid_reasons'])}"))
+        if job.get("stack"):
+            actions["stack"] = self._release_stack(job)
         self.store.merge_metrics(job_id, reaper=actions, phases=phases, **run_info)
 
         if state == "failed" and exit_code not in (None, 0) and run_s < _env_float("DGXQ_SETUP_FAIL_S", 3):
@@ -613,6 +622,30 @@ class Worker(threading.Thread):
         self.store.finish(job_id, state, exit_code, reason,
                           reason_tail=tail(log_path) if state != "done" else None, ended_at=ended_at)
         log(f"job {job_id} {state} exit={exit_code} {reason or ''}".rstrip())
+
+    def _acquire_stack(self, job, ws, phases):
+        """Bring up the compose stack the job asked for, before its snapshot, so its containers are part of the
+        baseline and the reaper never mistakes them for the job's own. Returns what was done, or None after failing
+        the job."""
+        job_id = job["id"]
+        base = Path(ws["cwd"]) if ws else (Path(job["cwd"]) if job.get("cwd") else None)
+        try:
+            info = stacks.acquire(self.home, self.store, job_id, job["stack"], base)
+        except stacks.StackError as exc:
+            reason = f"stack: {exc}"
+            stacks.release(self.home, self.store, job["stack"]["project"], exclude_job=job_id)
+            self.store.update(job_id, tag="setup_failure")
+            self.store.finish(job_id, "failed", None, reason, reason_tail=str(exc)[-2000:],
+                              ended_at=self.store.clock())
+            self.store.add_event("warn", "stack_failed", f"job {job_id}: {reason}"[:300], {"job": job_id})
+            log(f"job {job_id} {reason}")
+            return None
+        phases["stack_s"] = info["up_s"]
+        if self.store.is_cancel_requested(job_id):
+            stacks.release(self.home, self.store, info["project"], exclude_job=job_id)
+            self.store.finish(job_id, "cancelled", None, "cancelled by request", ended_at=self.store.clock())
+            return None
+        return info
 
     def _setup_workspace(self, job, phases):
         """Check out the requested commit and build or reuse its virtualenv, before the job's snapshot and any
@@ -635,6 +668,17 @@ class Worker(threading.Thread):
             self.store.finish(job_id, "cancelled", None, "cancelled by request", ended_at=self.store.clock())
             return None, job
         return ws, {**job, "cwd": ws["cwd"]}
+
+    def _release_stack(self, job) -> dict:
+        project = job["stack"]["project"]
+        try:
+            result = stacks.release(self.home, self.store, project, exclude_job=job["id"])
+        except Exception as exc:  # a stuck docker must not stop the job from being recorded as finished
+            result = {"project": project, "action": "failed", "why": repr(exc)}
+        if result["action"] == "failed":
+            self.store.add_event("warn", "stack_teardown_failed", f"stack {project}: {result['why']}"[:300],
+                                 {"job": job["id"]})
+        return result
 
     def _record_provenance(self, job, inputs) -> None:
         """What this result is made from. Never blocks a job: a part that cannot be read is simply absent."""

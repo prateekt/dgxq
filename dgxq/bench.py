@@ -89,12 +89,13 @@ def check_inputs(specs) -> tuple[bool, str | None, list]:
     return True, None, details
 
 
-def other_stacks() -> list[str]:
+def other_stacks(allow=()) -> list[str]:
     """Running containers that belong to another stack. An Ollama container is the model host, not a stack.
 
     Compose projects named in DGXQ_BENCH_ALLOW_PROJECTS (comma separated) are the stack under test and allowed.
     """
     allowed = {p.strip() for p in os.environ.get("DGXQ_BENCH_ALLOW_PROJECTS", "").split(",") if p.strip()}
+    allowed.update(allow)
     try:
         rows = docker.inspect(docker.running_ids() or [])
     except Exception:  # listing is a check; an unreadable docker reports nothing rather than failing a bench
@@ -123,7 +124,7 @@ def other_stacks() -> list[str]:
     return found
 
 
-def quiet_check(own_pgid=None, max_load=None) -> list[str]:
+def quiet_check(own_pgid=None, max_load=None, allow_projects=()) -> list[str]:
     """Reasons the box is not quiet. An empty list means quiet."""
     limit = _env_float("DGXQ_BENCH_MAX_LOAD", MAX_LOAD_PER_CPU) if max_load is None else max_load
     offenders = []
@@ -138,7 +139,7 @@ def quiet_check(own_pgid=None, max_load=None) -> list[str]:
     load = sysinfo.load_per_cpu()
     if load is not None and load > limit:
         offenders.append(f"CPU load {load:.2f} per core above {limit:.2f}")
-    offenders.extend(other_stacks())
+    offenders.extend(other_stacks(allow_projects))
     return offenders
 
 
@@ -372,10 +373,12 @@ class BenchRun:
         if wait_s is None:
             wait_s = _env_float("DGXQ_BENCH_WAIT_S", 600)
         deadline = time.monotonic() + float(wait_s)
-        offenders = quiet_check()
+        own = [(self.job.get("stack") or {}).get("project")]  # the stack this bench asked for is the system under test
+        allow = [p for p in own if p]
+        offenders = quiet_check(allow_projects=allow)
         while offenders and time.monotonic() < deadline and not self.should_stop():
             time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
-            offenders = quiet_check()
+            offenders = quiet_check(allow_projects=allow)
         self.quiet_offenders = offenders
         self.report["quiet"] = {"quiet": not offenders, "offenders": offenders, "waited_s": round(
             float(wait_s) - max(0.0, deadline - time.monotonic()), 2)}

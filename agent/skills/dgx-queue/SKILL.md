@@ -73,6 +73,7 @@ Check the box:
 | `dgxq report <id> [--json]` | a finished job as markdown: time, power, energy, per-stage table, benchmark validity, cleanup, last output |
 | `dgxq compare <a> <b> [--json]` | two jobs side by side with deltas (B minus A), per-stage change, and a warning when the comparison is not fair (invalid bench, different model) |
 | `dgxq history <label> [-n N] [--json]` | every run of one label with the latest against the median of the earlier runs |
+| `dgxq stacks [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
 | `dgxq pins` / `pin <model>` / `unpin <model>` | keep a model resident for a long session; remove your own pin when done |
 
 Flags for `run` and `submit`:
@@ -101,6 +102,7 @@ Flags for `run` and `submit`:
 | `--lease S`, `--max-wait S` | cancel if nobody heartbeats for S seconds, or if still queued after S seconds |
 | `--notify` | send the webhook when this job ends, whatever the outcome (the daemon needs `DGXQ_WEBHOOK_URL`). Use it on long unattended work |
 | `--checkout REPO@REF`, `--requirements FILE` | run in a clean checkout of that commit instead of whatever is in a directory. REPO is a path or URL the Spark can read, REF a sha, branch or tag; `REPO#12` is pull request 12. `--cwd` is then a path inside the checkout. `--requirements` (a file in the checkout) builds a virtualenv once, shared by every job with the same file, first on `PATH`. The resolved sha is recorded. A failed checkout or install fails the job at once with `tag: setup_failure` and the reason. Use it for anything you will report, so the number names its code |
+| `--needs-stack COMPOSE_FILE`, `--stack-project NAME`, `--stack-wait S` | the job needs this compose stack up. dgxq runs `docker compose up -d --wait` first (waiting up to S seconds, default 300), runs your job, and takes the stack down afterward only if dgxq started it and no other queued or running job needs it. A stack that was already running is used and never stopped. With `--checkout` the file is a path inside it. A bench is not made noisy by its own stack. A stack that will not start fails the job at once with `tag: setup_failure`. Do not run `docker compose up` yourself for a job; `dgxq stacks` lists what dgxq started and who needs it |
 | `--resumable`, `--max-attempts N` | requeue at the front if lost to a daemon restart or host reset (default 3 attempts) |
 | `--json` | print the job record as JSON |
 | `--wait` | on `submit`, stream and exit like `run` |

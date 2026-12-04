@@ -16,7 +16,7 @@ from . import fairness
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -62,6 +62,8 @@ JOB_COLUMNS = {
     # version 7: a managed checkout (repo, ref or pr) and the requirements file for its cached virtualenv
     "checkout": "TEXT",
     "requirements": "TEXT",
+    # version 8: a compose stack the job needs up while it runs: {file, project, wait}
+    "stack": "TEXT",
 }
 
 EVENTS_SQL = """
@@ -88,7 +90,7 @@ CREATE TABLE IF NOT EXISTS kv (
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, priority, id);
 """
 
-JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress", "checkout")
+JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress", "checkout", "stack")
 
 
 def run_seconds(job) -> float | None:
@@ -212,7 +214,7 @@ class Store:
         job = dict(row)
         for field in JSON_FIELDS:
             value = job.get(field)
-            default = {} if field in ("env", "metrics", "snapshot", "progress", "checkout") else []
+            default = {} if field in ("env", "metrics", "snapshot", "progress", "checkout", "stack") else []
             job[field] = json.loads(value) if value else default
         job["timed"] = bool(job["timed"])
         job["cancel_requested"] = bool(job["cancel_requested"])
@@ -419,6 +421,22 @@ class Store:
         with self._lock:
             rows = self._db.execute("SELECT * FROM jobs WHERE state='running' ORDER BY id").fetchall()
             return [self.view(r) for r in rows]
+
+    def stack_holders(self, project, exclude=None) -> list:
+        """Queued and running jobs that need this compose project up. A stack is torn down when this is empty."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, state, stack FROM jobs WHERE state IN ('queued','running') AND stack IS NOT NULL"
+            ).fetchall()
+        out = []
+        for row in rows:
+            try:
+                wanted = (json.loads(row["stack"]) or {}).get("project")
+            except ValueError:
+                continue
+            if wanted == project and row["id"] != exclude:
+                out.append({"id": row["id"], "state": row["state"]})
+        return out
 
     def lanes(self) -> dict:
         """Occupancy of each lane, from the store, so it is right even when the worker is busy."""

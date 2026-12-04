@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import CAPABILITIES, __version__
 from .store import TERMINAL, Store
-from . import auth, durable, ergonomics, notify, ollama, reaper, sdnotify, webhook, workspace
+from . import auth, durable, ergonomics, notify, ollama, reaper, sdnotify, stacks, webhook, workspace
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -153,6 +153,11 @@ def validate_submission(body: dict) -> dict:
             raise ValueError("requirements must be a relative path inside the checkout")
     if checkout is not None:
         clean["checkout"] = checkout
+    stack = body.get("stack")
+    if stack is not None:
+        if not isinstance(stack, dict):
+            raise ValueError("stack must be an object with file and project")
+        clean["stack"] = stacks.validate(stack, has_checkout=checkout is not None)
     clean["requirements"] = requirements
     want_notify = body.get("notify", False)
     if not isinstance(want_notify, bool):
@@ -361,6 +366,8 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [e for e in store.events(since=since, limit=limit * 20 + 200)
                         if e["kind"] not in notify.ROUTINE_KINDS]
                 return self.send_json(200, {"events": rows[:limit]})
+            if method == "GET" and path == "/v1/stacks":
+                return self.send_json(200, {"stacks": stacks.listing(self.ctx.home or home_dir(), store)})
             if method == "GET" and path == "/v1/digest":
                 who_name, _ = self.who()
                 text = query.get("since", [""])[0]

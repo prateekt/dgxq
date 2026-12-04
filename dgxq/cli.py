@@ -184,6 +184,8 @@ def _needs(args, kind: str) -> dict:
         needs["notify"] = "--notify"
     if args.checkout:
         needs["checkout"] = "--checkout"
+    if args.needs_stack:
+        needs["stack"] = "--needs-stack"
     return needs
 
 
@@ -245,6 +247,13 @@ def cmd_submit(args, wait: bool = False) -> int:
         here = os.path.expanduser(checkout["repo"])
         if local and "://" not in here and ":" not in here and os.path.isdir(here):
             checkout["repo"] = os.path.abspath(here)
+    stack = None
+    if args.needs_stack:
+        if not args.stack_project:
+            die("--needs-stack needs --stack-project NAME, the compose project to bring up")
+        stack = {"file": args.needs_stack, "project": args.stack_project, "wait": args.stack_wait}
+    elif args.stack_project:
+        die("--stack-project goes with --needs-stack FILE")
     # With a checkout, the job runs inside it: --cwd is a path within, never this machine's directory.
     cwd = args.cwd if checkout else (args.cwd or (os.getcwd() if local else None))
     env = {}
@@ -273,6 +282,7 @@ def cmd_submit(args, wait: bool = False) -> int:
             workspace_project(checkout) if checkout else (default_project(cwd) if cwd else None)),
         "checkout": checkout,
         "requirements": args.requirements,
+        "stack": stack,
         "owner": args.owner or default_owner(),
         "priority": args.priority,
         "timeout": args.timeout,
@@ -720,6 +730,22 @@ def cmd_digest(args) -> int:
     return 0
 
 
+def cmd_stacks(args) -> int:
+    require_capabilities({"stack": "dgxq stacks"})
+    rows = api("GET", "/v1/stacks")["stacks"]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no stacks started by dgxq")
+        return 0
+    for row in rows:
+        who = ", ".join(f"#{h['id']} ({h['state']})" for h in row["holders"]) or "nobody"
+        owned = "started by dgxq" if row.get("started_by_dgxq") else "was already running"
+        print(f"{row['project']}: {owned}, needed by {who}")
+    return 0
+
+
 def cmd_stage(args) -> int:
     """Mark the start of a stage of this job. Outside a dgxq job there is nowhere to write, which is not an error:
     the same script then runs unchanged on a laptop."""
@@ -871,6 +897,13 @@ def build_parser() -> argparse.ArgumentParser:
                             "branch or tag; REPO#12 is pull request 12). --cwd becomes a path inside it")
         p.add_argument("--requirements", metavar="FILE",
                        help="with --checkout: a requirements file inside it; its virtualenv is built once and reused")
+        p.add_argument("--needs-stack", metavar="COMPOSE_FILE",
+                       help="bring this compose file up before the job (healthy: `up -d --wait`) and take it down "
+                            "after, but only if dgxq started it and no other job needs it. With --checkout the "
+                            "file is a path inside the checkout; otherwise relative to --cwd")
+        p.add_argument("--stack-project", metavar="NAME", help="the compose project name for --needs-stack")
+        p.add_argument("--stack-wait", type=float, default=300.0, metavar="S",
+                       help="seconds to wait for the stack to be healthy (default 300)")
         p.add_argument("--notify", action="store_true",
                        help="send the webhook (DGXQ_WEBHOOK_URL on the daemon) when this job ends, "
                             "whether it succeeded, failed or was lost")
@@ -990,6 +1023,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mine", action="store_true", help="only my jobs; alerts about the box are always shown")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_digest)
+
+    p = sub.add_parser("stacks", help="compose stacks dgxq brought up for jobs, and who still needs them")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_stacks)
 
     p = sub.add_parser("pin", help="keep a model resident: the janitor will not unload it")
     p.add_argument("model")
