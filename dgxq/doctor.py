@@ -10,9 +10,8 @@ import os
 import time
 from pathlib import Path
 
-from . import guardrails, ollama, reaper, sysinfo
-from . import orphans
-from .bench import is_ollama
+from . import guardrails, ollama, orphans, reaper, stacks, sysinfo
+from .bench import is_ollama, pgrp_of
 
 MIN_FREE_DISK_MB = 1024
 
@@ -58,8 +57,14 @@ def report(store, home, worker=None, janitor=None) -> dict:
     if apps is None:
         checks.append(_check("gpu_users", False, "compute processes unreadable"))
     else:
-        foreign = [f"{name} (pid {pid})" for pid, name, _ in apps if not is_ollama(name)]
-        foreign += [orphans.describe(o) for o in orphans.find(apps)]
+        running = store.running()
+        own_pids = {j["pid"] for j in running if j.get("pid")}
+        own_pgids = {pgrp_of(pid) for pid in own_pids} - {None}
+        in_stack = stacks.owned_gpu_pids(store, [pid for pid, _, _ in apps])
+        def ours(pid):
+            return pid in own_pids or pgrp_of(pid) in own_pgids or pid in in_stack
+        foreign = [f"{name} (pid {pid})" for pid, name, _ in apps if not is_ollama(name) and not ours(pid)]
+        foreign += [orphans.describe(o) for o in orphans.find(apps, exclude=ours)]
         checks.append(_check("gpu_users", not foreign, "none" if not foreign else "; ".join(foreign)))
     throttled = sysinfo.gpu_throttled()
     checks.append(_check("gpu_throttle", throttled is False, "not throttled" if throttled is False

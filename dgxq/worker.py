@@ -594,7 +594,6 @@ class Worker(threading.Thread):
         reap_t0 = time.monotonic()
         actions = self.reap_after(job, snap)
         phases["reaper_s"] = round(time.monotonic() - reap_t0, 3)
-        actions["residue"] = self._residue(job, snap, actions)
         if bench is not None:
             report = bench.finish(state, exit_code)
             paused_s = self.thermal.totals.pop(job_id, 0.0)
@@ -610,6 +609,7 @@ class Worker(threading.Thread):
                 + ("" if report["valid"] else f": {'; '.join(report['invalid_reasons'])}"))
         if job.get("stack"):
             actions["stack"] = self._release_stack(job)
+        actions["residue"] = self._residue(job, snap, actions)
         self.store.merge_metrics(job_id, reaper=actions, phases=phases, **run_info)
 
         if state == "failed" and exit_code not in (None, 0) and run_s < _env_float("DGXQ_SETUP_FAIL_S", 3):

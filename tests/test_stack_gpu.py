@@ -46,6 +46,11 @@ class StackGpuTest(HttpQueue):
         rep = freeness.report(self.store)
         self.assertEqual(rep["foreign"], [])
         self.assertEqual(rep["state"], "busy")
+        from dgxq import doctor
+        doc = doctor.report(self.store, self.box.home)
+        gpu_check = next(c for c in doc["checks"] if c["name"] == "gpu_users")
+        self.assertTrue(gpu_check["ok"], gpu_check)
+        self.assertEqual(gpu_check["detail"], "none")
 
     def test_a_bench_holding_the_stack_owns_it_too(self):
         self.stack_job("bench")
