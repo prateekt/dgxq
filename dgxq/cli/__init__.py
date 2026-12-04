@@ -395,7 +395,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--idle", type=parse_duration, metavar="DURATION",
                    help="close automatically after this long without an exec (e.g. 3m, 180s; default 3m)")
     p.add_argument("--ttl", type=parse_duration, metavar="DURATION",
-                   help="maximum lifetime of the session (e.g. 20m, 1h; default 20m)")
+                   help="maximum lifetime of the session (e.g. 20m, 1h; default 20m, or 4h with --hold, at most 12h)")
+    p.add_argument("--hold", action="store_true",
+                   help="keep the session until you release it with `session end`, in the no-GPU lane so the queue "
+                        "keeps moving. It has no idle close, only --ttl. Needs --reason")
+    p.add_argument("--reason", metavar="TEXT", help="why the session is held (shown in `dgxq status`); needs --hold")
+    p.add_argument("--timed", action="store_true",
+                   help="sample power so `dgxq report` shows the energy and the power of every step")
     p.add_argument("--check", action="store_true", help="preflight before queueing")
     p.add_argument("--dry-run", action="store_true", help="run preflight and exit without queueing")
     p.add_argument("--wait", action="store_true", help="wait until the session is open and stack is ready")

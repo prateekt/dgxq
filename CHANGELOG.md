@@ -14,10 +14,13 @@ Added
 - **Notify by default** for every bench and for any job with a timeout over 10 minutes. `--no-notify` turns it off.
 - **`deploy/push.sh --activate --when-idle`** waits until the queue has no running job (`DGXQ_WHEN_IDLE_TIMEOUT_S`, default 6 h; poll `DGXQ_WHEN_IDLE_POLL_S`, default 30 s) and then deploys. Without `--when-idle` a busy queue still refuses to activate.
 
+- **Held sessions** (`dgxq session start --hold --reason TEXT [--ttl 4h] [--timed]`): non-GPU sessions with no idle close that stay until released, up to 12 h (`DGXQ_SESSION_HOLD_MAX_S`) and two per owner (`DGXQ_SESSION_HOLD_MAX_ACTIVE`). They run in their own scheduler class (`DGXQ_HOLD_CONCURRENCY`, default 3), so the GPU and the light lane stay free and a queued bench is not blocked; no step starts while a bench runs, and a bench refusal names the hold. Every step is a stage, so `dgxq report` shows per-step time and power and a Steps table. `dgxq status` shows `HELD until released (reason, time left)`; a `hold_expiring` event and a note after `session exec` warn before it ends.
+- **Teardown awareness.** A submit that starts containers without `--needs-stack`, `--collect` or a session, or a job that is only a long `sleep`, gets a non-blocking `notes` list (printed as `dgxq: note: ...`). A job that had containers removed lists them and points to `dgxq artifacts`. The skill and rule now tell agents to extract results before the containers are dropped.
+
 Changed
 
 - Schema v11: `jobs.retry_of` (migrated automatically).
-- Daemon capabilities add `retry`, `why-busy` and `bench-clean`. Older daemons are refused with exit 78 by commands that need them.
+- Daemon capabilities add `retry`, `why-busy`, `bench-clean`, `held-session` and `notes`. Older daemons are refused with exit 78 by commands that need them.
 ## 0.5.0
 
 Production hardening release across correctness, security, performance, maintainability, and deployment safety.

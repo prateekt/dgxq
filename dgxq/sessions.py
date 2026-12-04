@@ -15,13 +15,19 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import sysinfo
+from . import stages, sysinfo
 
 DEFAULT_IDLE_S = 180.0
 DEFAULT_TTL_S = 1200.0
 DEFAULT_STEP_TIMEOUT_S = 600.0
 DEFAULT_MAX_IDLE_S = 900.0
 DEFAULT_MAX_TTL_S = 3600.0
+# A held session stays until its agent releases it. It has no idle close, only a hard lifetime so a crashed agent
+# cannot keep a stack for ever, and it runs in the light lane so the GPU and the rest of the queue keep moving.
+DEFAULT_HOLD_TTL_S = 4 * 3600.0
+DEFAULT_HOLD_MAX_TTL_S = 12 * 3600.0
+DEFAULT_HOLD_MAX_ACTIVE = 2
+HOLD_WARN_S = 600.0  # an event this long before a held session expires, so what is inside can be extracted first
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PROTECTED_ENV_PREFIX = "DGXQ_"
 
@@ -51,10 +57,45 @@ def limits() -> tuple[float, float, float, float]:
     )
 
 
+def hold_limits() -> tuple[float, int]:
+    """(longest hold in seconds, held sessions one owner may have open)."""
+    return (
+        max(60.0, _env_float("DGXQ_SESSION_HOLD_MAX_S", DEFAULT_HOLD_MAX_TTL_S)),
+        max(1, int(_env_float("DGXQ_SESSION_HOLD_MAX_ACTIVE", DEFAULT_HOLD_MAX_ACTIVE))),
+    )
+
+
+def is_hold(job_or_spec) -> bool:
+    """True for a held session's job record or its session spec."""
+    spec = job_or_spec.get("session") if "session" in job_or_spec else job_or_spec
+    return bool(isinstance(spec, dict) and spec.get("hold"))
+
+
+def _validate_hold(spec: dict) -> dict:
+    if "idle_s" in spec:
+        raise ValueError("a held session has no idle limit: it stays until released or until ttl_s")
+    reason = spec.get("reason")
+    if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 200:
+        raise ValueError("a held session needs a reason of 1 to 200 characters, so a person can tell why it is held")
+    _, _, min_ttl, _ = limits()
+    max_ttl, _ = hold_limits()
+    ttl = spec.get("ttl_s", min(DEFAULT_HOLD_TTL_S, max_ttl))
+    if (isinstance(ttl, bool) or not isinstance(ttl, (int, float))
+            or not math.isfinite(float(ttl)) or not (min_ttl <= float(ttl) <= max_ttl)):
+        raise ValueError(f"a held session ttl_s must be between {min_ttl:g} and {max_ttl:g} seconds")
+    return {"idle_s": float(ttl), "ttl_s": float(ttl), "hold": True, "reason": reason.strip()}
+
+
 def validate_session(spec) -> dict:
-    """Validate a session spec (`{idle_s, ttl_s}`). Raises ValueError on bad bounds."""
+    """Validate a session spec (`{idle_s, ttl_s}`, or a held one with `hold` and `reason`). Raises ValueError."""
     if not isinstance(spec, dict):
         raise ValueError("session must be an object")
+    if "hold" in spec and not isinstance(spec["hold"], bool):
+        raise ValueError("session hold must be true or false")
+    if spec.get("hold"):
+        return _validate_hold(spec)
+    if "reason" in spec:
+        raise ValueError("a reason is only for a held session (--hold)")
     min_idle, max_idle, min_ttl, max_ttl = limits()
     ttl = spec.get("ttl_s", DEFAULT_TTL_S)
     idle = spec.get("idle_s", DEFAULT_IDLE_S)
@@ -251,12 +292,24 @@ def run_session(worker, job: dict, job_dir: Path, env: dict, cwd: str | None,
     """Keep the session open, run submitted steps one by one, and close cleanly on end, cancel, idle, or TTL."""
     job_id = job["id"]
     cfg = job["session"]
+    hold = bool(cfg.get("hold"))
     idle_s = float(cfg["idle_s"])
     ttl_s = float(cfg["ttl_s"])
+    stage_path = env.get("DGXQ_STAGE_FILE")
+    warned_expiry = False
     t_start = time.monotonic()
     ttl_deadline = t_start + ttl_s
     last_active = t_start
     steps_ran = 0
+
+    def mark(name: str) -> None:
+        """A stage mark, so `dgxq report` shows the time (and power, when sampled) of every step and of the holds
+        between them. Never lets a full disk stop the session."""
+        if stage_path:
+            try:
+                stages.mark(name, stage_path)
+            except OSError:
+                pass
 
     def publish(state: str, active_step=None, idle_left: float | None = None):
         now_wall = worker.store.clock()
@@ -264,18 +317,26 @@ def run_session(worker, job: dict, job_dir: Path, env: dict, cwd: str | None,
         info = {
             "ready": state == "open",
             "state": state,
-            "idle_s": idle_s,
+            "idle_s": None if hold else idle_s,
             "ttl_s": ttl_s,
             "steps": steps_ran,
             "active_step": active_step,
             "last_active_at": now_wall if active_step is not None or state == "open" else None,
-            "idle_left_s": round(max(0.0, idle_left), 1) if idle_left is not None else round(idle_s, 1),
+            "idle_left_s": None if hold else (
+                round(max(0.0, idle_left), 1) if idle_left is not None else round(idle_s, 1)),
             "ttl_left_s": round(ttl_left, 1),
         }
+        if hold:
+            info["hold"] = True
+            info["reason"] = cfg.get("reason")
         worker.store.merge_metrics(job_id, session=info)
 
     publish("open", idle_left=idle_s)
-    _append_line(log_path, f"[session #{job_id}] open (idle={idle_s:g}s, ttl={ttl_s:g}s)")
+    if hold:
+        _append_line(log_path, f"[session #{job_id}] held until released (ttl={ttl_s:g}s): {cfg.get('reason')}")
+    else:
+        _append_line(log_path, f"[session #{job_id}] open (idle={idle_s:g}s, ttl={ttl_s:g}s)")
+    mark("held" if hold else "open")
     last_publish = time.monotonic()
 
     while True:
@@ -305,18 +366,36 @@ def run_session(worker, job: dict, job_dir: Path, env: dict, cwd: str | None,
             worker.store.add_event("info", "session_ttl_closed", f"session #{job_id} {msg}", {"job": job_id, "steps": steps_ran})
             return None, "failed", msg
 
+        if hold and not warned_expiry and ttl_deadline - now_m <= min(HOLD_WARN_S, ttl_s / 2):
+            warned_expiry = True
+            left = max(0, int(ttl_deadline - now_m))
+            worker.store.add_event(
+                "warn", "hold_expiring",
+                f"held session #{job_id} ({job.get('owner') or 'anon'}) ends in {left // 60} min "
+                f"and its containers are removed then: extract what you need now",
+                {"job": job_id, "ttl_left_s": left})
+
+        # A benchmark owns the box while it runs: a held session keeps what it has but starts no new step.
+        if hold and "bench" in worker.active.values():
+            publish("open", idle_left=idle_s)
+            worker.session_wake.wait(0.5)
+            continue
+
         step = worker.store.next_session_step(job_id)
         if step is not None:
             publish("open", active_step={"id": step["id"], "seq": step["seq"], "argv": step["argv"]})
+            first = os.path.basename(step["argv"][0]) if step.get("argv") else "step"
+            mark(f"step-{step['seq']:03d} {first}")
             _run_step(worker, job, step, job_dir, env, cwd, log_path, ttl_deadline)
             steps_ran += 1
             last_active = time.monotonic()
+            mark("held" if hold else "open")
             publish("open", active_step=None, idle_left=idle_s)
             last_publish = last_active
             continue
 
         idle_for = now_m - last_active
-        if idle_for >= idle_s:
+        if not hold and idle_for >= idle_s:
             msg = f"session closed after {idle_s:g}s idle"
             publish("idle_closed", idle_left=0.0)
             worker.store.cancel_pending_session_steps(job_id, msg)
@@ -329,5 +408,8 @@ def run_session(worker, job: dict, job_dir: Path, env: dict, cwd: str | None,
             publish("open", idle_left=idle_s - idle_for)
             last_publish = now_m
 
-        wait_for = min(0.2, max(0.02, min(idle_s - idle_for, ttl_deadline - now_m)))
+        if hold:
+            wait_for = min(0.2, max(0.02, ttl_deadline - now_m))
+        else:
+            wait_for = min(0.2, max(0.02, min(idle_s - idle_for, ttl_deadline - now_m)))
         worker.session_wake.wait(wait_for)

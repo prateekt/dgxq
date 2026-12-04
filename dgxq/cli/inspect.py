@@ -501,7 +501,10 @@ def cmd_stacks(args) -> int:
 
 
 def _finished_job(job_id: int) -> dict:
-    return api("GET", f"/v1/jobs/{job_id}")
+    job = api("GET", f"/v1/jobs/{job_id}")
+    if job.get("session"):  # a session's report lists its steps, which the job record does not carry
+        job["steps"] = api("GET", f"/v1/sessions/{job_id}").get("steps") or []
+    return job
 
 
 def cmd_report(args) -> int:

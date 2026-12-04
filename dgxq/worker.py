@@ -186,6 +186,9 @@ class Worker(threading.Thread):
         self.inherited = False
         self.clean_notes: dict = {}  # clean-slate results from admission, merged into the job's metrics at start
         self.light_cap = max(1, int(_env_float("DGXQ_LIGHT_CONCURRENCY", 2)))
+        # Held sessions (a stack kept for hours until its agent releases it) have their own slots, so they never
+        # use up the light lane that every agent's quick checks and tests depend on.
+        self.hold_cap = max(1, int(_env_float("DGXQ_HOLD_CONCURRENCY", 3)))
         self.lock = threading.Lock()
         self.active: dict[int, str] = {}  # job_id -> kind, for every job whose thread is alive
         self.threads: dict[int, threading.Thread] = {}
@@ -282,6 +285,7 @@ class Worker(threading.Thread):
             busy = dict(self.active)
             for job in self.store.queued():
                 kind = job["kind"]
+                held = kind == "light" and sessions.is_hold(job)
                 if job["after_ids"]:
                     state, why = ergonomics.dependency_state(self.store, job)
                     if state == "blocked":
@@ -303,14 +307,20 @@ class Worker(threading.Thread):
                         continue
                 if kind == "bench":
                     # Barrier: a bench starts only on an empty box, and nothing queued behind it starts first.
-                    if busy or self.quarantined:
+                    # A held session is not work the bench waits for: its own quiet-box check decides whether the
+                    # held stack or its steps make the run invalid, so a long hold never stalls the whole queue.
+                    if any(k != "hold" for k in busy.values()) or self.quarantined:
                         break
                     if self._start(job):
                         started.append(job["id"])
                     break
                 if "bench" in busy.values():
                     break
-                if kind == "light":
+                if held:
+                    if sum(1 for k in busy.values() if k == "hold") >= self.hold_cap:
+                        continue
+                    kind = "hold"
+                elif kind == "light":
                     if sum(1 for k in busy.values() if k == "light") >= self.light_cap:
                         continue
                 else:  # gpu, and anything unrecognized runs on the exclusive lane
@@ -331,7 +341,8 @@ class Worker(threading.Thread):
 
     def _start_thread(self, job: dict, target, name: str) -> None:
         """Register a job as active and run target(job) in its own thread. Caller holds self.lock."""
-        self.active[job["id"]] = job["kind"] or "gpu"
+        self.active[job["id"]] = ("hold" if job.get("kind") == "light" and sessions.is_hold(job)
+                                  else job["kind"] or "gpu")
         thread = threading.Thread(target=target, args=(job,), daemon=True, name=name)
         self.threads[job["id"]] = thread
         thread.start()

@@ -390,11 +390,27 @@ class BenchRun:
         self.report["quiet"] = {"quiet": not offenders, "offenders": offenders, "waited_s": round(
             float(wait_s) - max(0.0, deadline - time.monotonic()), 2)}
         if offenders and not self.job.get("allow_noisy"):
-            return False, ("box not quiet: " + "; ".join(offenders) + " (`dgxq why-busy` names who holds the GPU; "
+            held = self._held_sessions()
+            held_text = f"; held by {held}" if held else ""
+            return False, ("box not quiet: " + "; ".join(offenders) + held_text
+                           + " (`dgxq why-busy` names who holds the GPU; "
                            f"--bench-wait S waits longer, now {float(wait_s):g}s)")
         if self.should_stop():
             return False, "stopped while waiting for a quiet box"
         return True, None
+
+    def _held_sessions(self) -> str:
+        """Held sessions running now, as `#id owner (reason)`: the person to ask to release a stack that is in the way."""
+        try:
+            running = self.store.running()
+        except Exception:
+            return ""
+        items = []
+        for job in running:
+            spec = job.get("session") or {}
+            if spec.get("hold"):
+                items.append(f"session #{job['id']} of {job.get('owner') or 'anon'} ({spec.get('reason') or 'no reason'})")
+        return ", ".join(items)
 
     def run_baselines(self) -> bool:
         base_s = _env_float("DGXQ_BASELINE_S", 10)

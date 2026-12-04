@@ -255,3 +255,72 @@ def bench_gate(job: dict) -> str | None:
         return (f"a bench needs a clean tree and {cwd} has uncommitted or untracked changes ({files}); "
                 "commit them, or use --checkout REPO@REF so the run is in a clean copy")
     return None
+
+
+# -- advice -----------------------------------------------------------------
+# Notes are not refusals. They tell an agent, when it submits, what dgxq will do to the containers its job starts,
+# so it designs the job around that: extract what it needs inside the job, or hold a session until it is done.
+
+_STARTS_CONTAINERS = re.compile(
+    r"\bdocker[ -]compose\b[^\n;&|]*\bup\b|\bdocker\s+(?:run|start|restart)\b|\bdocker\s+compose\b[^\n;&|]*\bup\b")
+_LONG_SLEEP = re.compile(r"\bsleep\s+(infinity|\d+(?:\.\d+)?\s*[smhd]?)\b")
+_SLEEP_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+_TEXT_LIMIT = 200_000
+LONG_SLEEP_S = 600.0
+
+NOTE_CONTAINERS = (
+    "this job starts containers. dgxq removes every container a job starts when the job ends (their logs are saved "
+    "under containers/ in $DGXQ_JOB_DIR, and `--collect CONTAINER:PATH` copies a file out first), so anything else "
+    "inside them is gone: have the job copy results to $DGXQ_JOB_DIR or a bind-mounted directory before it exits. "
+    "To keep a stack up across several steps, use `dgxq session start --hold --reason TEXT`, run each step "
+    "with `dgxq session exec`, extract what you need, then `dgxq session end`.")
+NOTE_SLEEP = (
+    "this job just waits: a sleep that long holds a queue slot and ends, taking its containers with it, the moment "
+    "anyone cancels it or a deploy needs the queue. Use `dgxq session start --hold --reason TEXT` instead: "
+    "it is released by you, shows who holds it and why, and records every step with its time and power.")
+
+
+def _job_text(job: dict) -> str:
+    """What the command will run: the shell string, or the shell or Python script it names. Best effort, never raises."""
+    argv = job.get("argv") or []
+    if not argv:
+        return ""
+    name = os.path.basename(argv[0])
+    try:
+        if _SHELL.match(name) and len(argv) == 3 and argv[1] in ("-c", "-lc"):
+            return argv[2][:_TEXT_LIMIT]
+        base = Path(os.path.expanduser(job.get("cwd") or "."))
+        if _SHELL.match(name) and len(argv) >= 2 and argv[1].endswith(".sh"):
+            return _resolve(argv[1], base).read_text(encoding="utf-8", errors="replace")[:_TEXT_LIMIT]
+        if _PYTHON.match(name) and len(argv) >= 2 and argv[1].endswith(".py"):
+            return _resolve(argv[1], base).read_text(encoding="utf-8", errors="replace")[:_TEXT_LIMIT]
+    except OSError:
+        pass
+    return ""
+
+
+def _sleep_seconds(text: str) -> float:
+    longest = 0.0
+    for match in _LONG_SLEEP.finditer(text):
+        word = match.group(1).replace(" ", "")
+        if word == "infinity":
+            return float("inf")
+        unit = word[-1] if word[-1].isalpha() else ""
+        number = float(word[:-1] if unit else word)
+        longest = max(longest, number * _SLEEP_UNITS[unit])
+    return longest
+
+
+def advise(job: dict) -> list[str]:
+    """Notes for a job that is about to be queued. A session's own steps are not known yet, so it gets none."""
+    if job.get("session") or job.get("kind") == "bench":
+        return []
+    text = _job_text(job)
+    if not text:
+        return []
+    notes = []
+    if _sleep_seconds(text) >= LONG_SLEEP_S:
+        notes.append(NOTE_SLEEP)
+    if _STARTS_CONTAINERS.search(text) and not job.get("stack") and not job.get("collect"):
+        notes.append(NOTE_CONTAINERS)
+    return notes

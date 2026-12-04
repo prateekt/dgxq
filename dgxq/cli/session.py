@@ -20,7 +20,14 @@ from .client import (
     is_local,
     require_capabilities,
     resolve_workspace_and_stack,
+    teardown_note,
     workspace_project,
+)
+
+EXTRACT_NOTE = (
+    "containers this session starts are removed when it ends ({ends}). Extract what you need first, inside a step: "
+    "dgxq session exec {id} --shell 'docker cp CONTAINER:/path \"$DGXQ_JOB_DIR/\"' (or --collect at start), then read "
+    "it with `dgxq artifacts {id}`. Release the session with `dgxq session end {id}` when you are done."
 )
 
 
@@ -34,6 +41,14 @@ def cmd_session_start(args) -> int:
         needs["collect"] = "--collect"
     if args.check or args.dry_run:
         needs["check"] = "--check" if args.check else "--dry-run"
+    if args.reason and not args.hold:
+        die("--reason is for a held session: add --hold")
+    if args.hold:
+        needs["held-session"] = "--hold"
+        if not args.reason:
+            die("--hold needs --reason TEXT, so whoever looks at `dgxq status` can tell why this is held")
+        if args.idle is not None:
+            die("a held session has no idle close: it stays until `dgxq session end` or --ttl. Drop --idle")
     require_capabilities(needs)
 
     local = is_local(base_url())
@@ -45,6 +60,9 @@ def cmd_session_start(args) -> int:
         session_cfg["idle_s"] = args.idle
     if args.ttl is not None:
         session_cfg["ttl_s"] = args.ttl
+    if args.hold:
+        session_cfg["hold"] = True
+        session_cfg["reason"] = args.reason
 
     body = {
         "argv": [],
@@ -58,7 +76,8 @@ def cmd_session_start(args) -> int:
         "stack": stack,
         "owner": args.owner or default_owner(),
         "priority": args.priority,
-        "kind": "gpu",
+        "kind": "light" if args.hold else "gpu",
+        "timed": bool(args.timed),
         "model": args.model,
         "ollama_url": args.ollama_url,
         "collect": args.collect or None,
@@ -79,6 +98,9 @@ def cmd_session_start(args) -> int:
 
     job = api("POST", "/v1/jobs", body)
     job_id = job["id"]
+    if args.hold or stack:
+        ends = ("at --ttl or when you release it" if args.hold else "when it ends: `session end`, idle or --ttl")
+        print("dgxq: note: " + EXTRACT_NOTE.format(ends=ends, id=job_id), file=sys.stderr)
     if not args.wait:
         if args.json:
             print(json.dumps(job, indent=2))
@@ -165,7 +187,20 @@ def cmd_session_exec(args) -> int:
         print(json.dumps(final, indent=2))
     if final.get("reason") and final["state"] != "done":
         print(f"dgxq: step {final['seq']} {final['state']}: {final['reason']}", file=sys.stderr)
+    _expiry_reminder(args.id)
     return exit_code_for(final)
+
+
+def _expiry_reminder(session_id: int) -> None:
+    """After a step, say so when the session is close to its time limit: its containers go with it."""
+    try:
+        info = (api("GET", f"/v1/sessions/{session_id}").get("metrics") or {}).get("session") or {}
+    except SystemExit:
+        return
+    left = info.get("ttl_left_s")
+    if left is not None and left <= 900:
+        print(f"dgxq: note: session #{session_id} ends in {int(left // 60)} min and its containers are removed "
+              "then. Extract what you need now (docker cp into $DGXQ_JOB_DIR), or end it yourself.", file=sys.stderr)
 
 
 def cmd_session_end(args) -> int:
@@ -187,6 +222,10 @@ def cmd_session_end(args) -> int:
                 arts = api("GET", f"/v1/jobs/{args.id}/artifacts")["artifacts"]
                 extra = f", {len(arts)} artifact(s) saved (`dgxq artifacts {args.id}`)" if arts else ""
                 print(f"session #{args.id}: {current['state']}{extra}")
+                note = teardown_note(current)
+                if note:
+                    print(f"dgxq: note: {note}", file=sys.stderr)
+                print(f"dgxq: results and metrics: `dgxq report {args.id}`", file=sys.stderr)
             return 0
         time.sleep(delay)
         delay = min(1.0, delay * 1.4)
@@ -204,8 +243,9 @@ def cmd_session_list(args) -> int:
     for row in rows:
         steps = row.get("step_count") if row.get("step_count") is not None else len(row.get("steps") or [])
         stack_name = (row.get("stack") or {}).get("project") or "-"
+        held = f" HELD ({(row.get('session') or {}).get('reason')})" if (row.get("session") or {}).get("hold") else ""
         print(f"#{row['id']:<6} {row['state']:<10} {row['label'] or '-':<24} stack={stack_name:<18} "
-              f"steps={steps} owner={row.get('owner') or 'anon'}")
+              f"steps={steps} owner={row.get('owner') or 'anon'}{held}")
     return 0
 
 
@@ -219,7 +259,13 @@ def cmd_session_show(args) -> int:
     if row.get("stack"):
         print(f"stack: {row['stack'].get('project')} ({row['stack'].get('file')})")
     if row.get("session"):
-        print(f"limits: idle={row['session'].get('idle_s')}s ttl={row['session'].get('ttl_s')}s")
+        spec = row["session"]
+        if spec.get("hold"):
+            left = ((row.get("metrics") or {}).get("session") or {}).get("ttl_left_s")
+            print(f"HELD until released: {spec.get('reason')} (ttl {spec.get('ttl_s')}s"
+                  + (f", {int(left)}s left" if left is not None and row["state"] == "running" else "") + ")")
+        else:
+            print(f"limits: idle={spec.get('idle_s')}s ttl={spec.get('ttl_s')}s")
     if row.get("reason"):
         print(f"reason: {row['reason']}")
     for step in row.get("steps") or []:

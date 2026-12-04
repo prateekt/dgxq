@@ -356,6 +356,13 @@ class Store:
                 self._db.execute("ROLLBACK")
                 raise
 
+    def open_held_sessions(self, owner) -> int:
+        """Held sessions this owner has queued or running. A hold is a session whose spec says `"hold": true`."""
+        with self._lock:
+            return self._db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE owner IS ? AND state IN ('queued','running') "
+                "AND session LIKE '%\"hold\": true%'", (owner,)).fetchone()[0]
+
     def update(self, job_id, **fields):
         if not fields:
             return

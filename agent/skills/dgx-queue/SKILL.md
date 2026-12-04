@@ -53,7 +53,8 @@ Run and watch:
 | `dgxq logs <id> [-f]` | print a job's output, `-f` to follow |
 | `dgxq show <id> [--json]` | full record as JSON: state, reason, metrics, power, bench verdict (job `env` values are redacted to `env_names`) |
 | `dgxq artifacts <id> [--cat PATH] [--out FILE] [--json]` | list files the job left in `$DGXQ_JOB_DIR` (including captured `containers/*.log` and `collected/`), or read one with `--cat PATH` |
-| `dgxq session start [flags] [--idle 3m] [--ttl 20m] [--wait]` | queue a multi-step workflow session (keeps `--needs-stack` and containers alive across turns; auto-closes on idle or TTL). Use this instead of detached `sleep` jobs |
+| `dgxq session start [flags] [--idle 3m] [--ttl 20m] [--wait]` | queue a multi-step workflow session on the GPU lane (keeps `--needs-stack` and containers alive across turns; auto-closes on idle or TTL). Use this instead of detached `sleep` jobs |
+| `dgxq session start --hold --reason TEXT [--ttl 4h] [--timed] [--wait]` | a HELD session: no GPU, no idle close, stays until you run `session end` (or the `--ttl`, default 4 h, at most 12 h). The queue keeps running around it, and every step is timed |
 | `dgxq session exec <id> [--cwd DIR] [--timeout S] [--shell] -- <cmd>` | run one command inside your open session and stream its output (a failed step leaves the session open for debugging) |
 | `dgxq session end <id> [--no-wait]` | close your session, save container logs/collected files, and tear down its stack immediately |
 | `dgxq session list [-n N] [--json]` / `dgxq session show <id> [--json]` | inspect open or recent sessions and their steps |
@@ -173,10 +174,41 @@ When a job ends, however it ends, dgxq stops every process the job started (even
 
 So:
 - A job cannot leave a server running on purpose. Do not start a daemon or submit a detached `sleep` job to keep containers alive.
-- For multi-step interactive workflows against a stack, use `dgxq session start --needs-stack ... --idle 3m --ttl 20m --wait`, run steps with `dgxq session exec <id> -- <cmd>`, and finish with `dgxq session end <id>`.
+- For multi-step interactive workflows against a stack, use `dgxq session start --needs-stack ... --idle 3m --ttl 20m --wait`, run steps with `dgxq session exec <id> -- <cmd>`, and finish with `dgxq session end <id>`. If the work is not GPU work and needs to stay up for hours, use a held session (below).
 - For post-job results and failure logs after teardown, read `dgxq artifacts <id>` and `dgxq artifacts <id> --cat containers/<service>.log` (or pass `--collect SERVICE:/path/in/container`).
 - To keep a model warm for the next job, use `--keep-warm S` on the job, or `dgxq pin <model>` for a long session. Unpin your own pins when done.
 - Restore the model to unloaded if the run found it unloaded. Stop privacy containers only when your run started them.
+
+## Containers do not outlive the job
+
+dgxq removes every container a job starts when the job ends. That is a design limit, not a bug. Plan the job around it:
+
+1. **Extract inside the job.** Everything you need (results, metrics, logs, a database dump, a screenshot) must be copied to `$DGXQ_JOB_DIR` or a bind-mounted directory before the job exits. Read it afterwards with `dgxq artifacts <id>` and `dgxq artifacts <id> --cat PATH`.
+2. **Declare what to copy.** `--collect CONTAINER:PATH` copies a file out of a container before it is removed. dgxq also saves `containers/<service>.log` and `containers/ps.json` on its own.
+3. **One purpose per job, or use a session.** Bring up, test, extract and stop in one job. If the next step depends on what you see, use a session so the stack stays up between turns, and run `docker cp` (or any extraction) as a `session exec` step before `session end`.
+4. **Never keep containers alive with a `sleep` job.** It blocks the lane, is lost on cancel or deploy, and dgxq tells you so when you submit it. Use a held session.
+5. **Do not run tests that recreate a stack you need.** A force-recreate of a live stack ends your own evidence.
+6. **Release when you are done.** `dgxq session end <id>` frees the slot, saves the logs, and prints the way to the report.
+
+A submit that starts containers with no `--needs-stack`, `--collect` or session prints `dgxq: note: ...` on stderr (and `notes` in `--json`). It is advice, not a refusal. When a job removed containers, `dgxq run` and `dgxq session end` list them and point to `dgxq artifacts <id>`.
+
+### Held sessions
+
+A held session is for non-GPU work that has to stay up until you release it, such as a stack you drive over many turns.
+
+```bash
+dgxq session start --hold --reason "airflow dag live test" --cwd /home/prateekt/plato --ttl 4h --timed --wait
+dgxq session exec <id> -- <command>          # each step is timed and, with --timed, has power
+dgxq session exec <id> --shell 'docker cp web:/app/out.json "$DGXQ_JOB_DIR/"'   # extract before you end
+dgxq session end <id>                        # release it; then read dgxq report <id>
+```
+
+- It uses its own slots (`DGXQ_HOLD_CONCURRENCY`, default 3), not a light slot, and the GPU stays free for other jobs. A queued bench does not wait for it, and no step starts while a bench runs.
+- `--reason` is required and shows in `dgxq status` as `HELD until released (reason, time left)`, so everyone knows who has it and why.
+- Limits: `--ttl` default 4 h, at most 12 h (`DGXQ_SESSION_HOLD_MAX_S`); two held sessions per owner (`DGXQ_SESSION_HOLD_MAX_ACTIVE`). A `hold_expiring` event and a note after `session exec` warn before it ends. There is no extend: extract, end, and start a new one.
+- `dgxq report <id>` shows a Steps table with each step's time and exit code, and the stage table shows time and power per step. Results and metrics are part of the job: read them there.
+- A daemon restart (a deploy) ends held sessions, so extract before you ask for a deploy. A queued deploy waits behind a hold.
+- A held session does not run a GPU job. For GPU work use a normal session or a job.
 
 ## Etiquette
 

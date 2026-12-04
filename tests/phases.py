@@ -37,7 +37,7 @@ PHASES = [
     ("environments", "Workspaces, stacks and several machines",
      "A job gets the exact commit and packages it asked for, a compose stack is torn down only by the one that "
      "started it and only when nobody else uses it, and a token never leaves its file.",
-     ["test_workspace", "test_stacks", "test_targets", "test_sessions", "test_capture"]),
+     ["test_workspace", "test_stacks", "test_targets", "test_sessions", "test_held_sessions", "test_capture"]),
     ("capacity", "Models, usage, progress and reservations",
      "What fits is decided by the rule that admits it, energy is never invented, and a reservation never lets a "
      "second agent in.",

@@ -44,6 +44,33 @@ def one_line(argv, limit=200) -> str:
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
+def _step_rows(job: dict) -> list[dict]:
+    """A session's steps with how long each took, from the records the daemon keeps. Empty for any other job."""
+    rows = []
+    for step in job.get("steps") or []:
+        started, ended = step.get("started_at"), step.get("ended_at")
+        rows.append({"seq": step.get("seq"), "state": step.get("state"), "exit_code": step.get("exit_code"),
+                     "argv": step.get("argv") or [], "reason": step.get("reason"),
+                     "duration_s": None if started is None or ended is None else round(ended - started, 1)})
+    return rows
+
+
+def _session_line(job: dict) -> str:
+    spec = job.get("session") or {}
+    if spec.get("hold"):
+        return (f"- session: held until released ({spec.get('reason') or 'no reason'}), "
+                f"time limit {fmt_s(spec.get('ttl_s'))}")
+    return f"- session: closes after {fmt_s(spec.get('idle_s'))} idle or {fmt_s(spec.get('ttl_s'))} in all"
+
+
+def _step_table(rows: list[dict]) -> list[str]:
+    out = ["| step | result | time | command |", "|---:|---|---:|---|"]
+    for row in rows:
+        result = row["state"] if row["exit_code"] in (None, 0) else f"{row['state']} (exit {row['exit_code']})"
+        out.append(f"| {row['seq']} | {result} | {fmt_s(row['duration_s'])} | `{one_line(row['argv'], 90)}` |")
+    return out
+
+
 def summary(job: dict) -> dict:
     """The numbers a person compares: time, power, energy, RAM, validity, and per-stage rows."""
     metrics = job.get("metrics") or {}
@@ -70,6 +97,11 @@ def summary(job: dict) -> dict:
         "stages": stages,
         "provenance": metrics.get("provenance"),
         "ended_at": job.get("ended_at"),
+        "session": ({"hold": bool((job.get("session") or {}).get("hold")),
+                     "reason": (job.get("session") or {}).get("reason"),
+                     "ttl_s": (job.get("session") or {}).get("ttl_s"),
+                     "steps": _step_rows(job)} if job.get("session") else None),
+        "containers_removed": list(((metrics.get("reaper") or {}).get("removed")) or []),
     }
 
 
@@ -130,7 +162,7 @@ def render(job: dict) -> str:
     out += [status, ""]
     out += [f"- project/owner: {s['project'] or '-'} / {s['owner'] or '-'}",
             f"- lane: {s['kind'] or 'gpu'}" + (f", isolation {s['isolation']}" if s["isolation"] else ""),
-            f"- command: `{one_line(job['argv'])}`"]
+            _session_line(job) if job.get("session") else f"- command: `{one_line(job['argv'])}`"]
     if s["model"]:
         out.append(f"- model: {s['model']}")
     if s["ended_at"]:
@@ -142,6 +174,9 @@ def render(job: dict) -> str:
              if phases.get(name) is not None]
     if extra:
         out.append("- around the run: " + ", ".join(extra))
+
+    if s["session"] and s["session"]["steps"]:
+        out += ["", "## Steps", ""] + _step_table(s["session"]["steps"])
 
     if s["avg_power_w"] is not None:
         out += ["", "## Power", "",
@@ -181,6 +216,11 @@ def render(job: dict) -> str:
         notes.append("unloaded " + ", ".join(m["model"] for m in reaper["unloaded"]))
     if reaper.get("processes_stopped"):
         notes.append(f"stopped {len(reaper['processes_stopped'])} leftover process(es)")
+    if reaper.get("removed"):
+        gone = reaper["removed"]
+        names = ", ".join(gone[:6]) + (f" and {len(gone) - 6} more" if len(gone) > 6 else "")
+        notes.append(f"removed {len(gone)} container(s) the job started ({names}); what was inside them is gone. "
+                     f"Logs and --collect files are saved: `dgxq artifacts {s['id']}`")
     ram = (reaper.get("residue") or {}).get("ram")
     if ram:
         notes.append(f"available RAM {ram['end_mb']} MB after, {ram['start_mb']} MB before the job")

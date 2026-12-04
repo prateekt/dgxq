@@ -277,8 +277,13 @@ def validate_submission(body: dict) -> dict:
             raise ValueError("stack must be an object with file and project")
         clean["stack"] = stacks.validate(stack, has_checkout=checkout is not None)
     if session_spec is not None:
-        if clean["kind"] != "gpu":
-            raise ValueError("a session runs in the gpu lane (cannot combine with --bench or --no-gpu)")
+        held = isinstance(session_spec, dict) and bool(session_spec.get("hold"))
+        if held and clean["kind"] != "light":
+            raise ValueError("a held session runs in the no-GPU lane so the rest of the queue keeps moving "
+                             "(it cannot combine with --bench or the gpu lane); use a normal session for GPU steps")
+        if not held and clean["kind"] != "gpu":
+            raise ValueError("a session runs in the gpu lane (cannot combine with --bench or --no-gpu); "
+                             "a session that must outlive an hour is a held one: --hold --reason TEXT")
         clean["session"] = sessions.validate_session(session_spec)
     if body.get("collect") is not None:
         clean["collect"] = capture.validate_collect(body["collect"])
@@ -396,7 +401,7 @@ class Handler(BaseHTTPRequestHandler):
     def who(self) -> tuple[str, bool]:
         return self._who or ("unauthenticated", False)
 
-    def submit_job(self, body: dict) -> None:
+    def submit_job(self, body: dict, notes: list | None = None) -> None:
         """Idempotent, quota- and rate-limited submission. The same idem_key from the same owner returns the job it
         already made, so a retried request cannot queue a duplicate."""
         store = self.ctx.store
@@ -408,6 +413,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         if prior is not None:
             return self.send_json(200, {**_redact_job(prior), "replayed": True})
+        extra = {"notes": notes} if notes else {}
         if err_kind == "quota":
             return self.send_json(429, {"error": f"owner {owner or 'anon'} reached queued quota; quota is {quota}"},
                                   headers={"Retry-After": "60"})
@@ -415,7 +421,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(429, {"error": f"owner {owner or 'anon'} exceeded submit rate limit; limit is {rate}"},
                                   headers={"Retry-After": "60"})
         self.ctx.worker.wake.set()
-        return self.send_json(201, _redact_job(store.get(job_id)))
+        return self.send_json(201, {**_redact_job(store.get(job_id)), **extra})
 
     def read_json(self) -> dict:
         self._body_read = True
@@ -500,14 +506,23 @@ class Handler(BaseHTTPRequestHandler):
                 refusal = preflight.bench_gate(clean)  # always, not only with --check: a bench must name its code
                 if refusal:
                     return self.send_json(422, {"error": "bench refused: " + refusal, "problems": [refusal]})
+                notes = preflight.advise(clean)
                 if body.get("check") or body.get("dry_run"):
                     problems = preflight.check(clean)
                     if body.get("dry_run"):
-                        return self.send_json(200, {"dry_run": True, "ok": not problems, "problems": problems})
+                        return self.send_json(200, {"dry_run": True, "ok": not problems, "problems": problems,
+                                                    "notes": notes})
                     if problems:
                         return self.send_json(422, {"error": "preflight failed: " + "; ".join(problems),
                                                     "problems": problems})
-                return self.submit_job(clean)
+                if sessions.is_hold(clean):
+                    _, allowed = sessions.hold_limits()
+                    holder = clean.get("owner")
+                    if self.ctx.store.open_held_sessions(holder) >= allowed:  # for admin tokens too: the limit is per owner name
+                        return self.send_json(429, {"error": (
+                            f"{holder or 'anon'} already holds {allowed} session(s); release one with "
+                            f"`dgxq session end ID` before holding another (DGXQ_SESSION_HOLD_MAX_ACTIVE)")})
+                return self.submit_job(clean, notes=notes)
             if path == "/v1/owners":
                 _, admin = self.who()
                 if not admin:

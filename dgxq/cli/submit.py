@@ -24,8 +24,10 @@ from .client import (
     duration,
     exit_code_for,
     is_local,
+    print_notes,
     require_capabilities,
     resolve_workspace_and_stack,
+    teardown_note,
     workspace_project,
 )
 
@@ -164,6 +166,7 @@ def cmd_submit(args, wait: bool = False) -> int:
             print(json.dumps(result, indent=2))
         elif result["ok"]:
             print("dgxq: preflight ok: nothing in the way (nothing was queued)")
+            print_notes(result)
         else:
             print("dgxq: preflight found problems (nothing was queued):", file=sys.stderr)
             for problem in result["problems"]:
@@ -173,6 +176,7 @@ def cmd_submit(args, wait: bool = False) -> int:
     status = api("GET", "/v1/status")
     ahead = len(status["queued"]) - 1 + len(status.get("running_all") or [])
     print(f"dgxq: queued {describe(job)}; {max(ahead, 0)} ahead", file=sys.stderr)
+    print_notes(job)
     if kind == "bench":
         print("dgxq: bench runs alone: waits for the box to empty, blocks other lanes until done",
               file=sys.stderr)
@@ -251,6 +255,9 @@ def follow(job_id: int, show_logs: bool) -> int:
             power = job.get("metrics", {}).get("power")
             if power:
                 print("dgxq: power " + json.dumps(power), file=sys.stderr)
+            note = teardown_note(job)
+            if note:
+                print(f"dgxq: note: {note}", file=sys.stderr)
             bench = job.get("metrics", {}).get("bench")
             if bench:
                 verdict = "valid" if bench.get("valid") else "INVALID: " + "; ".join(bench.get("invalid_reasons", []))
@@ -360,6 +367,7 @@ def cmd_retry(args) -> int:
     }
     job = api("POST", "/v1/jobs", body)
     print(f"dgxq: retry of #{args.id} queued as #{job['id']}", file=sys.stderr)
+    print_notes(job)
     if args.wait:
         return follow(job["id"], show_logs=True)
     if args.json:

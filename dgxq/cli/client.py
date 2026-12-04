@@ -251,6 +251,34 @@ def parse_duration(text: str) -> float:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def held_text(job: dict) -> str:
+    """` HELD until released: reason (2h10m left)` for a held session, else nothing."""
+    spec = job.get("session") or {}
+    if not spec.get("hold"):
+        return ""
+    left = ((job.get("metrics") or {}).get("session") or {}).get("ttl_left_s")
+    tail = f", {duration(left)} left" if left is not None else ""
+    return f" HELD until released ({spec.get('reason') or 'no reason'}{tail})"
+
+
+def teardown_note(job: dict) -> str | None:
+    """One sentence on the containers dgxq removed when this job ended, so an agent learns what it can no longer
+    reach. None when nothing was removed."""
+    removed = (((job.get("metrics") or {}).get("reaper")) or {}).get("removed") or []
+    if not removed:
+        return None
+    names = ", ".join(removed[:6]) + (f" and {len(removed) - 6} more" if len(removed) > 6 else "")
+    return (f"removed {len(removed)} container(s) this job started ({names}); what was inside them is gone. Their logs "
+            f"and any --collect files are saved: `dgxq artifacts {job['id']}`. To keep a stack across steps, hold "
+            "a session: `dgxq session start --hold --reason TEXT`")
+
+
+def print_notes(response: dict) -> None:
+    """The daemon's advice on a submitted job, on stderr so JSON output stays clean."""
+    for note in response.get("notes") or []:
+        print(f"dgxq: note: {note}", file=sys.stderr)
+
+
 def describe(job: dict) -> str:
     who = f"{job.get('project') or '-'}/{job.get('owner') or '-'}"
     extra = " timed" if job.get("timed") else ""
@@ -258,7 +286,7 @@ def describe(job: dict) -> str:
     kind_tag = "" if kind == "gpu" else f" [{kind}]"
     fallback = job["argv"][0] if job.get("argv") else ("session" if job.get("session") else "job")
     return (f"#{job['id']} {job.get('label') or fallback}{kind_tag}"
-            f" ({who}, prio {job['priority']}{extra})")
+            f" ({who}, prio {job['priority']}{extra}){held_text(job)}")
 
 
 def exit_code_for(job: dict) -> int:
