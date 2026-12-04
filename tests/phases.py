@@ -25,7 +25,7 @@ PHASES = [
     ("ops", "Deploy, documentation and the harness",
      "A deploy is verified and reversible, the documentation lists every command and flag, and the test sandbox "
      "never touches the real machine.",
-     ["test_deploy", "test_docs", "test_harness", "test_phases"]),
+     ["test_deploy", "test_docs", "test_harness", "test_phases", "test_real_db"]),
     ("people", "Hold, free/busy and notifications",
      "A person holding the box is always honoured, busy and free are reported exactly, and what needs attention "
      "is surfaced without noise.",
