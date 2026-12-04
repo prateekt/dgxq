@@ -32,6 +32,10 @@ def classify(args: list[str], name: str = "") -> dict:
     exe = os.path.basename(args[0]).lower() if args else os.path.basename(name or "").lower()
     if "ollama" in exe or os.path.basename(name or "").lower().startswith("ollama"):
         return {"runtime": "ollama", "model": None}
+    # Ollama's own runner is the binary /usr/lib/ollama/llama-server. It is Ollama's, not a separate llama.cpp server
+    # somebody started. (A llama-server elsewhere that merely reads a blob from .ollama stays llama.cpp.)
+    if args and "/ollama/" in args[0].lower():
+        return {"runtime": "ollama", "model": None}
     if "vllm" in joined:
         model = _arg_after(args, "--model")
         if model is None:  # `vllm serve MODEL`
