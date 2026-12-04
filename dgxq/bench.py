@@ -136,6 +136,9 @@ def quiet_check(own_pgid=None, max_load=None, allow_projects=()) -> list[str]:
             if is_ollama(name) or (own_pgid is not None and pgrp_of(pid) == own_pgid):
                 continue
             offenders.append(f"foreign GPU process {name} (pid {pid})")
+        from . import orphans  # local: orphans imports this module
+        for orphan in orphans.find(apps, exclude=lambda pid: own_pgid is not None and pgrp_of(pid) == own_pgid):
+            offenders.append(orphans.describe(orphan))
     load = sysinfo.load_per_cpu()
     if load is not None and load > limit:
         offenders.append(f"CPU load {load:.2f} per core above {limit:.2f}")

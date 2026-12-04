@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from . import ollama, reaper, runtimes, sysinfo
+from . import ollama, orphans, reaper, runtimes, sysinfo
 
 
 def _mb(size_bytes) -> int:
@@ -31,6 +31,15 @@ def inventory(store) -> dict:
                            "keep_warm": reaper.keep_warm_active(store, url, name, now)})
         endpoints.append({"url": url, "reachable": True, "models": models})
     gpu = runtimes.holders(store)
+    if gpu:
+        # An Ollama runner with no model loaded is an orphan: say so, and never hide it as "Ollama's own".
+        orphan_pids = {o["pid"]: o for o in orphans.find(
+            [(h["pid"], h["name"], h["mb"]) for h in gpu],
+            exclude=lambda pid: any(h["pid"] == pid and h.get("job") for h in gpu))}
+        for h in gpu:
+            if h["pid"] in orphan_pids:
+                h["orphan"] = True
+                h["why"] = orphan_pids[h["pid"]]["why"]
     return {"endpoints": endpoints, "gpu_processes": gpu, "ram_available_mb": _round(sysinfo.mem_available_mb())}
 
 

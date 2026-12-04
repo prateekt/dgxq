@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Fixed
+
+- An Ollama runner left holding GPU memory with no model loaded was treated as Ollama's own, so `dgxq free` said the box was free while about 77 GB was held. It is now reported as an orphan: foreign GPU use in `free`, `doctor` and `models`, an `orphan_runner` alert, and a bench refuses to start beside it. It is never killed by dgxq.
+
 ## 0.4.0
 
 New in this release. Every feature that the daemon must honor has a capability, so a newer client refuses (exit 78)

@@ -129,6 +129,8 @@ Inside a job these are set: `DGXQ_PROGRESS`, `DGXQ_WORKTREE` and `DGXQ_CHECKOUT_
 3. Do not start verification on the Spark while a benchmark is running. Use `dgxq free` and wait.
 4. Add `--check` to a submit so a job whose directory, command, inputs, model, compose file or repository is not there is refused now, with the list of problems, instead of failing after the queue wait. `--dry-run` runs the same check, prints it, and queues nothing. A path from your laptop is the usual cause: use `--checkout` so the code is on the Spark.
 
+An Ollama process that holds GPU memory while Ollama has no model loaded is an orphan. It counts as foreign GPU use (exit 21, `FOREIGN GPU use: orphaned ...`), `dgxq models` marks it `ORPHAN`, the janitor raises an `orphan_runner` alert once, and a bench will not start beside it. dgxq never stops it. Tell the user, and they stop it (`sudo kill PID`). The rule waits `DGXQ_ORPHAN_GRACE_S` (default 300 s) so a model that is loading is not blamed, and it is silent while any model is resident.
+
 Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a queue job is running), 21 foreign GPU use (something outside the queue holds the GPU), 22 held, 23 unknown (`nvidia-smi` unreadable), 124 `wait-free` timed out.
 
 ## Read the result

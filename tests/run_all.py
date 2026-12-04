@@ -45,7 +45,7 @@ FAILURES = TESTS / ".last-failures.txt"
 FLAKY_LIMIT, FLAKY_DAYS = 3, 14
 COVERAGE_TARGET = 90.0  # percent, on every module in CORE
 CORE = ["store", "worker", "server", "reaper", "bench", "freeness", "workspace", "stacks", "models", "usage",
-        "progress", "reservations", "preflight", "triage", "notify", "ergonomics", "targets", "durable",
+        "progress", "reservations", "preflight", "triage", "orphans", "notify", "ergonomics", "targets", "durable",
         "ollama", "runtimes", "housekeeping", "stages", "provenance", "report", "fairness", "auth", "docker"]
 
 

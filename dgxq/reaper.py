@@ -15,7 +15,7 @@ import signal
 import threading
 import time
 
-from . import docker, ollama, sysinfo
+from . import docker, ollama, orphans, sysinfo
 from .bench import is_ollama
 
 
@@ -310,14 +310,31 @@ class Janitor(threading.Thread):
             os.environ.get("DGXQ_HOUSEKEEPING_S", "3600"))
         self.last_housekeeping = 0.0
         self.idle_since: dict = {}
+        self.orphans_seen: set = set()
         self.stopping = threading.Event()
         self.last_error = None
+
+    def watch_orphans(self) -> list[dict]:
+        """Alert once for each Ollama runner that holds GPU memory with nothing loaded. Never stops it: a person does."""
+        apps = sysinfo.compute_apps()
+        if apps is None:
+            return []
+        run_pids = {j["pid"] for j in self.store.running() if j.get("pid")}
+        found = orphans.find(apps, exclude=lambda pid: pid in run_pids)
+        current = {o["pid"] for o in found}
+        for orphan in found:
+            if orphan["pid"] not in self.orphans_seen:
+                self.store.add_event("alert", "orphan_runner", orphans.describe(orphan) + "; stop it by hand",
+                                     orphan)
+        self.orphans_seen = current
+        return found
 
     def run(self):
         while not self.stopping.is_set():
             try:
                 self.sweep()
                 self.sweep_stacks()
+                self.watch_orphans()
                 self.housekeep()
                 self.last_error = None
             except Exception as exc:  # the janitor must never die quietly

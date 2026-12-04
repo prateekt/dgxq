@@ -894,8 +894,10 @@ def cmd_models(args) -> int:
         print("GPU processes:")
         for h in holders:
             mine = f" job #{h['job']}" if h.get("job") else (" (from an earlier job)" if h.get("from_a_job") else "")
+            orphan = f"  ORPHAN: {h['why']}, not stopped (dgxq never kills a process it did not start)" \
+                if h.get("orphan") else ""
             print(f"  {h['runtime']:<10} pid {h['pid']:<8} {h['mb'] or 0:>8.0f} MB  "
-                  f"{h['model'] or h['name']}{mine}")
+                  f"{h['model'] or h['name']}{mine}{orphan}")
     else:
         print("GPU processes: none")
     if data.get("ram_available_mb") is not None:

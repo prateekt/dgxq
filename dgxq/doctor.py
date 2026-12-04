@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from . import guardrails, ollama, reaper, sysinfo
+from . import orphans
 from .bench import is_ollama
 
 MIN_FREE_DISK_MB = 1024
@@ -58,6 +59,7 @@ def report(store, home, worker=None, janitor=None) -> dict:
         checks.append(_check("gpu_users", False, "compute processes unreadable"))
     else:
         foreign = [f"{name} (pid {pid})" for pid, name, _ in apps if not is_ollama(name)]
+        foreign += [orphans.describe(o) for o in orphans.find(apps)]
         checks.append(_check("gpu_users", not foreign, "none" if not foreign else "; ".join(foreign)))
     throttled = sysinfo.gpu_throttled()
     checks.append(_check("gpu_throttle", throttled is False, "not throttled" if throttled is False

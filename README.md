@@ -159,6 +159,10 @@ A job cannot leave a server running on purpose. To keep a model warm, use `--kee
 
 Queue order is: jobs marked `front` first; then priority, which rises by one level for every `DGXQ_AGING_S` seconds a job waits; then owner round-robin, where the owner with fewer starts in the last 24 hours goes first; then submission order.
 
+### Orphaned Ollama runners
+
+An Ollama runner holding GPU memory with no model loaded is reported, not hidden. `dgxq free` and `status --brief` say `FOREIGN GPU use: orphaned ... (pid N)` (exit 21), `dgxq doctor` lists it under `gpu_users`, `dgxq models` marks it `ORPHAN`, the janitor raises one `orphan_runner` alert per process, and a bench refuses to start beside it. The rule is narrow on purpose: it is silent while any model is resident (a runner cannot be tied to a model), while Ollama cannot be asked, for a process a job owns, and for a runner younger than `DGXQ_ORPHAN_GRACE_S` (default 300). dgxq never signals an orphan. Stopping it needs a person with the rights to stop a root process.
+
 ### Catching mistakes early
 
 `--check` on a submit runs a read-only preflight at the daemon: the working directory exists, the command resolves on `PATH` (or in the job's `VIRTUAL_ENV`), `--require-input` files exist and match their hashes, the `--model` is installed on a reachable Ollama endpoint, the `--needs-stack` compose file exists, and a local `--checkout` repository and ref exist. Any problem refuses the job with HTTP 422 and the full list, so nothing is queued. Remote repositories are never contacted, and a check that cannot be answered (an Ollama that is down) is not reported as a problem. `--dry-run` does the same check, prints it, queues nothing, and exits 2 when there are problems. A job queued with `--check` is checked again when it reaches the front of the queue.

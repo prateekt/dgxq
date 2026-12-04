@@ -4,7 +4,8 @@ Precedence, first match wins:
   held     a person set a hold (dgxq hold). Nothing new starts, whatever the GPU is doing.
   reserved someone booked the GPU for now (dgxq reserve). Only that owner's gpu and bench jobs start.
   busy     a gpu or bench job from the queue is running.
-  foreign  a GPU compute process that is not from the queue or Ollama (a stray trainer, another stack).
+  foreign  a GPU compute process that is not from the queue or Ollama (a stray trainer, another stack), or an
+           Ollama runner left holding GPU memory with no model loaded (an orphan; see orphans.py).
   unknown  nvidia-smi could not be read, so nobody can say the GPU is free.
   free     none of the above. Light (no-GPU) jobs do not make the box busy.
 """
@@ -13,7 +14,7 @@ from __future__ import annotations
 
 import time
 
-from . import reservations, sysinfo
+from . import orphans, reservations, sysinfo
 from .bench import is_ollama, pgrp_of
 
 EXIT_FREE = 0
@@ -48,12 +49,18 @@ def report(store, now: float | None = None) -> dict:
     own_pids = {j["pid"] for j in running if j.get("pid")}
     own_pgids = {pgrp_of(pid) for pid in own_pids} - {None}
     apps = sysinfo.compute_apps()
+    def ours(pid):
+        return pid in own_pids or pgrp_of(pid) in own_pgids
+
     foreign = []
     if apps is not None:
         for pid, name, _mem in apps:
-            if is_ollama(name) or pid in own_pids or pgrp_of(pid) in own_pgids:
+            if is_ollama(name) or ours(pid):
                 continue
             foreign.append({"pid": pid, "name": name})
+        for orphan in orphans.find(apps, exclude=ours):
+            foreign.append({"pid": orphan["pid"], "name": orphan["name"], "orphan": True, "why": orphan["why"],
+                            "mb": orphan["mb"]})
 
     reservation = reservations.active(store, now)
     coming = reservations.upcoming(store, now)
@@ -110,7 +117,8 @@ def brief(rep: dict, now: float | None = None) -> str:
         parts.append(f"BUSY #{job['id']} {job['label']!r} ({job['owner'] or 'anon'}, {job['kind']}, "
                      f"{_age(job['run_s'] or 0)}){more}")
     elif state == "foreign":
-        names = ", ".join(f"{f['name']} (pid {f['pid']})" for f in rep["foreign"])
+        names = ", ".join(f"{'orphaned ' if f.get('orphan') else ''}{f['name']} (pid {f['pid']})"
+                          for f in rep["foreign"])
         parts.append(f"FOREIGN GPU use: {names}")
     else:
         parts.append("UNKNOWN: nvidia-smi unreadable")
