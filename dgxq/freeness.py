@@ -2,6 +2,7 @@
 
 Precedence, first match wins:
   held     a person set a hold (dgxq hold). Nothing new starts, whatever the GPU is doing.
+  reserved someone booked the GPU for now (dgxq reserve). Only that owner's gpu and bench jobs start.
   busy     a gpu or bench job from the queue is running.
   foreign  a GPU compute process that is not from the queue or Ollama (a stray trainer, another stack).
   unknown  nvidia-smi could not be read, so nobody can say the GPU is free.
@@ -12,7 +13,7 @@ from __future__ import annotations
 
 import time
 
-from . import sysinfo
+from . import reservations, sysinfo
 from .bench import is_ollama, pgrp_of
 
 EXIT_FREE = 0
@@ -20,10 +21,11 @@ EXIT_BUSY = 20
 EXIT_FOREIGN = 21
 EXIT_UNKNOWN = 23
 EXIT_HELD = 22
+EXIT_RESERVED = 24
 EXIT_WAIT_TIMEOUT = 124
 
 EXIT_CODES = {"free": EXIT_FREE, "busy": EXIT_BUSY, "foreign": EXIT_FOREIGN,
-              "unknown": EXIT_UNKNOWN, "held": EXIT_HELD}
+              "unknown": EXIT_UNKNOWN, "held": EXIT_HELD, "reserved": EXIT_RESERVED}
 
 
 def _age(seconds: float) -> str:
@@ -53,8 +55,12 @@ def report(store, now: float | None = None) -> dict:
                 continue
             foreign.append({"pid": pid, "name": name})
 
+    reservation = reservations.active(store, now)
+    coming = reservations.upcoming(store, now)
     if hold is not None:
         state = "held"
+    elif reservation is not None:
+        state = "reserved"
     elif gpu_jobs:
         state = "busy"
     elif foreign:
@@ -70,6 +76,8 @@ def report(store, now: float | None = None) -> dict:
         "state": state,
         "exit_code": EXIT_CODES[state],
         "hold": hold,
+        "reservation": reservation,
+        "next_reservation": coming,
         "gpu_jobs": busy_jobs,
         "light_running": len(light_jobs),
         "queued": len(queued),
@@ -92,6 +100,10 @@ def brief(rep: dict, now: float | None = None) -> str:
         held = rep["hold"]
         parts.append(f"HELD until {time.strftime('%a %H:%M', time.localtime(held['until']))}"
                      f" ({_age(held['until'] - now)} left): {held['reason']}")
+    elif state == "reserved":
+        booked = rep["reservation"]
+        parts.append(f"RESERVED for {booked['owner']} until {time.strftime('%a %H:%M', time.localtime(booked['end']))}"
+                     f" ({_age(booked['end'] - now)} left): {booked['reason']}")
     elif state == "busy":
         job = rep["gpu_jobs"][0]
         more = f" +{len(rep['gpu_jobs']) - 1} more" if len(rep["gpu_jobs"]) > 1 else ""
@@ -104,5 +116,9 @@ def brief(rep: dict, now: float | None = None) -> str:
         parts.append("UNKNOWN: nvidia-smi unreadable")
     if rep["light_running"]:
         parts.append(f"{rep['light_running']} light job(s) running")
+    coming = rep.get("next_reservation")
+    if coming:
+        parts.append(f"next reserved for {coming['owner']} from "
+                     f"{time.strftime('%a %H:%M', time.localtime(coming['start']))}")
     parts.append(f"{rep['queued']} queued")
     return " | ".join(parts)

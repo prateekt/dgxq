@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import CAPABILITIES, __version__
 from .store import TERMINAL, Store
-from . import auth, durable, ergonomics, models, notify, ollama, reaper, sdnotify, stacks, usage, webhook, workspace
+from . import auth, durable, ergonomics, models, notify, ollama, reaper, reservations, sdnotify, stacks, usage, webhook, workspace
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -300,6 +300,7 @@ class Handler(BaseHTTPRequestHandler):
                     "lanes": store.lanes(),
                     "control": store.control_state(),
                     "hold": store.hold(),
+                    "reservations": reservations.listing(store),
                     "queued": self._queued_with_eta(),
                     "recent": store.recent(5),
                     "daemon": {"version": __version__, "capabilities": list(CAPABILITIES),
@@ -370,6 +371,22 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [e for e in store.events(since=since, limit=limit * 20 + 200)
                         if e["kind"] not in notify.ROUTINE_KINDS]
                 return self.send_json(200, {"events": rows[:limit]})
+            if method == "GET" and path == "/v1/reservations":
+                return self.send_json(200, {"reservations": reservations.listing(store)})
+            if method == "POST" and path == "/v1/reserve":
+                body = self.read_json()
+                name, admin = self.who()
+                if body.get("action") == "release":
+                    try:
+                        released = reservations.release(store, int(body.get("id")), by=name, admin=admin)
+                    except PermissionError as exc:
+                        return self.send_json(403, {"error": str(exc)})
+                    self.ctx.worker.wake.set()
+                    return self.send_json(200, {"id": body.get("id"), "released": released})
+                owner = body.get("owner") if admin and body.get("owner") else name
+                booking = reservations.create(store, owner, body.get("seconds") or 0, body.get("reason"),
+                                              start_in=body.get("start_in") or 0, by=name, admin=admin)
+                return self.send_json(201, booking)
             if method == "GET" and path == "/v1/usage":
                 now = store.clock()
                 since = notify.parse_since(query.get("since", ["7d"])[0], now)

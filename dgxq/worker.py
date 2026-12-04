@@ -22,7 +22,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import ergonomics, models, notify, provenance, runtimes, stacks, stages, workspace
+from . import (ergonomics, models, notify, progress, provenance, reservations, runtimes, stacks, stages,
+               workspace)
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -256,10 +257,16 @@ class Worker(threading.Thread):
         if self.store.hold() is not None:
             return started  # a person has the box: agents queue behind the hold
         boot_quarantined = self.boot.quarantine() is not None
+        now = self.store.clock()
+        booked = reservations.active(self.store, now) is not None or reservations.upcoming(self.store, now) is not None
         with self.lock:
             busy = dict(self.active)
             for job in self.store.queued():
                 kind = job["kind"]
+                if booked and reservations.blocks(
+                        self.store, job, now,
+                        ergonomics.run_estimate(self.store, job["label"], kind) if kind in ("gpu", "bench") else None):
+                    continue  # someone else's window: it stays queued, and starts when the window ends
                 if job["after_ids"]:
                     state, why = ergonomics.dependency_state(self.store, job)
                     if state == "blocked":
@@ -495,6 +502,7 @@ class Worker(threading.Thread):
         env["DGXQ_PROJECT"] = job["project"] or ""
         env["DGXQ_JOB_DIR"] = str(job_dir)
         env["DGXQ_STAGE_FILE"] = str(job_dir / "stages.jsonl")
+        env["DGXQ_PROGRESS"] = str(job_dir / "progress.json")
         env["DGXQ_ATTEMPT"] = str(job["attempts"] + 1)
         log_path = self.log_path(job_id)
         exit_path = job_dir / "exit.json"
@@ -793,6 +801,7 @@ class Worker(threading.Thread):
         max_log = _env_float("DGXQ_LOG_MAX_MB", 512) * 1024 * 1024
         run_floor = _env_float("DGXQ_RUN_MEM_FLOOR_MB", 0)
         started = time.monotonic()
+        progress_state = {"path": self.job_dir(job_id) / "progress.json", "mtime": None, "wrote": 0.0}
         stall_hold = started  # no stall check before this time: a thermal resume restarts the idle clock
         low_mem_checks = 0
         stop_reason = None
@@ -835,6 +844,7 @@ class Worker(threading.Thread):
                 self.terminate(proc)
                 rc = proc.poll()
                 break
+            self._poll_progress(job_id, progress_state)
             try:
                 proc.wait(timeout=0.25)  # returns the moment the job exits; the timeout is the watchdog tick
             except subprocess.TimeoutExpired:
@@ -843,6 +853,21 @@ class Worker(threading.Thread):
             return rc, ("done" if rc == 0 else "failed"), None
         state, reason = stop_reason
         return rc, state, reason
+
+    def _poll_progress(self, job_id, state) -> None:
+        """Copy the job's progress file into the store when it changes, at most once a second. Never raises: a job
+        that writes garbage loses its progress line, not its run."""
+        try:
+            mtime = state["path"].stat().st_mtime_ns
+            if mtime == state["mtime"] or time.monotonic() - state["wrote"] < 1.0:
+                return
+            state["mtime"] = mtime
+            state["wrote"] = time.monotonic()
+            report = progress.parse(state["path"].read_text(errors="replace")[:4000], self.store.clock())
+            if report:
+                self.store.update(job_id, progress=report)
+        except (OSError, ValueError):
+            pass
 
     @staticmethod
     def _log_size(path: Path) -> int:

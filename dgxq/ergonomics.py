@@ -46,6 +46,10 @@ def queued_eta(store, running: list[dict], queued: list[dict]) -> dict[int, floa
     gpu_busy = [j for j in running if (j.get("kind") or "gpu") in ("gpu", "bench")]
     t = 0.0
     for job in gpu_busy:
+        left = job.get("progress_eta_s")  # what the job itself reports beats what history says
+        if left is not None:
+            t += left
+            continue
         est = run_estimate(store, job["label"], job.get("kind") or "gpu")
         t += max(0.0, (est or 0.0) - (job.get("run_s") or 0.0))
     for job in queued:

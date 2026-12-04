@@ -1,0 +1,89 @@
+"""Job progress: a job writes how far along it is, and the queue turns that into an ETA.
+
+The job writes JSON to $DGXQ_PROGRESS (or runs `dgxq progress 42`): {"percent": 42, "message": "decoding"}, or
+{"done": 210, "total": 500}. The worker reads it while the job runs. An ETA is shown only while the report is fresh,
+because a job that said 50% an hour ago and has said nothing since has no honest estimate.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+
+FRESH_S = 600.0  # a report older than this gives no ETA
+
+
+def parse(text: str, now: float) -> dict | None:
+    """A sanitized report, or None when the text says nothing usable. Never raises."""
+    try:
+        raw = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    percent = raw.get("percent")
+    done, total = raw.get("done"), raw.get("total")
+    if percent is None and _num(done) and _num(total) and total > 0:
+        percent = 100.0 * done / total
+    if percent is not None and not _num(percent):
+        percent = None
+    if percent is None and not raw.get("message"):
+        return None
+    out = {"percent": None if percent is None else round(min(100.0, max(0.0, float(percent))), 1),
+           "message": str(raw["message"])[:120] if raw.get("message") else None, "updated_at": now}
+    if _num(done) and _num(total) and total > 0:
+        out["done"], out["total"] = float(done), float(total)
+    return out
+
+
+def _num(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def write(path, percent=None, message=None, done=None, total=None) -> None:
+    """Atomically replace the progress file, so the worker never reads half of it."""
+    body = {k: v for k, v in (("percent", percent), ("message", message), ("done", done), ("total", total))
+            if v is not None}
+    target = Path(path)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(body))
+    os.replace(tmp, target)
+
+
+def remaining_s(job: dict, now: float) -> float | None:
+    """Seconds left by a straight line from the reported percent, or None when it would be a guess."""
+    report = job.get("progress") or {}
+    percent, updated = report.get("percent"), report.get("updated_at")
+    run_s = job.get("run_s")
+    if not _num(percent) or percent < 1 or percent >= 100 or not run_s or run_s <= 0:
+        return None
+    if updated is None or now - updated > FRESH_S:
+        return None
+    return round(run_s * (100.0 - percent) / percent, 1)
+
+
+def text(job: dict) -> str:
+    """'42%, decoding, about 3m left' for a status line, or ''."""
+    report = job.get("progress") or {}
+    if not report:
+        return ""
+    parts = []
+    if report.get("percent") is not None:
+        parts.append(f"{report['percent']:.0f}%")
+    if report.get("message"):
+        parts.append(report["message"])
+    left = job.get("progress_eta_s")
+    if left is not None:
+        parts.append(f"about {_dur(left)} left")
+    return ", ".join(parts)
+
+
+def _dur(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    if seconds < 90:
+        return f"{seconds}s"
+    if seconds < 90 * 60:
+        return f"{seconds // 60}m"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"

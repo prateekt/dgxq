@@ -80,6 +80,8 @@ Check the box:
 | `dgxq fit MODEL [--extra-mb N] [--url URL] [--json]` | would the model fit in the memory free now? Exit 0 fits or already loaded, 1 does not fit, 66 not installed, 69 no endpoint answered. Use `--extra-mb` for context room. Run it before you queue a big model, it is the rule admission applies |
 | `dgxq pull MODEL [--url URL] [--no-wait]` | download a model as a queued no-GPU job (it runs beside GPU work, not beside a bench) and follow its log. Never `ollama pull` on the Spark yourself |
 | `dgxq usage [--since 7d] [--by project\|owner\|label\|kind\|model] [--rate PRICE] [--json] [--csv]` | GPU-hours, energy and energy above idle by project, owner and so on. It states how much of the GPU time had power measured (only `--timed` and `--bench` jobs do), so say that coverage when you quote an energy figure |
+| `dgxq progress PERCENT [-m TEXT]`, `dgxq progress --done N --total M` | inside a job: report how far along it is. `dgxq status` shows it and the queue uses it for the ETA. Outside a job it does nothing, so a script can call it unconditionally. Without the client, write `{"percent": 42, "message": "decoding"}` to `$DGXQ_PROGRESS` |
+| `dgxq reserve --for 2h [--in 30m] --reason TEXT`, `dgxq reserve`, `dgxq reserve --release ID` | book the GPU for a window: other owners' gpu and bench jobs wait, yours run, light jobs are unaffected, and a running job is never stopped. A job whose history says it cannot finish before a window opens waits for it. `dgxq free` then exits 24. Owners get at most 12 h and 3 windows. Release it when you are done |
 | `dgxq stacks [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
 | `dgxq pins` / `pin <model>` / `unpin <model>` | keep a model resident for a long session; remove your own pin when done |
 
@@ -118,7 +120,7 @@ Provenance is recorded for you on every job (`metrics.provenance` in `dgxq show`
 
 Stage timers: call `dgxq stage load`, `dgxq stage decode` ... at the points you want timed. When the job ends, `dgxq report <id>` shows each stage's time and share, and, for `--timed` and `--bench` jobs, its average and max power, energy, and peak RAM taken from the box. Without the client, append `{"stage": "load", "ts": <epoch seconds>}` as a line to `$DGXQ_STAGE_FILE`. Use stages on every benchmark: "decode took 80% of the run at 150 W" is the finding, not the total.
 
-Inside a job these are set: `DGXQ_WORKTREE` and `DGXQ_CHECKOUT_SHA` (with `--checkout`), `DGXQ_JOB_ID`, `DGXQ_RUN_ID`, `DGXQ_LABEL`, `DGXQ_PROJECT`, `DGXQ_JOB_DIR` (write results and artifacts here), `DGXQ_STAGE_FILE`, `DGXQ_ATTEMPT`.
+Inside a job these are set: `DGXQ_PROGRESS`, `DGXQ_WORKTREE` and `DGXQ_CHECKOUT_SHA` (with `--checkout`), `DGXQ_JOB_ID`, `DGXQ_RUN_ID`, `DGXQ_LABEL`, `DGXQ_PROJECT`, `DGXQ_JOB_DIR` (write results and artifacts here), `DGXQ_STAGE_FILE`, `DGXQ_ATTEMPT`.
 
 ## Before you start
 

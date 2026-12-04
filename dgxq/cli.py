@@ -18,6 +18,8 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
+from . import progress
+
 DEFAULT_URL = "http://127.0.0.1:7878"
 FORWARD_ENV = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "LD_LIBRARY_PATH",
                "PYTHONPATH", "HF_HOME", "CUDA_VISIBLE_DEVICES", "OLLAMA_HOST")
@@ -672,11 +674,18 @@ def cmd_status(args) -> int:
     if held:
         print(f"HOLD     {held['reason']} (until {time.strftime('%H:%M', time.localtime(held['until']))}, "
               f"{duration(held['until'] - time.time())} left; by {held.get('by') or 'admin'})")
+    for booked in data.get("reservations") or []:
+        start = time.strftime("%a %H:%M", time.localtime(booked["start"]))
+        end = time.strftime("%H:%M", time.localtime(booked["end"]))
+        when = "RESERVED" if booked["start"] <= time.time() else "RESERVED LATER"
+        print(f"{when:<8} for {booked['owner']} {start} to {end}: {booked['reason']}")
     running = data.get("running_all") or ([data["running"]] if data["running"] else [])
     if not running:
         print("RUNNING  none (box is empty)")
     for job in running:
-        print(f"RUNNING  {describe(job)} running {duration(job['run_s'])} lane={job.get('kind') or 'gpu'}")
+        note = progress.text(job)
+        print(f"RUNNING  {describe(job)} running {duration(job['run_s'])} lane={job.get('kind') or 'gpu'}"
+              + (f" [{note}]" if note else ""))
     for job in data["queued"]:
         eta = "" if job.get("eta_s") is None else f" eta ~{duration(job['eta_s'])}"
         print(f"QUEUED   {describe(job)} position {job['position']} waiting {duration(job['queue_wait_s'])}{eta}")
@@ -961,6 +970,46 @@ def cmd_usage(args) -> int:
     return 0
 
 
+def cmd_reserve(args) -> int:
+    require_capabilities({"reserve": "dgxq reserve"})
+    if args.release is not None:
+        result = api("POST", "/v1/reserve", {"action": "release", "id": args.release})
+        print(f"reservation {args.release} " + ("released" if result["released"] else "was not found or had ended"))
+        return 0 if result["released"] else EX_NOINPUT
+    if not args.duration:
+        rows = api("GET", "/v1/reservations")["reservations"]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        if not rows:
+            print("no reservations")
+        for r in rows:
+            start = time.strftime("%a %H:%M", time.localtime(r["start"]))
+            end = time.strftime("%a %H:%M", time.localtime(r["end"]))
+            state = "NOW" if r["start"] <= time.time() else "later"
+            print(f"#{r['id']:<4} {state:<6} {start} to {end}  {r['owner']}: {r['reason']}")
+        return 0
+    from . import reservations
+    try:
+        seconds = reservations.parse_duration(args.duration)
+        start_in = reservations.parse_duration(args.start_in) if args.start_in else 0.0
+    except ValueError as exc:
+        die(str(exc), EX_USAGE)
+    if not args.reason:
+        die("--reason is required: it is shown to everyone who asks for the box", EX_USAGE)
+    body = {"seconds": seconds, "start_in": start_in, "reason": args.reason}
+    if args.owner:
+        body["owner"] = args.owner
+    else:
+        body["owner"] = default_owner()
+    booking = api("POST", "/v1/reserve", body)
+    start = time.strftime("%a %H:%M", time.localtime(booking["start"]))
+    end = time.strftime("%a %H:%M", time.localtime(booking["end"]))
+    print(f"reservation #{booking['id']}: {booking['owner']} from {start} to {end}. Release it with "
+          f"`dgxq reserve --release {booking['id']}` when you are done.")
+    return 0
+
+
 def cmd_stacks(args) -> int:
     require_capabilities({"stack": "dgxq stacks"})
     rows = api("GET", "/v1/stacks")["stacks"]
@@ -974,6 +1023,25 @@ def cmd_stacks(args) -> int:
         who = ", ".join(f"#{h['id']} ({h['state']})" for h in row["holders"]) or "nobody"
         owned = "started by dgxq" if row.get("started_by_dgxq") else "was already running"
         print(f"{row['project']}: {owned}, needed by {who}")
+    return 0
+
+
+def cmd_progress(args) -> int:
+    """Tell the queue how far this job is. Like `stage`, it does nothing outside a job, so a script can call it
+    unconditionally and run unchanged on a laptop."""
+    path = args.file or os.environ.get("DGXQ_PROGRESS")
+    if not path:
+        print("dgxq progress: not inside a dgxq job (DGXQ_PROGRESS is not set); nothing recorded", file=sys.stderr)
+        return 0
+    if args.percent is None and args.done is None and not args.message:
+        die("give a percent, --done and --total, or --message")
+    if (args.done is None) != (args.total is None):
+        die("--done and --total go together")
+    try:
+        progress.write(path, percent=args.percent, message=args.message, done=args.done, total=args.total)
+    except OSError as exc:
+        print(f"dgxq progress: cannot write {path}: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1294,6 +1362,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.add_argument("--csv", action="store_true")
     p.set_defaults(func=cmd_usage)
+
+    p = sub.add_parser("progress", help="inside a job: report how far along it is (shown in status, drives the ETA)")
+    p.add_argument("percent", nargs="?", type=float, help="0 to 100")
+    p.add_argument("-m", "--message", help="what it is doing, up to 120 characters")
+    p.add_argument("--done", type=float, help="items finished (with --total, gives the percent)")
+    p.add_argument("--total", type=float)
+    p.add_argument("--file", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_progress)
+
+    p = sub.add_parser("reserve", help="book the GPU for a window: others' gpu and bench jobs wait, yours run")
+    p.add_argument("--for", dest="duration", metavar="DURATION", help="how long: 90m, 2h, 1d")
+    p.add_argument("--in", dest="start_in", metavar="DELAY", help="start later: 30m, 4h (default now)")
+    p.add_argument("--reason", help="why, shown to everyone who asks for the box")
+    p.add_argument("--owner", help="whose jobs may run in it (default you; only the admin can book for someone else)")
+    p.add_argument("--release", type=int, metavar="ID", help="end a reservation early")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_reserve)
 
     p = sub.add_parser("stacks", help="compose stacks dgxq brought up for jobs, and who still needs them")
     p.add_argument("--json", action="store_true")

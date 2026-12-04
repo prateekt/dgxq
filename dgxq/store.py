@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import fairness
+from . import fairness, progress
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
@@ -230,6 +230,8 @@ class Store:
         # Run time starts when the process starts, so preflight and baselines are not counted.
         run_start = job["run_started_at"] or job["started_at"]
         job["run_s"] = round((job["ended_at"] or now) - run_start, 3) if run_start else None
+        if job["state"] == "running":
+            job["progress_eta_s"] = progress.remaining_s(job, now)
         return job
 
     # -- jobs: writes -------------------------------------------------
