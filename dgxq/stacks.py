@@ -91,7 +91,12 @@ def _is_up(project, file) -> tuple[bool, bool, bool]:
     """(everything running/healthy or cleanly exited 0, anything running, docker answered)."""
     rows = docker.compose_rows(project, file)
     if rows is None:
-        return False, False, False
+        # `compose ps` cannot read the file here (a checkout with no .env fails to interpolate). Ask docker
+        # which containers of the project run, so a stack that is already up is still seen as up.
+        running = docker.project_running(project)
+        if running is None:
+            return False, False, False
+        return False, bool(running), True
     if not rows:
         return False, False, True
     any_running = any(str(r.get("State", "")).lower() == "running" for r in rows)

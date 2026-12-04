@@ -225,6 +225,17 @@ def compose_full(project, compose_file, action, extra=(), timeout=900.0):
     return _run_full(["compose", "-p", project, "-f", compose_file, action, *extra], timeout=timeout)
 
 
+def project_running(project) -> bool | None:
+    """True when a container of this compose project is running. Asks docker directly, by the
+    compose project label, so it works when `compose ps` cannot parse the file (for example a
+    checkout with no .env). None when docker cannot be asked."""
+    rc, out = _run(["ps", "-q", "--filter", f"label=com.docker.compose.project={project}",
+                    "--filter", "status=running"])
+    if rc is None or rc != 0:
+        return None
+    return bool(out.strip())
+
+
 def compose_rows(project, compose_file, include_all=False):
     extra = ["-a", "--format", "json"] if include_all else ["--format", "json"]
     rc, out = _run(["compose", "-p", project, "-f", compose_file, "ps", *extra])

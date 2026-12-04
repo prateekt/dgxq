@@ -40,6 +40,23 @@ class ValidateTest(unittest.TestCase):
             validate_submission({"argv": ["true"], "stack": "nope"})
 
 
+class IsUpWhenComposeCannotReadTest(unittest.TestCase):
+    def test_a_running_project_is_seen_through_docker_when_compose_cannot_parse_the_file(self):
+        with mock.patch.object(stacks.docker, "compose_rows", return_value=None), \
+                mock.patch.object(stacks.docker, "project_running", return_value=True):
+            self.assertEqual(stacks._is_up("p", "c.yaml"), (False, True, True))
+
+    def test_a_stopped_project_is_down_and_docker_answered(self):
+        with mock.patch.object(stacks.docker, "compose_rows", return_value=None), \
+                mock.patch.object(stacks.docker, "project_running", return_value=False):
+            self.assertEqual(stacks._is_up("p", "c.yaml"), (False, False, True))
+
+    def test_docker_unreachable_is_unknown(self):
+        with mock.patch.object(stacks.docker, "compose_rows", return_value=None), \
+                mock.patch.object(stacks.docker, "project_running", return_value=None):
+            self.assertEqual(stacks._is_up("p", "c.yaml"), (False, False, False))
+
+
 class StackBase(QueueBase):
     def setUp(self):
         super().setUp()
