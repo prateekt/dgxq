@@ -185,6 +185,45 @@ class AcquireTest(StackBase):
         self.assertEqual([(r["project"], r["started_by_dgxq"], [h["id"] for h in r["holders"]]) for r in rows],
                          [("p", True, [job])])
 
+    def test_one_shot_init_container_exiting_zero_still_brings_stack_up(self):
+        job = self.store.submit(argv=["true"], label="t", cwd=str(self.dir), stack=stack())
+        rows_after = [
+            {"Service": "ollama-init", "State": "exited", "ExitCode": 0, "Health": ""},
+            {"Service": "api", "State": "running", "Health": "healthy"},
+        ]
+        with mock.patch.object(stacks.docker, "compose_full", return_value=(1, "", "container p-ollama-init-1 exited (0)")), \
+             mock.patch.object(stacks.docker, "compose_rows", side_effect=[[], rows_after]):
+            info = stacks.acquire(self.home, self.store, job, stack(), self.dir)
+        self.assertTrue(info["started_now"])
+        self.assertTrue(info["owned"])
+
+    def test_one_shot_init_wait_fails_and_tears_down_when_another_service_is_unhealthy(self):
+        job = self.store.submit(argv=["true"], label="t", cwd=str(self.dir), stack=stack())
+        rows_bad = [
+            {"Service": "ollama-init", "State": "exited", "ExitCode": 0, "Health": ""},
+            {"Service": "api", "State": "running", "Health": "unhealthy"},
+        ]
+        with mock.patch.object(stacks.docker, "compose_full", side_effect=[
+            (1, "", "container p-ollama-init-1 exited (0)"),
+            (0, "", ""),  # compose down
+        ]) as full_mock, mock.patch.object(stacks.docker, "compose_rows", side_effect=[[], rows_bad]):
+            with self.assertRaises(stacks.StackError) as caught:
+                stacks.acquire(self.home, self.store, job, stack(), self.dir)
+        self.assertIn("api is unhealthy", str(caught.exception))
+        self.assertEqual(full_mock.call_args_list[-1].args[2], "down")
+
+    def test_one_shot_init_wait_fails_on_nonzero_exit_and_timeout(self):
+        rows_crash = [{"Service": "migrate", "State": "exited", "ExitCode": 2, "Health": ""}]
+        with mock.patch.object(stacks.docker, "compose_rows", return_value=rows_crash):
+            ok, why = stacks._wait_after_init_exit("p", "c.yaml", 10**12)
+        self.assertFalse(ok)
+        self.assertIn("migrate exited (exit 2)", why)
+        rows_starting = [{"Service": "api", "State": "running", "Health": "starting"}]
+        with mock.patch.object(stacks.docker, "compose_rows", return_value=rows_starting):
+            ok, why = stacks._wait_after_init_exit("p", "c.yaml", 0.0)
+        self.assertFalse(ok)
+        self.assertIn("timed out waiting for", why)
+
 
 class OrphanTest(StackBase):
     def test_a_stack_nobody_needs_is_taken_down_by_the_sweep_only_if_dgxq_started_it(self):

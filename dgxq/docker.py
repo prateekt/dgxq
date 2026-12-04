@@ -109,8 +109,9 @@ def compose_full(project, compose_file, action, extra=(), timeout=900.0):
     return _run_full(["compose", "-p", project, "-f", compose_file, action, *extra], timeout=timeout)
 
 
-def compose_rows(project, compose_file):
-    rc, out = _run(["compose", "-p", project, "-f", compose_file, "ps", "--format", "json"])
+def compose_rows(project, compose_file, include_all=False):
+    extra = ["-a", "--format", "json"] if include_all else ["--format", "json"]
+    rc, out = _run(["compose", "-p", project, "-f", compose_file, "ps", *extra])
     if rc != 0:
         return None
     rows = []

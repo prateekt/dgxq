@@ -61,14 +61,51 @@ def _write_state(home, project, state) -> None:
     os.replace(tmp, path)
 
 
+def _row_ok(row: dict) -> bool:
+    state = str(row.get("State", "")).lower()
+    health = str(row.get("Health", "") or "none").lower()
+    if state == "running":
+        return health in ("", "none", "healthy")
+    return state == "exited" and row.get("ExitCode") == 0
+
+
+def _row_failed(row: dict) -> str | None:
+    name = row.get("Service") or row.get("Name") or "container"
+    state = str(row.get("State", "")).lower()
+    health = str(row.get("Health", "") or "none").lower()
+    if health == "unhealthy":
+        return f"{name} is unhealthy"
+    if state in ("dead", "exited") and row.get("ExitCode") != 0:
+        return f"{name} {state} (exit {row.get('ExitCode')})"
+    return None
+
+
 def _is_up(project, file) -> tuple[bool, bool]:
-    """(everything running, anything running)."""
+    """(everything running/healthy or cleanly exited 0, anything running)."""
     rows = docker.compose_rows(project, file)
     if not rows:
         return False, False
-    running = [r for r in rows if str(r.get("State", "")).lower() == "running"
-               and str(r.get("Health", "") or "none").lower() in ("", "none", "healthy")]
-    return len(running) == len(rows), any(str(r.get("State", "")).lower() == "running" for r in rows)
+    any_running = any(str(r.get("State", "")).lower() == "running" for r in rows)
+    return bool(any_running and all(_row_ok(r) for r in rows)), any_running
+
+
+def _wait_after_init_exit(project, file, deadline: float) -> tuple[bool, str | None]:
+    """Docker Compose `--wait` exits 1 when a one-shot init container finishes with code 0.
+    Wait until every long-lived service is running/healthy and every init container exited 0."""
+    while True:
+        rows = docker.compose_rows(project, file, include_all=True)
+        if rows:
+            bad = [msg for r in rows if (msg := _row_failed(r))]
+            if bad:
+                return False, "; ".join(bad[:4])
+            any_running = any(str(r.get("State", "")).lower() == "running" for r in rows)
+            if any_running and all(_row_ok(r) for r in rows):
+                return True, None
+        if time.monotonic() >= deadline:
+            pending = [f"{r.get('Service') or r.get('Name')} ({r.get('State')}/{r.get('Health') or 'none'})"
+                       for r in (rows or []) if not _row_ok(r)]
+            return False, "timed out waiting for: " + (", ".join(pending[:6]) or "containers")
+        time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
 
 
 def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
@@ -93,7 +130,14 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
             ours = bool(state and state.get("started_by_dgxq"))
         else:
             wait = float(stack.get("wait") or WAIT_DEFAULT_S)
+            deadline = time.monotonic() + wait
             rc, out, err = docker.compose_full(project, str(file), "up", ["-d", "--wait"], timeout=wait + 60)
+            if rc != 0 and "exited (0)" in (err or out or ""):
+                ok, why_wait = _wait_after_init_exit(project, str(file), deadline)
+                if ok:
+                    rc = 0
+                elif why_wait:
+                    err = why_wait
             if rc != 0:
                 detail = (err or out or "no output").strip().splitlines()
                 docker.compose_full(project, str(file), "down", timeout=300)  # do not leave a half-started stack
