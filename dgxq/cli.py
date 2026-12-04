@@ -915,6 +915,52 @@ def cmd_pull(args) -> int:
     return follow(job["id"], show_logs=True)
 
 
+def render_usage(data: dict, rate: float | None) -> list[str]:
+    t = data["totals"]
+    days = (data["until"] - data["since"]) / 86400
+    lines = [f"usage over the last {days:.1f} days, by {data['by']}: {t['jobs']} jobs ({t['failed']} not done), "
+             f"{t['gpu_hours']:.2f} GPU-hours"]
+    share = t["measured_share"]
+    if t["gpu_hours"]:
+        lines.append(f"energy: {t['energy_kwh']:.3f} kWh measured, covering "
+                     + ("none" if not share else f"{100 * share:.0f}%") + " of the GPU-hours "
+                     "(only --timed and --bench jobs are sampled)")
+    if data["idle_w"]:
+        lines.append(f"idle box: {data['idle_w']:.0f} W ({data['idle_source']}); "
+                     f"energy above idle: {t['net_kwh']:.3f} kWh")
+    else:
+        lines.append("idle box: not measured yet (a valid --bench records it, or set DGXQ_IDLE_W), so no net energy")
+    if rate is not None and t["energy_kwh"]:
+        lines.append(f"cost at {rate:g} per kWh: {t['energy_kwh'] * rate:.2f} measured"
+                     + (f", {t['net_kwh'] * rate:.2f} above idle" if t["net_kwh"] is not None else ""))
+    if data["rows"]:
+        lines.append("")
+        lines.append(f"{data['by']:<28} {'jobs':>5} {'failed':>6} {'GPU h':>8} {'light h':>8} {'kWh':>8} {'net kWh':>8} "
+                     f"{'covered':>8}")
+        for r in data["rows"]:
+            net = "-" if r["net_kwh"] is None else f"{r['net_kwh']:.3f}"
+            cov = "-" if r["measured_share"] is None else f"{100 * r['measured_share']:.0f}%"
+            lines.append(f"{r['key'][:28]:<28} {r['jobs']:>5} {r['failed']:>6} {r['gpu_hours']:>8.2f} "
+                         f"{r['light_hours']:>8.2f} {r['energy_kwh']:>8.3f} {net:>8} {cov:>8}")
+    return lines
+
+
+def cmd_usage(args) -> int:
+    require_capabilities({"usage": "dgxq usage"})
+    data = api("GET", f"/v1/usage?since={urllib.parse.quote(args.since)}&by={urllib.parse.quote(args.by)}")
+    if args.json:
+        print(json.dumps(data, indent=2))
+    elif args.csv:
+        print("key,jobs,failed,gpu_hours,light_hours,measured_hours,energy_kwh,net_kwh,avg_wait_s")
+        for r in data["rows"]:
+            print(",".join(str(r[k] if r[k] is not None else "") for k in
+                           ("key", "jobs", "failed", "gpu_hours", "light_hours", "measured_hours", "energy_kwh",
+                            "net_kwh", "avg_wait_s")))
+    else:
+        print("\n".join(render_usage(data, args.rate)))
+    return 0
+
+
 def cmd_stacks(args) -> int:
     require_capabilities({"stack": "dgxq stacks"})
     rows = api("GET", "/v1/stacks")["stacks"]
@@ -1240,6 +1286,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--owner")
     p.add_argument("--no-wait", action="store_true", help="queue it and print the job id")
     p.set_defaults(func=cmd_pull)
+
+    p = sub.add_parser("usage", help="GPU-hours and energy by project, owner, label, kind or model")
+    p.add_argument("--since", default="7d", help="window: 90m, 8h, 7d, 4w (default 7d)")
+    p.add_argument("--by", default="project", choices=("project", "owner", "label", "kind", "model"))
+    p.add_argument("--rate", type=float, help="price per kWh, to show a cost")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--csv", action="store_true")
+    p.set_defaults(func=cmd_usage)
 
     p = sub.add_parser("stacks", help="compose stacks dgxq brought up for jobs, and who still needs them")
     p.add_argument("--json", action="store_true")

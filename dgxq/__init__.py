@@ -7,4 +7,4 @@ __version__ = "0.3.0"
 # no isolation and no power sampling, and --after would start at once. Add a name here when a feature needs the
 # daemon to honor it, and map the flag to it in cli._needs.
 CAPABILITIES = ("lanes", "bench", "inputs", "after", "idem", "lease", "resumable", "stall",
-                "hold", "free", "list", "artifacts", "keepwarm", "notify", "last", "digest", "stages", "history", "checkout", "stack", "models")
+                "hold", "free", "list", "artifacts", "keepwarm", "notify", "last", "digest", "stages", "history", "checkout", "stack", "models", "usage")

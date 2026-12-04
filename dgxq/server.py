@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import CAPABILITIES, __version__
 from .store import TERMINAL, Store
-from . import auth, durable, ergonomics, models, notify, ollama, reaper, sdnotify, stacks, webhook, workspace
+from . import auth, durable, ergonomics, models, notify, ollama, reaper, sdnotify, stacks, usage, webhook, workspace
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -370,6 +370,10 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [e for e in store.events(since=since, limit=limit * 20 + 200)
                         if e["kind"] not in notify.ROUTINE_KINDS]
                 return self.send_json(200, {"events": rows[:limit]})
+            if method == "GET" and path == "/v1/usage":
+                now = store.clock()
+                since = notify.parse_since(query.get("since", ["7d"])[0], now)
+                return self.send_json(200, usage.build(store, since, now, query.get("by", ["project"])[0]))
             if method == "GET" and path == "/v1/models":
                 return self.send_json(200, models.inventory(store))
             if method == "GET" and path == "/v1/fit":
