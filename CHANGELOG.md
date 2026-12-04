@@ -1,0 +1,27 @@
+# Changelog
+
+## 0.4.0
+
+New in this release. Every feature that the daemon must honor has a capability, so a newer client refuses (exit 78)
+rather than queue a job an older daemon would run without it.
+
+- Managed workspaces: `--checkout REPO@REF|REPO#PR`, `--requirements`, per-job git worktrees, cached virtualenvs.
+- Stack leases: `--needs-stack FILE`, `--stack-project`, refcounted, torn down only by the daemon that started them.
+- Several machines: `~/.config/dgxq/targets.json`, `--target`, `status --all`.
+- Models and runtimes: `dgxq models`, `dgxq fit`, `dgxq pull`, holders found for Ollama, vLLM, llama.cpp, LM Studio.
+- Usage and energy ledger: `dgxq usage` (GPU-hours, measured energy, net energy above idle).
+- Progress and reservations: `dgxq progress`, ETA from reported progress, `dgxq reserve`.
+- Preflight and triage: `--check`, `--dry-run`, and `why:` / `try:` lines on a failed job.
+- Earlier in the 0.3 line and now deployed together: hold, free/busy, notifications and digest, stage timers and
+  reports, provenance.
+
+Fixed
+
+- The stall watchdog measured log idle time against the wall clock. A forward clock step made a busy job look
+  stalled and killed it, and a backward step stopped a real stall from being caught. It now uses the monotonic clock.
+- A job's run time and queue wait could be negative after a backward clock step. They are clamped at zero.
+
+Tests
+
+- About 660 tests in about 35 seconds. Phases, a flaky-test policy, coverage (90% on every core module) and a
+  markdown report are in `tests/run_all.py`; see the README.
