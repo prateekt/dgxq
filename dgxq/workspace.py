@@ -269,7 +269,40 @@ def local_mirror(home, checkout: dict) -> Path:
             tmp.rename(mirror)
         _must(["fetch", "--no-tags", "--quiet", str(bundle), f"HEAD:refs/dgxq/local/{checkout['ref']}"],
               cwd=mirror, what="reading the uploaded checkout bundle")
+        seen = mirror / LOCAL_SEEN
+        seen.mkdir(exist_ok=True)
+        (seen / checkout["ref"]).touch()  # the marker the sweep reads: when a local ref was last used
     return mirror
+
+
+LOCAL_SEEN = "dgxq-local-seen"  # per mirror: one empty file per --checkout-local sha, touched on every upload
+LOCAL_REF = "refs/dgxq/local/"
+
+
+def prune_local_refs(home, store, now: float, ttl_s: float) -> int:
+    """Remove --checkout-local refs that no upload has touched for ttl_s, then let git drop their objects.
+    Only mirrors that have seen markers are considered, so a clone of a URL repo is never pruned. A sha that a
+    queued or running job names is kept. Returns the number of refs removed."""
+    repos = Path(home) / "repos"
+    if not repos.is_dir():
+        return 0
+    live = {(job.get("checkout") or {}).get("ref") for job in [*store.running(), *store.queued()]}
+    removed = 0
+    for mirror in sorted(repos.iterdir()):
+        seen = mirror / LOCAL_SEEN
+        if not seen.is_dir():
+            continue
+        with _lock(mirror):
+            expired = [marker for marker in seen.iterdir()
+                       if marker.name not in live and now - marker.stat().st_mtime > ttl_s]
+            if not expired:
+                continue
+            for marker in expired:
+                _must(["update-ref", "-d", f"{LOCAL_REF}{marker.name}"], cwd=mirror, what="dropping a local ref")
+                marker.unlink(missing_ok=True)
+                removed += 1
+            _must(["gc", "--prune=now", "--quiet"], cwd=mirror, timeout=600.0, what="collecting the local mirror")
+    return removed
 
 
 def staging_dir(local: dict) -> str:
@@ -396,6 +429,7 @@ def sweep(home, store, now: float | None = None) -> dict:
     venv_ttl = _float_env("DGXQ_VENV_TTL_S", 30 * 86400)
     report = {"worktrees_removed": 0, "venvs_removed": 0}
     report["staging_removed"] = staging.sweep(home, store, ttl, now)
+    report["local_refs_removed"] = prune_local_refs(home, store, now, _float_env("DGXQ_LOCAL_MIRROR_TTL_S", 7 * 86400))
     work_root = home / "work"
     if work_root.is_dir():
         for path in work_root.iterdir():

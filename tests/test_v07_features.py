@@ -14,11 +14,12 @@ from pathlib import Path
 from unittest import mock
 
 from dgxq import bench as bench_mod
-from dgxq import docker, staging, stacks
+from dgxq import docker, staging, stacks, workspace
 from dgxq.bench import BenchRun
 from dgxq.cli import local_checkout
 from dgxq.store import TERMINAL
 from support.base import QueueBase
+from support.fake_ollama import FakeOllama
 from test_ergonomics import ADMIN, HttpQueue
 from test_provenance import Repo, git
 
@@ -238,6 +239,31 @@ class CheckoutLocalTest(HttpQueue):
         self.assertEqual(status, 201, text)
         self.assertEqual(self.store.get(json.loads(text)["id"])["checkout"]["local"]["allow_dirty"], True)
 
+    def test_a_dirty_bench_runs_and_its_verdict_says_the_checkout_was_dirty(self):
+        # End to end: the real worker runs the bench on the uploaded tree with the edit applied, and the verdict
+        # names the dirty checkout, so the number cannot be reported as the commit's.
+        fake = FakeOllama().start()
+        self.addCleanup(fake.stop)
+        self.box.set_env({"DGXQ_OLLAMA_URLS": fake.url, "DGXQ_BASELINE_S": "0.3",
+                          "DGXQ_BENCH_SAMPLE_S": "0.1", "DGXQ_BENCH_WAIT_S": "1.0"})
+        self.box.smi_state.update({"power_w": 30.0, "util": 80, "apps": [], "throttle": "0x0"})
+        self.box.save_smi()
+        repo = Repo(self)
+        (repo.path / "a.py").write_text("print('dirty bench')\n")
+        checkout, files, _ = self.upload(repo.path, allow_dirty=True)
+        self.start()
+        status, text, _ = self.raw("POST", "/v1/jobs", {
+            "argv": ["sh", "-c", "cat a.py"], "label": "dirty-bench", "kind": "bench",
+            "checkout": checkout, "files": files})
+        self.assertEqual(status, 201, text)
+        job = wait_done(self.store, json.loads(text)["id"], timeout=60)
+        self.assertEqual(job["state"], "done", job.get("reason"))
+        log = (Path(self.box.home) / "logs" / f"{job['id']}.log").read_text()
+        self.assertIn("print('dirty bench')", log, "the uncommitted edit ran")
+        bench = job["metrics"]["bench"]
+        self.assertFalse(bench["valid"])
+        self.assertTrue(any(r.startswith("dirty_checkout") for r in bench["invalid_reasons"]), bench["invalid_reasons"])
+
     def test_a_bundle_that_does_not_match_its_digest_is_refused(self):
         repo = Repo(self)
         checkout, files, _ = self.upload(repo.path)
@@ -400,3 +426,73 @@ class WaitSliceArtifactsContainersTest(HttpQueue):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeStore:
+    """Only the two queries the local-mirror prune reads."""
+    def __init__(self, running=(), queued=()):
+        self._running, self._queued = list(running), list(queued)
+
+    def running(self):
+        return self._running
+
+    def queued(self):
+        return self._queued
+
+
+class LocalMirrorPruneTest(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        self.repo = Repo(self)
+
+    def upload_commit(self):
+        """Upload the repo's HEAD the way the submit does, and return the checkout plus its mirror."""
+        checkout, files, _ = local_checkout.build(str(self.repo.path), False)
+        items = [{"name": f["name"], "data": f["data"], "sha256": hashlib.sha256(f["data"]).hexdigest(),
+                  "bytes": len(f["data"]), "mode": "f"} for f in files]
+        checkout["local"]["dir"] = staging.write(self.home, items)["dir"]
+        return checkout, workspace.local_mirror(self.home, checkout)
+
+    def has_object(self, mirror, sha):
+        return subprocess.run(["git", "-C", str(mirror), "cat-file", "-e", sha], capture_output=True).returncode == 0
+
+    def has_ref(self, mirror, sha):
+        return self.has_object(mirror, f"refs/dgxq/local/{sha}")
+
+    def test_an_upload_untouched_for_the_ttl_is_removed_with_its_objects(self):
+        first, mirror = self.upload_commit()
+        commit(self.repo, "b.py", "print(3)\n", "two")
+        second, _ = self.upload_commit()
+        self.assertTrue(self.has_ref(mirror, first["ref"]))
+        removed = workspace.prune_local_refs(self.home, FakeStore(), time.time() + 8 * 86400, 7 * 86400)
+        self.assertEqual(removed, 2)
+        self.assertFalse(self.has_ref(mirror, first["ref"]))
+        self.assertFalse(self.has_ref(mirror, second["ref"]))
+        self.assertFalse(self.has_object(mirror, second["ref"]), "git gc dropped the unreachable commit")
+        self.assertEqual(list((mirror / workspace.LOCAL_SEEN).iterdir()), [])
+
+    def test_a_sha_that_a_queued_or_running_job_names_is_kept(self):
+        first, mirror = self.upload_commit()
+        commit(self.repo, "b.py", "print(3)\n", "two")
+        second, _ = self.upload_commit()
+        store = FakeStore(queued=[{"id": 7, "checkout": {"ref": first["ref"]}}])
+        removed = workspace.prune_local_refs(self.home, store, time.time() + 8 * 86400, 7 * 86400)
+        self.assertEqual(removed, 1)
+        self.assertTrue(self.has_ref(mirror, first["ref"]), "a queued job still needs this commit")
+        self.assertFalse(self.has_ref(mirror, second["ref"]))
+
+    def test_a_recent_upload_is_kept(self):
+        first, mirror = self.upload_commit()
+        self.assertEqual(workspace.prune_local_refs(self.home, FakeStore(), time.time(), 7 * 86400), 0)
+        self.assertTrue(self.has_ref(mirror, first["ref"]))
+
+    def test_a_clone_of_a_url_repo_is_never_pruned(self):
+        url_mirror = workspace.mirror_path(self.home, "https://example.invalid/acme/app.git")
+        url_mirror.mkdir(parents=True)
+        subprocess.run(["git", "init", "--bare", "-q", str(url_mirror)], check=True)
+        subprocess.run(["git", "-C", str(url_mirror), "fetch", "-q", str(self.repo.path), "HEAD:refs/heads/main"],
+                       check=True)
+        self.assertEqual(workspace.prune_local_refs(self.home, FakeStore(), time.time() + 99 * 86400, 7 * 86400), 0)
+        self.assertTrue(self.has_object(url_mirror, "refs/heads/main"))
