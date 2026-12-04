@@ -438,7 +438,7 @@ class Store:
             job["position"] = position
         return jobs
 
-    def recent(self, limit=10, project=None, owner=None, states=TERMINAL):
+    def recent(self, limit=10, project=None, owner=None, states=TERMINAL, label=None):
         marks = ",".join("?" for _ in states)
         sql = f"SELECT * FROM jobs WHERE state IN ({marks})"
         args = list(states)
@@ -448,6 +448,9 @@ class Store:
         if owner:
             sql += " AND owner=?"
             args.append(owner)
+        if label:
+            sql += " AND label=?"
+            args.append(label)
         sql += " ORDER BY id DESC LIMIT ?"
         args.append(int(limit))
         with self._lock:

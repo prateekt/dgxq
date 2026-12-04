@@ -41,14 +41,14 @@ class OldDaemonTest(HttpQueue):
 
     def test_last_and_digest_are_refused_by_an_old_daemon(self):
         # An old daemon ignores owner=..., so `last` would show someone else's job as mine.
-        for command in (("last",), ("digest",)):
+        for command in (("last",), ("digest",), ("history", "nightly")):
             with self.subTest(command=command):
                 code, err, posted = self.run_against_old(*command)
                 self.assertEqual(code, cli.EX_CONFIG)
                 self.assertIn("does not support", err)
 
     def test_the_new_commands_check_capabilities_the_daemon_really_advertises(self):
-        for needed in ("notify", "last", "digest"):
+        for needed in ("notify", "last", "digest", "stages", "history"):
             self.assertIn(needed, CAPABILITIES)
 
     def test_bench_refusal_explains_the_silent_downgrade(self):

@@ -380,11 +380,12 @@ class Handler(BaseHTTPRequestHandler):
                 state = query.get("state", [None])[0]
                 text = (query.get("q", [None])[0] or "").lower()
                 owner = query.get("owner", [None])[0]
+                label = query.get("label", [None])[0]
                 if query.get("finished", ["0"])[0] in ("1", "true"):
                     states = TERMINAL
                 else:
                     states = (state,) if state else (*TERMINAL, "queued", "running")
-                rows = store.recent(limit * 20 if text else limit, project, owner=owner, states=states)
+                rows = store.recent(limit * 20 if text else limit, project, owner=owner, states=states, label=label)
                 if text:
                     rows = [j for j in rows if text in (j["label"] or "").lower()
                             or text in " ".join(j["argv"]).lower() or text in (j["project"] or "").lower()]

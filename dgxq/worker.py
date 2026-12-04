@@ -22,7 +22,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import ergonomics, notify
+from . import ergonomics, notify, stages
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -480,6 +480,7 @@ class Worker(threading.Thread):
         env["DGXQ_LABEL"] = job["label"] or ""
         env["DGXQ_PROJECT"] = job["project"] or ""
         env["DGXQ_JOB_DIR"] = str(job_dir)
+        env["DGXQ_STAGE_FILE"] = str(job_dir / "stages.jsonl")
         env["DGXQ_ATTEMPT"] = str(job["attempts"] + 1)
         log_path = self.log_path(job_id)
         exit_path = job_dir / "exit.json"
@@ -542,6 +543,7 @@ class Worker(threading.Thread):
                     self.terminate(proc)
                 if sampler is not None:
                     run_info["power"] = sampler.finish()
+                    run_info["_samples"] = sampler.samples  # consumed by _finalize, never stored
             if state == "handoff":
                 self._handed_off(job_id, proc.pid)
                 return
@@ -562,6 +564,7 @@ class Worker(threading.Thread):
             for url in ollama.endpoints(job.get("ollama_url")):
                 reaper.set_keep_warm(self.store, url, job["model"], until)
 
+        self._add_stages(job, snap, ended_at, run_info, bench)
         reap_t0 = time.monotonic()
         actions = self.reap_after(job, snap)
         phases["reaper_s"] = round(time.monotonic() - reap_t0, 3)
@@ -586,6 +589,26 @@ class Worker(threading.Thread):
         self.store.finish(job_id, state, exit_code, reason,
                           reason_tail=tail(log_path) if state != "done" else None, ended_at=ended_at)
         log(f"job {job_id} {state} exit={exit_code} {reason or ''}".rstrip())
+
+    def _add_stages(self, job, snap, ended_at, run_info, bench) -> None:
+        """Turn the job's stage marks into per-stage time, power and RAM. Absent marks mean no stages, and a failure
+        here is logged, never allowed to block finishing the job."""
+        samples = run_info.pop("_samples", None)
+        try:
+            job_dir = job.get("job_dir") or str(self.job_dir(job["id"]))
+            marks = stages.read_marks(Path(job_dir) / "stages.jsonl")
+            if not marks:
+                return
+            fresh = self.store.get(job["id"]) or job
+            start = fresh.get("run_started_at") or fresh.get("started_at")
+            if not start or not ended_at:
+                return
+            if samples is None and bench is not None:
+                samples = stages.read_jsonl_samples(bench.recorder.path, "run")
+            run_info["stages"] = stages.compute(marks, samples or [], start, ended_at,
+                                                (snap or {}).get("ram_mb"))
+        except Exception as exc:
+            log(f"job {job['id']}: stage report failed: {exc!r}")
 
     def _handed_off(self, job_id: int, pid) -> None:
         """The daemon is stopping and the job keeps running; the next daemon adopts it."""

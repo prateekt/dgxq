@@ -694,6 +694,60 @@ def cmd_digest(args) -> int:
     return 0
 
 
+def cmd_stage(args) -> int:
+    """Mark the start of a stage of this job. Outside a dgxq job there is nowhere to write, which is not an error:
+    the same script then runs unchanged on a laptop."""
+    from . import stages
+    path = args.file or os.environ.get("DGXQ_STAGE_FILE")
+    if not path:
+        print("dgxq stage: not inside a dgxq job (DGXQ_STAGE_FILE is not set); nothing recorded", file=sys.stderr)
+        return 0
+    try:
+        stages.mark(args.name, path)
+    except OSError as exc:
+        print(f"dgxq stage: cannot write {path}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _finished_job(job_id: int) -> dict:
+    return api("GET", f"/v1/jobs/{job_id}")
+
+
+def cmd_report(args) -> int:
+    from . import report
+    job = _finished_job(args.id)
+    if args.json:
+        print(json.dumps(report.summary(job), indent=2))
+    else:
+        print(report.render(job), end="")
+    return 0
+
+
+def cmd_compare(args) -> int:
+    from . import report
+    result = report.compare(_finished_job(args.a), _finished_job(args.b))
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(report.render_compare(result), end="")
+    return 0
+
+
+def cmd_history(args) -> int:
+    from . import report
+    require_capabilities({"history": "dgxq history"})
+    jobs = api("GET", f"/v1/jobs?finished=1&limit={max(1, args.limit)}&label=" + urllib.parse.quote(args.label))["jobs"]
+    if args.json:
+        print(json.dumps(report.history(jobs), indent=2))
+        return 0 if jobs else EX_NOINPUT
+    if not jobs:
+        print(f"no finished jobs labelled {args.label!r}")
+        return EX_NOINPUT
+    print(report.render_history(args.label, report.history(jobs)), end="")
+    return 0
+
+
 def cmd_pin(args) -> int:
     body = {"model": args.model, "action": "unpin" if args.unpin else "pin"}
     if args.url:
@@ -875,6 +929,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="any owner, not only me")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_last)
+
+    p = sub.add_parser("stage", help="inside a job: mark the start of a stage (load, decode ...) for the job report")
+    p.add_argument("name")
+    p.add_argument("--file", help="stage file (default: $DGXQ_STAGE_FILE, set for every job)")
+    p.set_defaults(func=cmd_stage)
+
+    p = sub.add_parser("report", help="a finished job as markdown: time, power, energy, stages, validity, cleanup")
+    p.add_argument("id", type=int)
+    p.add_argument("--json", action="store_true", help="the numbers only, as JSON")
+    p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("compare", help="two jobs side by side: time, power, energy, RAM and per-stage change")
+    p.add_argument("a", type=int, metavar="A")
+    p.add_argument("b", type=int, metavar="B")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_compare)
+
+    p = sub.add_parser("history", help="every run of one label, with the latest against the median")
+    p.add_argument("label")
+    p.add_argument("-n", "--limit", type=int, default=10)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_history)
 
     p = sub.add_parser("digest", help="what happened while you were away: outcomes, failures, benches, alerts")
     p.add_argument("--since", default="12h",

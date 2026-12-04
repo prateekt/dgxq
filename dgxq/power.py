@@ -5,6 +5,9 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+import time
+
+from . import sysinfo
 
 BUSY_UTIL = 50
 
@@ -63,10 +66,13 @@ class PowerSampler(threading.Thread):
         self._stop_event = threading.Event()
         self.power: list[float] = []
         self.busy_power: list[float] = []
+        self.samples: list[dict] = []  # timestamped, so a job's stages can be given their own power and RAM
 
     def run(self) -> None:
         while True:
             watts, util = read_sample()
+            self.samples.append({"ts": time.time(), "power_w": watts, "util": util,
+                                 "mem_avail_mb": sysinfo.mem_available_mb()})
             if watts is not None:
                 self.power.append(watts)
                 if util is not None and util >= BUSY_UTIL:

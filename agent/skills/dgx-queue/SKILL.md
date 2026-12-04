@@ -69,6 +69,10 @@ Check the box:
 | `dgxq events [--limit N] [--all] [--json]` | recent unloads, alerts (`residue_left`, `unload_failed`, `thermal_pause`, `job_lost`, `lane_stuck`), adoption, retention. `--all` adds the routine `job_finished` and `queue_empty` lines |
 | `dgxq last [-n N] [--all] [--json]` | what happened to my last finished job: outcome, run and wait time, power, bench verdict, and for a failure the reason and last output line. Exit 66 when there is none |
 | `dgxq digest [--since 90m\|8h\|2d\|last] [--mark] [--mine] [--json]` | what happened while you were away: counts by outcome and owner, failures, benchmark validity, measured energy, alerts and holds. `--mark` remembers now so `--since last` starts there next time |
+| `dgxq stage <name>` | inside a job: mark the start of a stage (`load`, `decode` ...). A no-op outside a dgxq job, so the script runs anywhere |
+| `dgxq report <id> [--json]` | a finished job as markdown: time, power, energy, per-stage table, benchmark validity, cleanup, last output |
+| `dgxq compare <a> <b> [--json]` | two jobs side by side with deltas (B minus A), per-stage change, and a warning when the comparison is not fair (invalid bench, different model) |
+| `dgxq history <label> [-n N] [--json]` | every run of one label with the latest against the median of the earlier runs |
 | `dgxq pins` / `pin <model>` / `unpin <model>` | keep a model resident for a long session; remove your own pin when done |
 
 Flags for `run` and `submit`:
@@ -100,7 +104,9 @@ Flags for `run` and `submit`:
 | `--json` | print the job record as JSON |
 | `--wait` | on `submit`, stream and exit like `run` |
 
-Inside a job these are set: `DGXQ_JOB_ID`, `DGXQ_RUN_ID`, `DGXQ_LABEL`, `DGXQ_PROJECT`, `DGXQ_JOB_DIR` (write results and artifacts here), `DGXQ_ATTEMPT`.
+Stage timers: call `dgxq stage load`, `dgxq stage decode` ... at the points you want timed. When the job ends, `dgxq report <id>` shows each stage's time and share, and, for `--timed` and `--bench` jobs, its average and max power, energy, and peak RAM taken from the box. Without the client, append `{"stage": "load", "ts": <epoch seconds>}` as a line to `$DGXQ_STAGE_FILE`. Use stages on every benchmark: "decode took 80% of the run at 150 W" is the finding, not the total.
+
+Inside a job these are set: `DGXQ_JOB_ID`, `DGXQ_RUN_ID`, `DGXQ_LABEL`, `DGXQ_PROJECT`, `DGXQ_JOB_DIR` (write results and artifacts here), `DGXQ_STAGE_FILE`, `DGXQ_ATTEMPT`.
 
 ## Before you start
 

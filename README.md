@@ -39,6 +39,18 @@ dgxq pins
 
 `doctor`, `events`, `pins`, `status`, `last` and `digest` take `--json`. `show` always prints JSON.
 
+### Stage timers, reports and comparisons
+
+A job marks where it is with `dgxq stage load`, `dgxq stage decode`, and so on (or appends `{"stage": ..., "ts": ...}` lines to `$DGXQ_STAGE_FILE`, which every job has). Each stage runs from its mark to the next one, and the last to the job's end. When the job finishes, `metrics.stages` has one row per stage: time and share of the run, and, for `--timed` and `--bench` jobs, average and max power, energy, and the most RAM taken from the box (how far available memory fell below what it was when the job started). A stage with no sample in its window reports no power rather than a guess.
+
+```bash
+dgxq report 44          # markdown: time, power, energy, stage table, bench validity, cleanup, last output
+dgxq compare 44 51      # B minus A for time, power, energy and RAM, per-stage change, and fairness warnings
+dgxq history nightly    # every run of a label, the latest against the median of the earlier runs
+```
+
+`compare` warns when a number is not a fair comparison: a job that did not finish, an invalid benchmark, a shared-box measurement, or two different models. A change under 5% is not called better or worse.
+
 ### Notifications
 
 Every job end records a `job_finished` event (`done` and `cancelled` info, `failed` and `lost` warn), and the last job to leave records `queue_empty`. Two time-based events come from the scheduler: `hold_expiring` (a hold has `DGXQ_HOLD_WARN_S` seconds left, default 600) and `lane_stuck` (a job has waited `DGXQ_STUCK_S` seconds, default 300, with nothing running and no hold, pause or `--after` dependency in the way). Each fires once per cause.
