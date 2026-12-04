@@ -84,11 +84,16 @@ def _progress(done, total) -> None:
     path = os.environ.get("DGXQ_PROGRESS")
     if not path:
         return
+    tmp = f"{path}.{os.getpid()}.tmp"
     try:
-        with open(path, "w") as handle:
+        with open(tmp, "w", encoding="utf-8") as handle:
             json.dump({"percent": round(100 * done / total, 1)}, handle)
+        os.replace(tmp, path)
     except OSError:
-        pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def main(argv=None) -> int:

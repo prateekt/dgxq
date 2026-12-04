@@ -53,7 +53,15 @@ def main(argv):
         return 0
     if cmd == "ps":
         only_running = "-a" not in argv and "-aq" not in argv
+        project_filter = None
+        for i, arg in enumerate(argv):
+            if arg == "--filter" and i + 1 < len(argv):
+                val = argv[i + 1]
+                if val.startswith("label=com.docker.compose.project="):
+                    project_filter = val.split("=", 2)[2]
         for c in state["containers"]:
+            if project_filter is not None and c.get("project") != project_filter:
+                continue
             if not only_running or c["running"]:
                 print(c["id"][:12])
         return 0

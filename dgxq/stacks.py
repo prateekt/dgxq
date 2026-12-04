@@ -12,7 +12,9 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 from . import docker, sysinfo
@@ -20,8 +22,13 @@ from .workspace import _lock
 
 PROJECT_OK = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 WAIT_DEFAULT_S = 300.0
-_CONTAINER_ID = re.compile(r"docker-([0-9a-f]{12,64})\.scope|/docker/([0-9a-f]{12,64})")
-_project_of: dict[str, str] = {}  # container id -> compose project ("" for none). A container's project never changes.
+_CONTAINER_ID = re.compile(
+    r"(?:docker|cri-containerd|libpod)-([0-9a-f]{12,64})\.scope"
+    r"|/(?:docker|containerd)/([0-9a-f]{12,64})"
+)
+_PROJECT_CACHE_MAX = 4096
+_project_lock = threading.Lock()
+_project_of: OrderedDict[str, str] = OrderedDict()  # container id -> compose project ("" for none)
 
 
 class StackError(Exception):
@@ -80,13 +87,25 @@ def _row_failed(row: dict) -> str | None:
     return None
 
 
-def _is_up(project, file) -> tuple[bool, bool]:
-    """(everything running/healthy or cleanly exited 0, anything running)."""
+def _is_up(project, file) -> tuple[bool, bool, bool]:
+    """(everything running/healthy or cleanly exited 0, anything running, docker answered)."""
     rows = docker.compose_rows(project, file)
+    if rows is None:
+        return False, False, False
     if not rows:
-        return False, False
+        return False, False, True
     any_running = any(str(r.get("State", "")).lower() == "running" for r in rows)
-    return bool(any_running and all(_row_ok(r) for r in rows)), any_running
+    return bool(any_running and all(_row_ok(r) for r in rows)), any_running, True
+
+
+def _has_clean_init_exit(project, file) -> bool:
+    """True if compose ps -a shows at least one container exited cleanly (0) and none failed."""
+    rows = docker.compose_rows(project, file, include_all=True)
+    if not rows:
+        return False
+    if any(_row_failed(r) for r in rows):
+        return False
+    return any(str(r.get("State", "")).lower() == "exited" and r.get("ExitCode") == 0 for r in rows)
 
 
 def _wait_after_init_exit(project, file, deadline: float) -> tuple[bool, str | None]:
@@ -112,14 +131,19 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
     """Make sure the stack is up and healthy. Returns what was done. Raises StackError."""
     t0 = time.monotonic()
     project = stack["project"]
-    file = Path(stack["file"])
-    file = file if file.is_absolute() else (Path(base) if base else Path.cwd()) / file
+    raw_file = Path(stack["file"])
+    file = raw_file if raw_file.is_absolute() else (Path(base) if base else Path.cwd()) / raw_file
+    if base is not None and not raw_file.is_absolute():
+        resolved_base = Path(base).resolve()
+        resolved_file = file.resolve()
+        if not resolved_file.is_relative_to(resolved_base):
+            raise StackError(f"compose file escapes checkout directory: {stack['file']}")
     if not file.is_file():
         raise StackError(f"compose file not found: {stack['file']}")
     digest = hashlib.sha256(file.read_bytes()).hexdigest()
     with _lock(_state_path(home, project)):
         state = read_state(home, project)
-        up, any_running = _is_up(project, str(file))
+        up, any_running, known = _is_up(project, str(file))
         holders = store.stack_holders(project, exclude=job_id)
         if up:
             if state and state.get("compose_sha256") != digest and any(h["state"] == "running" for h in holders):
@@ -132,7 +156,7 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
             wait = float(stack.get("wait") or WAIT_DEFAULT_S)
             deadline = time.monotonic() + wait
             rc, out, err = docker.compose_full(project, str(file), "up", ["-d", "--wait"], timeout=wait + 60)
-            if rc != 0 and "exited (0)" in (err or out or ""):
+            if rc != 0 and ("exited (0)" in (err or out or "") or _has_clean_init_exit(project, str(file))):
                 ok, why_wait = _wait_after_init_exit(project, str(file), deadline)
                 if ok:
                     rc = 0
@@ -140,11 +164,13 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
                     err = why_wait
             if rc != 0:
                 detail = (err or out or "no output").strip().splitlines()
-                docker.compose_full(project, str(file), "down", timeout=300)  # do not leave a half-started stack
+                # Never tear down a stack that was already partly running (or whose state was unreadable).
+                if known and not any_running:
+                    docker.compose_full(project, str(file), "down", ["--remove-orphans"], timeout=300)
                 why = "no response" if rc is None else f"exit {rc}"
                 raise StackError(f"bringing up stack {project} failed ({why}): " + " | ".join(detail[-4:])[-500:])
             started_now = True
-            ours = not any_running  # a partly running stack belongs to somebody
+            ours = known and not any_running  # a partly running or unreadable stack belongs to somebody
             _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
                                          "started_by_dgxq": ours, "started_at": time.time(), "started_by_job": job_id})
         if up and not state:
@@ -166,11 +192,25 @@ def release(home, store, project: str, exclude_job=None) -> dict:
         if not state.get("started_by_dgxq"):
             _state_path(home, project).unlink(missing_ok=True)
             return {"project": project, "action": "left", "why": "it was already running before dgxq"}
-        rc, _, err = docker.compose_full(project, state["file"], "down", timeout=300)
-        if rc == 0:
-            _state_path(home, project).unlink(missing_ok=True)
-            return {"project": project, "action": "stopped"}
-        return {"project": project, "action": "failed", "why": (err or "docker compose down failed").strip()[-300:]}
+        compose_file = state.get("file") or ""
+        if compose_file and Path(compose_file).is_file():
+            rc, _, err = docker.compose_full(project, compose_file, "down", ["--remove-orphans"], timeout=300)
+            if rc == 0:
+                _state_path(home, project).unlink(missing_ok=True)
+                return {"project": project, "action": "stopped"}
+            return {"project": project, "action": "failed",
+                    "why": (err or "docker compose down failed").strip()[-300:]}
+        # Checkout worktree or compose file already deleted: tear down containers by compose project label.
+        rows = docker.project_containers(project)
+        if rows:
+            running = [r["id"] for r in rows if r["running"]]
+            if running:
+                docker.stop(running)
+            if not docker.remove([r["id"] for r in rows]):
+                return {"project": project, "action": "failed",
+                        "why": "compose file missing and fallback container removal failed"}
+        _state_path(home, project).unlink(missing_ok=True)
+        return {"project": project, "action": "stopped"}
 
 
 def sweep_orphans(home, store) -> list[dict]:
@@ -216,11 +256,24 @@ def projects_of_pids(pids) -> dict[int, str]:
         cid = container_of(pid)
         if cid:
             by_pid[pid] = cid
-    for cid in sorted({c for c in by_pid.values() if c not in _project_of}):
-        rows = docker.inspect([cid])
-        if rows:  # a container that is gone is not cached; the next look may find it
-            _project_of[cid] = rows[0].get("project") or ""
-    return {pid: _project_of[cid] for pid, cid in by_pid.items() if _project_of.get(cid)}
+    with _project_lock:
+        missing = sorted({c for c in by_pid.values() if c not in _project_of})
+    if missing:
+        rows = docker.inspect(missing)
+        found = {}
+        for row in rows:
+            full = row.get("id") or ""
+            for cid in missing:
+                if full.startswith(cid):
+                    found[cid] = row.get("project") or ""
+        with _project_lock:
+            for cid, proj in found.items():
+                _project_of[cid] = proj
+                _project_of.move_to_end(cid)
+                while len(_project_of) > _PROJECT_CACHE_MAX:
+                    _project_of.popitem(last=False)
+    with _project_lock:
+        return {pid: _project_of[cid] for pid, cid in by_pid.items() if _project_of.get(cid)}
 
 
 def pids_in_projects(pids, projects) -> set[int]:

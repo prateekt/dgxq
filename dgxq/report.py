@@ -121,7 +121,7 @@ def render(job: dict) -> str:
     """One finished job as a markdown report."""
     s = summary(job)
     metrics = job.get("metrics") or {}
-    out = [f"# Job #{s['id']}: {s['label'] or job['argv'][0]}", ""]
+    out = [f"# Job #{s['id']}: {s['label'] or (job['argv'][0] if job.get('argv') else 'session')}", ""]
     status = f"**{(s['state'] or '?').upper()}**"
     if s["exit_code"] not in (None, 0):
         status += f" (exit {s['exit_code']})"

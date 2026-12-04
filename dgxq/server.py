@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import os
 import re
 import secrets
 import signal
 import socket
+import stat
 import sys
 import threading
 import time
@@ -27,7 +29,49 @@ from .worker import Worker, log
 MAX_BODY = 1 << 20
 KINDS = ("gpu", "bench", "light")
 MAX_LOG_CHUNK = 1 << 20
+MAX_LIMIT = 1000
+MAX_HTTP_THREADS = 64
+HTTP_SOCKET_TIMEOUT_S = 30.0
+TERM_GRACE_FOR_STOP = 25
 ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _reject_non_finite(token: str):
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _is_finite_number(value) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+
+
+def _clamp_limit(raw, default: int, maximum: int = MAX_LIMIT) -> int:
+    value = int(raw) if raw is not None else default
+    if value < 1:
+        raise ValueError("limit must be at least 1")
+    return min(value, maximum)
+
+
+def _redact_job(job: dict | None) -> dict | None:
+    """Never return raw job env values over HTTP; keep sorted variable names."""
+    if job is None:
+        return None
+    out = dict(job)
+    raw_env = out.get("env")
+    if isinstance(raw_env, dict):
+        out["env_names"] = sorted(raw_env)
+        out["env"] = {k: "<redacted>" for k in raw_env}
+    return out
+
+
+def _redact_step(step: dict | None) -> dict | None:
+    if step is None:
+        return None
+    out = dict(step)
+    raw_env = out.get("env")
+    if isinstance(raw_env, dict):
+        out["env_names"] = sorted(raw_env)
+        out["env"] = {k: "<redacted>" for k in raw_env}
+    return out
 
 
 def home_dir() -> Path:
@@ -40,12 +84,51 @@ def token_path() -> Path:
 
 def load_or_create_token() -> str:
     path = token_path()
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
         with os.fdopen(fd, "w") as handle:
             handle.write(secrets.token_hex(32) + "\n")
-    return path.read_text().strip()
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & 0o077:
+            log(f"warning: token file {path} has permissions {oct(mode)}; tightening to 0o600")
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+    token = path.read_text().strip()
+    if not token:
+        raise RuntimeError(f"token file {path} is empty; refusing to start with an empty admin token")
+    return token
+
+
+class _ProbeCache:
+    """Short-TTL coalesced cache for expensive hardware/Docker/Ollama probes."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[float, object]] = {}
+
+    def get_or_compute(self, key: str, fn):
+        ttl = _env("DGXQ_PROBE_CACHE_S", 1.5)
+        if ttl <= 0:
+            return fn()
+        now = time.monotonic()
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is not None and now - hit[0] < ttl:
+                return hit[1]
+        value = fn()
+        with self._lock:
+            self._entries[key] = (time.monotonic(), value)
+        return value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
 
 
 class Context:
@@ -57,6 +140,32 @@ class Context:
         self.janitor = janitor
         self.home = home
         self.started_at = time.time()
+        self.probes = _ProbeCache()
+
+
+class DGXQServer(ThreadingHTTPServer):
+    """Typed ThreadingHTTPServer with bounded request threads."""
+
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_cls, ctx: Context, max_threads: int = MAX_HTTP_THREADS):
+        self.ctx = ctx
+        self._sem = threading.BoundedSemaphore(max(4, int(max_threads)))
+        super().__init__(server_address, handler_cls)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+    def process_request(self, request, client_address):
+        self._sem.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._sem.release()
+            raise
 
 
 IDEM_WINDOW_S = 24 * 3600.0
@@ -75,9 +184,9 @@ MODEL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 def validate_submission(body: dict) -> dict:
     session_spec = body.get("session")
     argv = body.get("argv")
-    if session_spec is not None and not argv:
-        argv = ["dgxq-session"]
-    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+    if session_spec is not None and (argv is None or argv == [] or argv == ["dgxq-session"]):
+        argv = []
+    elif not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
     env = body.get("env") or {}
     if not isinstance(env, dict) or not all(
@@ -89,7 +198,7 @@ def validate_submission(body: dict) -> dict:
         raise ValueError("cwd must be a string")
     timeout = body.get("timeout")
     if timeout is not None:
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        if not _is_finite_number(timeout) or float(timeout) <= 0:
             raise ValueError("timeout must be a positive number of seconds")
     try:
         priority = int(body.get("priority") or 0)
@@ -110,7 +219,7 @@ def validate_submission(body: dict) -> dict:
     if bench_wait is not None:
         if kind != "bench":
             raise ValueError("bench_wait only applies to bench jobs")
-        if isinstance(bench_wait, bool) or not isinstance(bench_wait, (int, float)) or bench_wait < 0:
+        if not _is_finite_number(bench_wait) or float(bench_wait) < 0:
             raise ValueError("bench_wait must be a number of seconds, 0 or more")
     clean["bench_wait"] = bench_wait
     expect_count = body.get("expect_count")
@@ -123,7 +232,7 @@ def validate_submission(body: dict) -> dict:
         raise ValueError("require_inputs must be a list of 'path' or 'path:sha256' strings")
     clean["require_inputs"] = inputs
     stall = body.get("stall_timeout")
-    if stall is not None and (isinstance(stall, bool) or not isinstance(stall, (int, float)) or stall <= 0):
+    if stall is not None and (not _is_finite_number(stall) or float(stall) <= 0):
         raise ValueError("stall_timeout must be a positive number of seconds")
     clean["stall_timeout"] = stall
     idem = body.get("idem_key")
@@ -133,7 +242,7 @@ def validate_submission(body: dict) -> dict:
     for key, low in (("lease_s", "lease_s must be a positive number of seconds"),
                      ("max_wait", "max_wait must be a positive number of seconds")):
         value = body.get(key)
-        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0):
+        if value is not None and (not _is_finite_number(value) or float(value) <= 0):
             raise ValueError(low)
         clean[key] = value
     clean["lease_s"] = clean["lease_s"] or 0
@@ -143,7 +252,7 @@ def validate_submission(body: dict) -> dict:
         raise ValueError("after_ids must be a list of up to 20 job ids")
     clean["after_ids"] = after or None
     keep = body.get("keep_warm")
-    if keep is not None and (isinstance(keep, bool) or not isinstance(keep, (int, float)) or not 0 <= keep <= 86400):
+    if keep is not None and (not _is_finite_number(keep) or not 0 <= float(keep) <= 86400):
         raise ValueError("keep_warm must be between 0 and 86400 seconds")
     clean["keep_warm"] = float(keep or 0)
     checkout = body.get("checkout")
@@ -197,12 +306,18 @@ def validate_submission(body: dict) -> dict:
         if value is not None and not isinstance(value, str):
             raise ValueError(f"{key} must be a string")
         clean[key] = value
+    if clean["ollama_url"] is not None:
+        normalized = clean["ollama_url"].rstrip("/")
+        if normalized not in ollama.endpoints():
+            raise ValueError("ollama_url must be one of the daemon's configured Ollama endpoints")
+        clean["ollama_url"] = normalized
     return clean
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "dgxq/" + __version__
+    timeout = HTTP_SOCKET_TIMEOUT_S
 
     @property
     def ctx(self) -> Context:
@@ -211,16 +326,50 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # keep the journal quiet
         pass
 
+    def _valid_dashboard_host(self) -> bool:
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if not host_hdr:
+            return True
+        # Strip optional :port (handling IPv6 [::1]:port)
+        if host_hdr.startswith("["):
+            host = host_hdr.split("]", 1)[0].lstrip("[")
+        else:
+            host = host_hdr.split(":", 1)[0]
+        allowed = {"127.0.0.1", "localhost", "::1", socket.gethostname().lower()}
+        allowed.update(b.lower() for b in (self.ctx.bind or []))
+        return host in allowed or host.endswith(".ts.net")
+
     def send_json(self, code: int, payload, headers: dict | None = None) -> None:
-        body = json.dumps(payload).encode()
+        if getattr(self, "_method", "GET") != "GET" and not getattr(self, "_body_read", False):
+            # Drain unread request body so HTTP/1.1 keep-alive connections stay framed cleanly.
+            raw_len = self.headers.get("Content-Length")
+            try:
+                length = int(raw_len) if raw_len is not None else 0
+            except ValueError:
+                length = -1
+            if 0 < length <= MAX_BODY:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    self.close_connection = True
+            elif length != 0:
+                self.close_connection = True
+            self._body_read = True
+        body = json.dumps(payload, allow_nan=False).encode()
         if getattr(self, "_method", "GET") != "GET" and self.ctx.home is not None:
             # Written before the reply, so a client that has its answer can rely on the audit line being there.
+            # Unauthenticated 401s are still audited, but without fsync so unauthenticated spam cannot DoS disk I/O.
             who, _admin = self.who()
             durable.append_jsonl(Path(self.ctx.home) / "audit.jsonl", {
-                "ts": time.time(), "who": who, "method": self._method, "path": self.path, "status": code})
+                "ts": time.time(), "who": who, "method": self._method, "path": self.path, "status": code},
+                sync=(code != 401))
+        if getattr(self, "_method", "GET") != "GET" and code < 400 and hasattr(self.ctx, "probes"):
+            self.ctx.probes.clear()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
@@ -229,7 +378,9 @@ class Handler(BaseHTTPRequestHandler):
     def authorized(self) -> bool:
         header = self.headers.get("Authorization", "")
         supplied = header[7:] if header.startswith("Bearer ") else ""
-        if hmac.compare_digest(supplied.encode(), self.ctx.token.encode()):
+        if not supplied:
+            return False
+        if self.ctx.token and hmac.compare_digest(supplied.encode(), self.ctx.token.encode()):
             self._who = ("admin", True)
             return True
         name = auth.identify(self.ctx.home, supplied)
@@ -246,31 +397,40 @@ class Handler(BaseHTTPRequestHandler):
         already made, so a retried request cannot queue a duplicate."""
         store = self.ctx.store
         owner = body.get("owner")
-        now = store.clock()
-        key = body.get("idem_key")
-        if key:
-            prior = store.find_idem(owner, key, now - IDEM_WINDOW_S)
-            if prior:
-                return self.send_json(200, {**prior, "replayed": True})
         quota = int(_env("DGXQ_MAX_QUEUED_PER_OWNER", 50))
-        queued = store.count_queued_by_owner(owner)
-        if queued >= quota:
-            return self.send_json(429, {"error": f"owner {owner or 'anon'} has {queued} queued jobs; quota is {quota}"},
-                                  headers={"Retry-After": "60"})
         rate = int(_env("DGXQ_MAX_SUBMITS_PER_MIN", 60))
-        recent = store.submits_since(owner, now - 60)
-        if recent >= rate:
-            return self.send_json(429, {"error": f"owner {owner or 'anon'} submitted {recent} jobs in the last "
-                                                 f"minute; limit is {rate}"}, headers={"Retry-After": "60"})
-        job_id = store.submit(**body)
+        job_id, prior, err_kind = store.submit_checked(
+            idem_window_s=IDEM_WINDOW_S, max_queued=quota, rate_limit=rate, rate_window_s=60.0, **body
+        )
+        if prior is not None:
+            return self.send_json(200, {**_redact_job(prior), "replayed": True})
+        if err_kind == "quota":
+            return self.send_json(429, {"error": f"owner {owner or 'anon'} reached queued quota; quota is {quota}"},
+                                  headers={"Retry-After": "60"})
+        if err_kind == "rate":
+            return self.send_json(429, {"error": f"owner {owner or 'anon'} exceeded submit rate limit; limit is {rate}"},
+                                  headers={"Retry-After": "60"})
         self.ctx.worker.wake.set()
-        return self.send_json(201, store.get(job_id))
+        return self.send_json(201, _redact_job(store.get(job_id)))
 
     def read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
+        self._body_read = True
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            raise ValueError("chunked Transfer-Encoding is not supported")
+        raw_len = self.headers.get("Content-Length")
+        try:
+            length = int(raw_len) if raw_len is not None else 0
+        except ValueError:
+            self.close_connection = True
+            raise ValueError("invalid Content-Length") from None
+        if length < 0:
+            self.close_connection = True
+            raise ValueError("invalid Content-Length")
         if length > MAX_BODY:
+            self.close_connection = True
             raise ValueError("request body too large")
-        data = json.loads(self.rfile.read(length) or b"{}")
+        data = json.loads(self.rfile.read(length) or b"{}", parse_constant=_reject_non_finite)
         if not isinstance(data, dict):
             raise ValueError("body must be a JSON object")
         return data
@@ -284,11 +444,14 @@ class Handler(BaseHTTPRequestHandler):
     def route(self, method: str) -> None:
         self._method = method
         self._who = None
+        self._body_read = False
         url = urlparse(self.path)
         path = url.path.rstrip("/") or "/"
         query = parse_qs(url.query)
         if method == "GET" and path == "/dashboard":
-            return self.send_text(200, ergonomics.DASHBOARD, "text/html; charset=utf-8")
+            if not self._valid_dashboard_host():
+                return self.send_json(400, {"error": "invalid Host header"})
+            return self.send_text(200, ergonomics.DASHBOARD, "text/html; charset=utf-8", html=True)
         if method == "GET" and path == "/healthz":
             worker = self.ctx.worker
             tick_age = time.monotonic() - worker.last_tick
@@ -305,15 +468,21 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if method == "GET" and path == "/v1/status":
                 running = store.running()
+                running_redacted = [_redact_job(j) for j in running]
+                lanes = {
+                    "gpu": next((j for j in running_redacted if j["kind"] == "gpu"), None),
+                    "light": [j for j in running_redacted if j["kind"] == "light"],
+                    "bench": next((j for j in running_redacted if j["kind"] == "bench"), None),
+                }
                 return self.send_json(200, {
-                    "running": next(iter(running), None),
-                    "running_all": running,
-                    "lanes": store.lanes(),
+                    "running": next(iter(running_redacted), None),
+                    "running_all": running_redacted,
+                    "lanes": lanes,
                     "control": store.control_state(),
                     "hold": store.hold(),
                     "reservations": reservations.listing(store),
-                    "queued": self._queued_with_eta(),
-                    "recent": store.recent(5),
+                    "queued": [_redact_job(j) for j in self._queued_with_eta(running)],
+                    "recent": [_redact_job(j) for j in store.recent(5)],
                     "daemon": {"version": __version__, "capabilities": list(CAPABILITIES),
                                "host": socket.gethostname(),
                                "bind": self.ctx.bind, "started_at": self.ctx.started_at},
@@ -348,46 +517,66 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(201, {"name": body.get("name"), "token": token,
                                                 "note": "shown once; store it where the owner keeps its secrets"})
             if method == "POST" and path == "/v1/control":
+                _, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "queue control needs the admin token"})
                 action = self.read_json().get("action")
                 target = {"pause": "paused", "drain": "draining", "resume": "open"}.get(action)
                 if target is None:
                     raise ValueError("action must be pause, drain or resume")
-                return self.send_json(200, {"control": store.set_control(target)})
+                result = store.set_control(target)
+                self.ctx.worker.wake.set()
+                return self.send_json(200, {"control": result})
             if method == "GET" and path == "/v1/free":
                 from . import freeness
-                return self.send_json(200, freeness.report(store))
+                return self.send_json(200, self.ctx.probes.get_or_compute("free", lambda: freeness.report(store)))
             if method == "POST" and path == "/v1/hold":
                 name, admin = self.who()
                 if not admin:
                     return self.send_json(403, {"error": "holds need the admin token"})
                 body = self.read_json()
                 if body.get("action") == "release":
-                    return self.send_json(200, {"released": store.release_hold()})
-                seconds = float(body.get("seconds") or 0)
-                if not 0 < seconds <= 7 * 86400:
+                    released = store.release_hold()
+                    self.ctx.worker.wake.set()
+                    return self.send_json(200, {"released": released})
+                seconds = body.get("seconds") or 0
+                if not _is_finite_number(seconds) or not 0 < float(seconds) <= 7 * 86400:
                     raise ValueError("hold seconds must be more than 0 and at most 7 days")
-                return self.send_json(200, {"hold": store.set_hold(body.get("reason"), seconds, by=name)})
+                return self.send_json(200, {"hold": store.set_hold(body.get("reason"), float(seconds), by=name)})
             if method == "POST" and path == "/v1/stop-all":
                 _, admin = self.who()
                 if not admin:
                     return self.send_json(403, {"error": "stop-all needs the admin token"})
                 body = self.read_json()
-                timeout = min(300.0, max(0.0, float(body.get("timeout") or 45)))
-                return self.send_json(200, stop_all(store, self.ctx.janitor,
+                raw_timeout = body.get("timeout")
+                if raw_timeout is not None and not _is_finite_number(raw_timeout):
+                    raise ValueError("timeout must be a finite number")
+                timeout = min(300.0, max(0.0, float(raw_timeout if raw_timeout is not None else 45)))
+                return self.send_json(200, stop_all(store, self.ctx.janitor, worker=self.ctx.worker,
                                                     cleanup=bool(body.get("cleanup")), timeout=timeout))
             if method == "POST" and path == "/v1/boot/ack":
-                return self.send_json(200, {"cleared": self.ctx.worker.boot.ack()})
+                _, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "boot quarantine ack needs the admin token"})
+                cleared = self.ctx.worker.boot.ack()
+                self.ctx.worker.wake.set()
+                return self.send_json(200, {"cleared": cleared})
             if method == "GET" and path == "/v1/doctor":
                 from . import doctor
-                return self.send_json(200, doctor.report(store, self.ctx.home or home_dir(),
-                                                         worker=self.ctx.worker, janitor=self.ctx.janitor))
+                return self.send_json(200, self.ctx.probes.get_or_compute(
+                    "doctor",
+                    lambda: doctor.report(store, self.ctx.home or home_dir(),
+                                          worker=self.ctx.worker, janitor=self.ctx.janitor),
+                ))
             if method == "GET" and path == "/v1/events":
-                limit = int(query.get("limit", ["50"])[0])
+                limit = _clamp_limit(query.get("limit", ["50"])[0], 50)
                 since = float(query.get("since", ["0"])[0])
+                if not math.isfinite(since):
+                    raise ValueError("since must be finite")
                 if query.get("all", ["0"])[0] in ("1", "true"):
                     return self.send_json(200, {"events": store.events(since=since, limit=limit)})
                 # job_finished and queue_empty are routine traffic: one per job would bury the alerts.
-                rows = [e for e in store.events(since=since, limit=limit * 20 + 200)
+                rows = [e for e in store.events(since=since, limit=min(limit * 20 + 200, 10000))
                         if e["kind"] not in notify.ROUTINE_KINDS]
                 return self.send_json(200, {"events": rows[:limit]})
             if method == "GET" and path == "/v1/reservations":
@@ -405,13 +594,14 @@ class Handler(BaseHTTPRequestHandler):
                 owner = body.get("owner") if admin and body.get("owner") else name
                 booking = reservations.create(store, owner, body.get("seconds") or 0, body.get("reason"),
                                               start_in=body.get("start_in") or 0, by=name, admin=admin)
+                self.ctx.worker.wake.set()
                 return self.send_json(201, booking)
             if method == "GET" and path == "/v1/usage":
                 now = store.clock()
                 since = notify.parse_since(query.get("since", ["7d"])[0], now)
                 return self.send_json(200, usage.build(store, since, now, query.get("by", ["project"])[0]))
             if method == "GET" and path == "/v1/models":
-                return self.send_json(200, models.inventory(store))
+                return self.send_json(200, self.ctx.probes.get_or_compute("models", lambda: models.inventory(store)))
             if method == "GET" and path == "/v1/fit":
                 model = query.get("model", [""])[0]
                 if not MODEL_OK.match(model):
@@ -420,7 +610,7 @@ class Handler(BaseHTTPRequestHandler):
                 if url and url.rstrip("/") not in ollama.endpoints():
                     raise ValueError("url must be one of the daemon's Ollama endpoints")
                 extra = float(query.get("extra_mb", ["0"])[0])
-                if not 0 <= extra <= 10_000_000:
+                if not math.isfinite(extra) or not 0 <= extra <= 10_000_000:
                     raise ValueError("extra_mb must be between 0 and 10000000")
                 return self.send_json(200, models.fit(model, url.rstrip("/") if url else None, extra))
             if method == "POST" and path == "/v1/pull":
@@ -458,13 +648,20 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/v1/pins":
                 return self.send_json(200, {"pins": [{"url": u, "model": m} for u, m in reaper.pins(store)]})
             if method == "POST" and path == "/v1/pins":
+                _, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "model pinning needs the admin token"})
                 body = self.read_json()
                 model = body.get("model")
                 if not isinstance(model, str) or not model:
                     raise ValueError("model must be a non-empty string")
-                url = body.get("url") or (ollama.endpoints() or [None])[0]
+                configured = ollama.endpoints()
+                url = body.get("url") or (configured[0] if configured else None)
                 if not url or not isinstance(url, str):
                     raise ValueError("no Ollama endpoint configured (set DGXQ_OLLAMA_URLS or pass url)")
+                url = url.rstrip("/")
+                if url not in configured:
+                    raise ValueError("url must be one of the daemon's configured Ollama endpoints")
                 if body.get("action") == "unpin":
                     reaper.unpin(store, url, model)
                 elif body.get("action") in (None, "pin"):
@@ -473,7 +670,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("action must be pin or unpin")
                 return self.send_json(200, {"url": url, "model": model, "pinned": body.get("action") != "unpin"})
             if method == "GET" and path == "/v1/jobs":
-                limit = int(query.get("limit", ["20"])[0])
+                limit = _clamp_limit(query.get("limit", ["20"])[0], 20)
                 project = query.get("project", [None])[0]
                 state = query.get("state", [None])[0]
                 text = (query.get("q", [None])[0] or "").lower()
@@ -483,11 +680,12 @@ class Handler(BaseHTTPRequestHandler):
                     states = TERMINAL
                 else:
                     states = (state,) if state else (*TERMINAL, "queued", "running")
-                rows = store.recent(limit * 20 if text else limit, project, owner=owner, states=states, label=label)
+                fetch_n = min(limit * 20, 5000) if text else limit
+                rows = store.recent(fetch_n, project, owner=owner, states=states, label=label)
                 if text:
                     rows = [j for j in rows if text in (j["label"] or "").lower()
                             or text in " ".join(j["argv"]).lower() or text in (j["project"] or "").lower()]
-                return self.send_json(200, {"jobs": rows[:limit]})
+                return self.send_json(200, {"jobs": [_redact_job(j) for j in rows[:limit]]})
             match = re.fullmatch(r"/v1/jobs/(\d+)(/logs|/cancel|/heartbeat|/artifacts)?", path)
             if match:
                 job_id = int(match.group(1))
@@ -495,7 +693,7 @@ class Handler(BaseHTTPRequestHandler):
                 if job is None:
                     return self.send_json(404, {"error": f"no job {job_id}"})
                 if match.group(2) is None and method == "GET":
-                    return self.send_json(200, job)
+                    return self.send_json(200, _redact_job(job))
                 if match.group(2) == "/artifacts" and method == "GET":
                     rel = query.get("path", [None])[0]
                     if rel is not None:
@@ -522,16 +720,19 @@ class Handler(BaseHTTPRequestHandler):
                     self.ctx.worker.session_wake.set()
                     return self.send_json(200, {"id": job_id, "state": state})
                 if match.group(2) == "/heartbeat" and method == "POST":
-                    if not admin and job.get("owner") not in (None, name):
-                        return self.send_json(403, {"error": f"job {job_id} belongs to {job.get('owner')}"})
+                    if not admin and job.get("owner") != name:
+                        return self.send_json(403, {"error": f"job {job_id} belongs to {job.get('owner') or 'admin'}"})
                     store.heartbeat(job_id)
-                    return self.send_json(200, {"id": job_id, "heartbeat_at": store.get(job_id)["heartbeat_at"]})
+                    updated = store.get(job_id)
+                    return self.send_json(200, {"id": job_id, "heartbeat_at": updated["heartbeat_at"] if updated else None})
             if path == "/v1/sessions" and method == "GET":
-                limit = int(query.get("limit", ["20"])[0])
-                rows = [j for j in store.recent(limit * 10, states=(*TERMINAL, "queued", "running"))
+                limit = _clamp_limit(query.get("limit", ["20"])[0], 20)
+                rows = [_redact_job(j) for j in store.recent(min(limit * 10, 2000), states=(*TERMINAL, "queued", "running"))
                         if j.get("session")][:limit]
+                counts = store.session_step_counts([r["id"] for r in rows])
                 for row in rows:
-                    row["steps"] = store.session_steps(row["id"])
+                    row["step_count"] = counts.get(row["id"], 0)
+                    row["steps"] = [_redact_step(s) for s in store.session_steps(row["id"])]
                 return self.send_json(200, {"sessions": rows})
             sm = re.fullmatch(r"/v1/sessions/(\d+)(/exec|/end|/steps/(\d+)(/logs)?)?", path)
             if sm:
@@ -543,32 +744,52 @@ class Handler(BaseHTTPRequestHandler):
             log(f"{method} {self.path}: {exc!r}")
             return self.send_json(500, {"error": "internal error"})
 
-    def _queued_with_eta(self) -> list[dict]:
+    def _queued_with_eta(self, running=None) -> list[dict]:
         store = self.ctx.store
         queued = store.queued()
-        eta = ergonomics.queued_eta(store, store.running(), queued)
+        eta = ergonomics.queued_eta(store, store.running() if running is None else running, queued)
         for job in queued:
             job["eta_s"] = eta.get(job["id"])
         return queued
 
-    def send_text(self, code: int, text: str, content_type: str) -> None:
+    def send_text(self, code: int, text: str, content_type: str, html: bool = False) -> None:
         body = text.encode()
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        if html:
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            )
         self.end_headers()
         self.wfile.write(body)
 
     def _handle_session(self, method: str, match, query: dict) -> None:
         store = self.ctx.store
         job_id = int(match.group(1))
+        sub = match.group(2)
+        name, admin = self.who()
+        if sub == "/exec" and method == "POST":
+            body = self.read_json()
+            clean = sessions.validate_step(body)
+            step, err, status = store.add_session_step_if_open(
+                job_id, clean["argv"], cwd=clean["cwd"], env=clean["env"], timeout=clean["timeout"],
+                owner=None if admin else name, admin=admin,
+            )
+            if err is not None:
+                return self.send_json(status, {"error": err})
+            self.ctx.worker.session_wake.set()
+            return self.send_json(201, _redact_step(step))
         job = store.get(job_id)
         if job is None or not job.get("session"):
             return self.send_json(404, {"error": f"no session {job_id}"})
-        sub = match.group(2)
         if sub is None and method == "GET":
-            return self.send_json(200, {**job, "steps": store.session_steps(job_id)})
-        name, admin = self.who()
+            return self.send_json(200, {**_redact_job(job),
+                                        "steps": [_redact_step(s) for s in store.session_steps(job_id)]})
         if sub == "/end" and method == "POST":
             try:
                 state = store.request_session_end(job_id, owner=None if admin else name, force=admin)
@@ -577,20 +798,6 @@ class Handler(BaseHTTPRequestHandler):
             self.ctx.worker.wake.set()
             self.ctx.worker.session_wake.set()
             return self.send_json(200, {"id": job_id, "state": state})
-        if sub == "/exec" and method == "POST":
-            if not admin and job.get("owner") not in (None, name):
-                return self.send_json(403, {"error": f"session {job_id} belongs to {job.get('owner')}"})
-            if job["state"] != "running" or store.session_end_requested(job_id):
-                return self.send_json(409, {"error": f"session {job_id} is not open (state={job['state']})"})
-            sess = (job.get("metrics") or {}).get("session") or {}
-            if not sess.get("ready"):
-                return self.send_json(409, {"error": f"session {job_id} is still starting (wait until ready)"})
-            body = self.read_json()
-            clean = sessions.validate_step(body)
-            step = store.add_session_step(job_id, clean["argv"], cwd=clean["cwd"],
-                                          env=clean["env"], timeout=clean["timeout"])
-            self.ctx.worker.session_wake.set()
-            return self.send_json(201, step)
         if match.group(3) is not None and method == "GET":
             step_id = int(match.group(3))
             step = store.get_session_step(step_id)
@@ -598,16 +805,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(404, {"error": f"no step {step_id} in session {job_id}"})
             if match.group(4) == "/logs":
                 return self._send_step_logs(step, int(query.get("offset", ["0"])[0]))
-            return self.send_json(200, step)
+            return self.send_json(200, _redact_step(step))
         return self.send_json(404, {"error": "not found"})
 
     def _send_step_logs(self, step: dict, offset: int) -> None:
         path = Path(step["log_path"]) if step.get("log_path") else None
         data = b""
-        if path is not None and path.exists():
-            with open(path, "rb") as handle:
-                handle.seek(max(offset, 0))
-                data = handle.read(MAX_LOG_CHUNK)
+        if path is not None:
+            try:
+                with open(path, "rb") as handle:
+                    handle.seek(max(offset, 0))
+                    data = handle.read(MAX_LOG_CHUNK)
+            except OSError:
+                data = b""
         self.send_json(200, {
             "data": data.decode("utf-8", errors="replace"),
             "next": max(offset, 0) + len(data),
@@ -618,10 +828,12 @@ class Handler(BaseHTTPRequestHandler):
     def send_logs(self, job: dict, offset: int) -> None:
         path = self.ctx.worker.log_path(job["id"])
         data = b""
-        if path.exists():
+        try:
             with open(path, "rb") as handle:
                 handle.seek(max(offset, 0))
                 data = handle.read(MAX_LOG_CHUNK)
+        except OSError:
+            data = b""
         self.send_json(200, {
             "data": data.decode("utf-8", errors="replace"),
             "next": max(offset, 0) + len(data),
@@ -630,11 +842,14 @@ class Handler(BaseHTTPRequestHandler):
         })
 
 
-def stop_all(store, janitor=None, cleanup: bool = False, timeout: float = 45.0) -> dict:
+def stop_all(store, janitor=None, cleanup: bool = False, timeout: float = 45.0, worker=None) -> dict:
     """Cancel every queued job and every running job. With cleanup, wait up to timeout for running jobs to
     finish stopping, then run one janitor sweep (unload models, stop stray containers) if the box is empty."""
     cancelled = [j["id"] for j in store.queued() if store.request_cancel(j["id"], force=True) == "cancelled"]
     cancelling = [j["id"] for j in store.running() if store.request_cancel(j["id"], force=True) == "cancelling"]
+    if worker is not None:
+        worker.wake.set()
+        worker.session_wake.set()
     report = {"cancelled": cancelled, "cancelling": cancelling, "running_left": [], "cleanup": None}
     store.add_event("warn", "stop_all", f"stop-all: {len(cancelled)} queued and {len(cancelling)} running cancelled")
     if cleanup:
@@ -648,13 +863,23 @@ def stop_all(store, janitor=None, cleanup: bool = False, timeout: float = 45.0) 
 
 
 def supervise_once(ctx: Context, janitor=None) -> bool:
-    """If a started worker thread has died, replace it with a new worker that inherits the running jobs.
+    """If a started worker or janitor thread has died, replace it while keeping running jobs.
 
-    Returns True when a restart happened. A worker that was never started, or one that is stopping, is left alone.
+    Returns True when a worker restart happened. A worker that was never started, or one that is stopping, is left alone.
     """
+    restarted = False
+    j = ctx.janitor
+    if j is not None and j.ident is not None and not j.is_alive() and not j.stopping.is_set():
+        new_j = Janitor(ctx.store, interval=j.interval, home=j.home, housekeeping_s=j.housekeeping_s,
+                        coord_lock=getattr(j, "coord_lock", None))
+        ctx.janitor = new_j
+        ctx.worker.janitor = new_j
+        ctx.store.add_event("alert", "janitor_restarted", "janitor thread died; restarted")
+        log("janitor thread died: restarted")
+        new_j.start()
     old = ctx.worker
     if old.ident is None or old.is_alive() or old.stopping.is_set():
-        return False
+        return restarted
     new = Worker(ctx.store, ctx.home / "logs", janitor=janitor if janitor is not None else ctx.janitor)
     new.inherit_from(old)
     ctx.worker = new
@@ -666,18 +891,25 @@ def supervise_once(ctx: Context, janitor=None) -> bool:
     return True
 
 
-def start_listener(addr: str, port: int, ctx: Context) -> None:  # pragma: no cover (run by test_deploy's daemons)
+def start_listener(addr: str, port: int, ctx: Context, servers: list | None = None,
+                   stop: threading.Event | None = None,
+                   bound: threading.Event | None = None) -> None:  # pragma: no cover (run by test_deploy's daemons)
     """Bind in the background and retry, so a tailnet address that appears late still works."""
     def run() -> None:
-        while True:
+        while stop is None or not stop.is_set():
             try:
-                server = ThreadingHTTPServer((addr, port), Handler)
+                server = DGXQServer((addr, port), Handler, ctx)
             except OSError as exc:
                 log(f"cannot bind {addr}:{port} ({exc}); retrying in 5s")
-                time.sleep(5)
+                if stop is not None:
+                    stop.wait(5)
+                else:
+                    time.sleep(5)
                 continue
-            server.daemon_threads = True
-            server.ctx = ctx  # type: ignore[attr-defined]
+            if servers is not None:
+                servers.append(server)
+            if bound is not None:
+                bound.set()
             log(f"listening on {addr}:{port}")
             server.serve_forever()
             return
@@ -696,34 +928,46 @@ def serve(bind: list[str], port: int) -> None:  # pragma: no cover (run by test_
     store.on_event = webhook.notifier()
     janitor.start()
     worker.start()
-    for addr in bind:
-        start_listener(addr, port, ctx)
 
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
 
+    servers: list[DGXQServer] = []
+    any_bound = threading.Event()
+    for addr in bind:
+        start_listener(addr, port, ctx, servers=servers, stop=stop, bound=any_bound)
+
     def supervise() -> None:
-        # Keeps the worker alive and tells systemd we are healthy. A hung daemon stops sending WATCHDOG=1,
+        # Keeps worker and janitor alive and tells systemd we are healthy. A hung daemon stops sending WATCHDOG=1,
         # so systemd restarts it (WatchdogSec in deploy/dgxq.service).
         while not stop.is_set():
             try:
                 supervise_once(ctx)
                 current = ctx.worker
-                if current.is_alive() and time.monotonic() - current.last_tick < 60:
+                j = ctx.janitor
+                j_ok = j is None or j.is_alive()
+                if current.is_alive() and j_ok and time.monotonic() - current.last_tick < 60:
                     sdnotify.notify("WATCHDOG=1")
             except Exception as exc:  # the supervisor must not die quietly either
                 log(f"supervisor error: {exc!r}")
             stop.wait(5)
 
     threading.Thread(target=supervise, daemon=True, name="dgxq-supervisor").start()
+    # Wait briefly for at least one listener socket to bind before reporting READY=1 to systemd.
+    any_bound.wait(timeout=10.0)
     sdnotify.notify("READY=1")
     log(f"dgxq {__version__} up, state in {home}")
     stop.wait()
     log("stopping")
     sdnotify.notify("STOPPING=1")
+    for srv in list(servers):
+        try:
+            srv.shutdown()
+            srv.server_close()
+        except Exception:
+            pass
+    if ctx.janitor is not None:
+        ctx.janitor.stop()
     ctx.worker.stop()
     ctx.worker.join(timeout=TERM_GRACE_FOR_STOP)
-
-
-TERM_GRACE_FOR_STOP = 25

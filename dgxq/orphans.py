@@ -19,32 +19,25 @@ An orphan is reported, never killed. Stopping a process that is not the queue's 
 from __future__ import annotations
 
 import os
-import re
 
-from . import ollama, sysinfo
-from .bench import is_ollama
+from . import common, ollama, runtimes, sysinfo
 
 DEFAULT_GRACE_S = 300.0
 
 
 def grace_s() -> float:
-    try:
-        return float(os.environ.get("DGXQ_ORPHAN_GRACE_S", DEFAULT_GRACE_S))
-    except ValueError:
-        return DEFAULT_GRACE_S
+    return common.env_float("DGXQ_ORPHAN_GRACE_S", DEFAULT_GRACE_S)
 
 
 def process_age_s(pid: int) -> float | None:
     """Seconds since the process started, from /proc. None when it cannot be read (never a guess)."""
-    root = sysinfo.proc_root()
-    try:
-        stat = (root / str(pid) / "stat").read_text()
-        uptime = float((root / "uptime").read_text().split()[0])
-    except (OSError, ValueError, IndexError):
+    fields = common.proc_stat_fields(pid)
+    if not fields or len(fields) <= 19:
         return None
     try:
-        ticks = int(stat.rsplit(")", 1)[1].split()[19])
-    except (IndexError, ValueError):
+        uptime = float((sysinfo.proc_root() / "uptime").read_text().split()[0])
+        ticks = int(fields[19])
+    except (OSError, ValueError, IndexError):
         return None
     try:
         hz = os.sysconf("SC_CLK_TCK")
@@ -53,17 +46,7 @@ def process_age_s(pid: int) -> float | None:
     return max(0.0, uptime - ticks / hz)
 
 
-_CONTAINER_CGROUP = re.compile(r"docker-[0-9a-f]{12,}\.scope|/docker/[0-9a-f]{12,}|containerd|kubepods|libpod-")
-
-
-def in_container(pid: int) -> bool:
-    """True when the process runs inside a container (its cgroup says so). Such a runner belongs to that container's
-    Ollama, which the host's endpoint cannot see, so it is never judged against the host."""
-    try:
-        text = (sysinfo.proc_root() / str(pid) / "cgroup").read_text()
-    except OSError:
-        return False
-    return bool(_CONTAINER_CGROUP.search(text))
+in_container = common.in_container
 
 
 def find(apps, exclude=None, endpoints=None, grace=None) -> list[dict]:
@@ -75,7 +58,7 @@ def find(apps, exclude=None, endpoints=None, grace=None) -> list[dict]:
     if not apps:
         return []
     runners = [(pid, name, mem) for pid, name, mem in apps
-               if is_ollama(name) and not (exclude and exclude(pid)) and not in_container(pid)]
+               if runtimes.is_ollama_process(pid, name) and not (exclude and exclude(pid)) and not in_container(pid)]
     if not runners:
         return []
     urls = ollama.endpoints() if endpoints is None else endpoints

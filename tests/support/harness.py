@@ -80,6 +80,7 @@ class Sandbox:
             "DGXQ_LEASE_S": "600",
             "DGXQ_SETUP_FAIL_S": "3",
             "DGXQ_GPU_PREFLIGHT": "1",
+            "DGXQ_PROBE_CACHE_S": "0",
             # The host's own load average must not decide a test's bench verdict; the CPU check is unit-tested.
             "DGXQ_BENCH_MAX_LOAD": "1000",
         })
@@ -122,7 +123,9 @@ class Sandbox:
         (self.proc / "meminfo").write_text(text)
 
     def boot(self, boot_id):
-        (self.proc / "sys" / "boot_id").write_text(boot_id + "\n")
+        target = self.proc / "sys" / "kernel" / "random" / "boot_id"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(boot_id + "\n")
 
     def thermal(self, celsius, zones=1):
         for index in range(zones):

@@ -1,0 +1,549 @@
+"""Read-only inspection, reporting, status, doctor, models, usage, digest, and artifact commands."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from .. import progress, triage
+from .client import (
+    EX_NOINPUT,
+    EX_NOPERM,
+    EX_UNAVAILABLE,
+    _Transient,
+    call_api as api,
+    call_base_url as base_url,
+    base_url_safe,
+    config_dir,
+    default_owner,
+    describe,
+    duration,
+    require_capabilities,
+    call_token as token,
+)
+from .submit import follow
+
+
+def cmd_show(args) -> int:
+    print(json.dumps(api("GET", f"/v1/jobs/{args.id}"), indent=2))
+    return 0
+
+
+def cmd_list(args) -> int:
+    query = [f"limit={args.limit}"]
+    if args.state:
+        query.append(f"state={args.state}")
+    if args.match:
+        query.append("q=" + urllib.parse.quote(args.match))
+    jobs = api("GET", "/v1/jobs?" + "&".join(query))["jobs"]
+    if args.json:
+        print(json.dumps(jobs, indent=2))
+        return 0
+    for job in jobs:
+        print(f"#{job['id']:<6} {job['state']:<9} {describe(job)} owner={job['owner'] or '-'}")
+    if not jobs:
+        print("no matching jobs")
+    return 0
+
+
+def cmd_artifacts(args) -> int:
+    if getattr(args, "cat", None):
+        require_capabilities({"collect": "dgxq artifacts --cat"})
+        qs = urllib.parse.urlencode({"path": args.cat})
+        res = api("GET", f"/v1/jobs/{args.id}/artifacts?{qs}")
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        if getattr(args, "out", None):
+            Path(args.out).write_text(res["text"], encoding="utf-8")
+            print(f"wrote {res['bytes']} bytes to {args.out}" + (" (truncated)" if res.get("truncated") else ""))
+            return 0
+        sys.stdout.write(res["text"])
+        if res["text"] and not res["text"].endswith("\n"):
+            sys.stdout.write("\n")
+        if res.get("truncated"):
+            print("dgxq: artifact output was truncated", file=sys.stderr)
+        return 0
+    rows = api("GET", f"/v1/jobs/{args.id}/artifacts")["artifacts"]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for row in rows:
+        print(f"{row['bytes']:>12}  {row['path']}")
+    if not rows:
+        print("no artifacts (write files to $DGXQ_JOB_DIR)")
+    return 0
+
+
+def cmd_free(args) -> int:
+    rep = api("GET", "/v1/free")
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        print(rep["brief"])
+    return rep["exit_code"]
+
+
+def cmd_wait_free(args) -> int:
+    deadline = time.time() + args.timeout
+    rep = api("GET", "/v1/free")
+    while rep["state"] != "free":
+        if time.time() >= deadline:
+            print(f"timed out after {args.timeout:g}s: {rep['brief']}", file=sys.stderr)
+            return 124
+        if not args.quiet:
+            print(f"waiting: {rep['brief']}", flush=True)
+        time.sleep(min(args.interval, max(0.5, deadline - time.time())))
+        rep = api("GET", "/v1/free")
+    print("free" if args.quiet else f"free now: {rep['brief']}")
+    return 0
+
+
+def _probe(name, timeout):
+    req = urllib.request.Request(base_url() + "/v1/free", headers={"Authorization": f"Bearer {token()}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code in (401, 403):
+            raise SystemExit(EX_NOPERM)
+        raise _Transient(f"HTTP {exc.code}")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise _Transient(f"cannot reach {base_url()}: {getattr(exc, 'reason', exc)}")
+
+
+def probe_targets(timeout=5.0) -> list[dict]:
+    """One line of state per registered target, never raising: a box that is down is a result, not an error."""
+    from .. import targets
+    pkg = sys.modules["dgxq.cli"]
+    saved, out = pkg.ACTIVE_TARGET, []
+    try:
+        for name in sorted(targets.load(config_dir())):
+            pkg.ACTIVE_TARGET = name
+            row = {"target": name, "url": base_url_safe()}
+            try:
+                free = _probe(name, timeout)
+                row.update(reachable=True, brief=free["brief"], exit_code=free["exit_code"])
+            except _Transient as exc:
+                row.update(reachable=False, brief=str(exc), exit_code=EX_UNAVAILABLE)
+            except SystemExit:
+                row.update(reachable=False, brief="refused: check the token and URL", exit_code=EX_NOPERM)
+            out.append(row)
+    finally:
+        pkg.ACTIVE_TARGET = saved
+    return out
+
+
+def cmd_status_all(args) -> int:
+    rows = probe_targets()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no targets registered; `dgxq targets add NAME URL --token-file PATH` adds one")
+    for row in rows:
+        print(f"{row['target']:<16} {row['brief']}")
+    return 0 if any(r["reachable"] for r in rows) or not rows else EX_UNAVAILABLE
+
+
+def cmd_status(args) -> int:
+    if getattr(args, "all", False):
+        return cmd_status_all(args)
+    if args.brief:
+        rep = api("GET", "/v1/free")
+        if args.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(rep["brief"])
+        return rep["exit_code"]
+    data = api("GET", "/v1/status")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    daemon = data["daemon"]
+    print(f"dgxq {daemon['version']} on {daemon['host']}, up {duration(time.time() - daemon['started_at'])}")
+    held = data.get("hold")
+    if held:
+        print(f"HOLD     {held['reason']} (until {time.strftime('%H:%M', time.localtime(held['until']))}, "
+              f"{duration(held['until'] - time.time())} left; by {held.get('by') or 'admin'})")
+    for booked in data.get("reservations") or []:
+        start = time.strftime("%a %H:%M", time.localtime(booked["start"]))
+        end = time.strftime("%H:%M", time.localtime(booked["end"]))
+        when = "RESERVED" if booked["start"] <= time.time() else "RESERVED LATER"
+        print(f"{when:<8} for {booked['owner']} {start} to {end}: {booked['reason']}")
+    running = data.get("running_all") or ([data["running"]] if data["running"] else [])
+    if not running:
+        print("RUNNING  none (box is empty)")
+    for job in running:
+        note = progress.text(job)
+        print(f"RUNNING  {describe(job)} running {duration(job['run_s'])} lane={job.get('kind') or 'gpu'}"
+              + (f" [{note}]" if note else ""))
+    for job in data["queued"]:
+        eta = "" if job.get("eta_s") is None else f" eta ~{duration(job['eta_s'])}"
+        print(f"QUEUED   {describe(job)} position {job['position']} waiting {duration(job['queue_wait_s'])}{eta}")
+    for job in data["recent"]:
+        print(f"{job['state'].upper():8} {describe(job)} run {duration(job['run_s'])}"
+              f" wait {duration(job['queue_wait_s'])} exit {job['exit_code']}")
+        if job["state"] == "failed" and job.get("reason_tail"):
+            last = job["reason_tail"].strip().splitlines()[-1:] or [""]
+            print(f"         last output: {last[0][:160]}")
+    return 0
+
+
+def _mark(ok) -> str:
+    return "ok  " if ok else "FAIL"
+
+
+def cmd_doctor(args) -> int:
+    data = api("GET", "/v1/doctor")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0 if data["ok"] else 1
+    for check in data["checks"]:
+        print(f"{_mark(check['ok'])} {check['name']:<28} {check['detail']}")
+    print(f"lanes: gpu={data['lanes']['gpu']} light={data['lanes']['light']} bench={data['lanes']['bench']}")
+    if data["pins"]:
+        print("pinned: " + ", ".join(f"{p['model']} @ {p['url']}" for p in data["pins"]))
+    if data.get("recommendations"):
+        print("recommendations:")
+        for item in data["recommendations"]:
+            print(f"  - [{item['id']}] {item['text']}")
+    return 0 if data["ok"] else 1
+
+
+def cmd_events(args) -> int:
+    data = api("GET", f"/v1/events?limit={args.limit}" + ("&all=1" if args.all else ""))
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    for event in reversed(data["events"]):
+        stamp = time.strftime("%m-%d %H:%M:%S", time.localtime(event["ts"]))
+        print(f"{stamp} {event['severity']:<5} {event['kind']:<18} {event['message']}")
+    return 0
+
+
+def _clock(ts) -> str:
+    return time.strftime("%H:%M" if time.time() - ts < 86400 else "%m-%d %H:%M", time.localtime(ts))
+
+
+def job_outcome(job: dict) -> list[str]:
+    """The lines that say what happened to one finished job."""
+    metrics = job.get("metrics") or {}
+    fallback = job["argv"][0] if job.get("argv") else ("session" if job.get("session") else "job")
+    head = f"{job['state'].upper()} #{job['id']} {job.get('label') or fallback}"
+    if job.get("exit_code") not in (None, 0):
+        head += f" (exit {job['exit_code']})"
+    lines = [head]
+    ended = job.get("ended_at")
+    run_s = None
+    if ended and (job.get("run_started_at") or job.get("started_at")):
+        run_s = ended - (job.get("run_started_at") or job["started_at"]) - (job.get("paused_s") or 0)
+    wait_s = (job["started_at"] - job["queued_at"]) if job.get("started_at") else None
+    parts = [f"ran {duration(run_s)}", f"waited {duration(wait_s)}"]
+    if ended:
+        parts.append(f"ended {_clock(ended)} ({duration(time.time() - ended)} ago)")
+    lines.append("  " + ", ".join(parts) + f"; {job.get('project') or '-'}/{job.get('owner') or '-'}")
+    lines.extend("  " + line for line in triage.lines(job))
+    power = metrics.get("power") or {}
+    if power.get("avg_power_w") is not None:
+        text = f"power avg {power['avg_power_w']:g} W"
+        if power.get("max_power_w") is not None:
+            text += f", max {power['max_power_w']:g} W"
+        if power.get("avg_busy_power_w") is not None:
+            text += f", busy avg {power['avg_busy_power_w']:g} W"
+        lines.append("  " + text)
+    bench = metrics.get("bench")
+    if bench:
+        if bench.get("valid"):
+            lines.append("  bench: valid")
+        else:
+            lines.append("  bench: INVALID")
+            for reason in (bench.get("invalid_reasons") or [])[:4]:
+                lines.append(f"    - {str(reason)[:200]}")
+    if job["state"] != "done":
+        if job.get("reason"):
+            lines.append(f"  reason: {str(job['reason'])[:240]}")
+        tail_lines = (job.get("reason_tail") or "").strip().splitlines()
+        if tail_lines:
+            lines.append(f"  last output: {tail_lines[-1][:200]}")
+    return lines
+
+
+def cmd_last(args) -> int:
+    require_capabilities({"last": "dgxq last"})
+    query = f"limit={max(1, args.limit)}&finished=1"
+    if not args.all:
+        query += "&owner=" + urllib.parse.quote(default_owner())
+    jobs = api("GET", "/v1/jobs?" + query)["jobs"]
+    if args.json:
+        print(json.dumps(jobs, indent=2))
+        return 0 if jobs else EX_NOINPUT
+    if not jobs:
+        print("no finished jobs" + ("" if args.all else f" for {default_owner()} (use --all for every owner)"))
+        return EX_NOINPUT
+    for index, job in enumerate(jobs):
+        if index:
+            print()
+        print("\n".join(job_outcome(job)))
+    return 0
+
+
+def render_digest(d: dict) -> list[str]:
+    t = d["totals"]
+    out = [f"dgxq digest, last {duration(d['window_s'])}" + (f", owner {d['owner']}" if d.get("owner") else "")]
+    if not t["jobs"]:
+        out.append("no jobs finished in this window")
+    else:
+        out.append(f"{t['jobs']} jobs: {t['done']} done, {t['failed']} failed, {t['cancelled']} cancelled, "
+                   f"{t['lost']} lost; {duration(t['run_s'])} of run time, longest queue wait "
+                   f"{duration(t['max_queue_wait_s'])}")
+        if len(d["by_owner"]) > 1 or d.get("owner") is None:
+            for name, row in sorted(d["by_owner"].items(), key=lambda kv: -kv[1]["run_s"]):
+                out.append(f"  {name}: {row['jobs']} jobs, {row['done']} done, {row['failed'] + row['lost']} "
+                           f"failed/lost, {duration(row['run_s'])}")
+    if d["energy"]["jobs"]:
+        out.append(f"measured energy: {d['energy']['measured_wh']:g} Wh across {d['energy']['jobs']} sampled jobs")
+    b = d["benches"]
+    if b["total"]:
+        out.append(f"benchmarks: {b['valid']} of {b['total']} valid")
+        for item in b["invalid"]:
+            out.append(f"  INVALID #{item['id']} {item.get('label') or ''}: " + "; ".join(item["reasons"]))
+    if d["failures"]:
+        out.append("failures:")
+        for f in d["failures"]:
+            line = f"  #{f['id']} {f.get('label') or ''} {f['state']}"
+            if f.get("exit_code") not in (None, 0):
+                line += f" (exit {f['exit_code']})"
+            if f.get("reason"):
+                line += f": {str(f['reason'])[:120]}"
+            out.append(line)
+            if f.get("last_line"):
+                out.append(f"      last output: {f['last_line'][:140]}")
+            if f.get("why"):
+                out.append(f"      why: {f['why']}")
+    if d["attention"]:
+        out.append("needs a look:")
+        for a in d["attention"]:
+            out.append(f"  {a['severity']:<5} {a['kind']} x{a['count']}, latest {_clock(a['last_ts'])}: {a['last_message']}")
+    for h in d["holds"]:
+        out.append(f"  hold {_clock(h['ts'])}: {h['message']}")
+    if d["activity"]:
+        out.append("housekeeping: " + ", ".join(f"{k} x{v}" for k, v in sorted(d["activity"].items())))
+    now = d["now"]
+    out.append(f"now: {len(now['running'])} running, {now['queued']} queued"
+               + (f", HELD: {now['hold']['reason']}" if now.get("hold") else ""))
+    return out
+
+
+def cmd_digest(args) -> int:
+    require_capabilities({"digest": "dgxq digest"})
+    query = "since=" + urllib.parse.quote(args.since)
+    if args.mark:
+        query += "&mark=1"
+    if args.mine:
+        query += "&owner=" + urllib.parse.quote(default_owner())
+    report = api("GET", "/v1/digest?" + query)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print("\n".join(render_digest(report)))
+    return 0
+
+
+def cmd_models(args) -> int:
+    require_capabilities({"models": "dgxq models"})
+    data = api("GET", "/v1/models")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    for endpoint in data["endpoints"]:
+        if not endpoint["reachable"]:
+            print(f"{endpoint['url']}: not answering")
+            continue
+        print(f"{endpoint['url']}")
+        for m in endpoint["models"]:
+            flags = [f for f, on in (("resident", m["resident"]), ("pinned", m["pinned"]),
+                                     ("keep-warm", m["keep_warm"]), ("not installed", not m["installed"])) if on]
+            print(f"  {m['name']:<32} {m['size_mb']:>8} MB  {' '.join(flags)}")
+        if not endpoint["models"]:
+            print("  no models")
+    holders = data.get("gpu_processes")
+    if holders is None:
+        print("GPU processes: unreadable (nvidia-smi failed)")
+    elif holders:
+        print("GPU processes:")
+        for h in holders:
+            mine = f" job #{h['job']}" if h.get("job") else (" (from an earlier job)" if h.get("from_a_job") else "")
+            orphan = f"  ORPHAN: {h['why']}, not stopped (dgxq never kills a process it did not start)" \
+                if h.get("orphan") else ""
+            print(f"  {h['runtime']:<10} pid {h['pid']:<8} {h['mb'] or 0:>8.0f} MB  "
+                  f"{h['model'] or h['name']}{mine}{orphan}")
+    else:
+        print("GPU processes: none")
+    if data.get("ram_available_mb") is not None:
+        print(f"RAM available: {data['ram_available_mb']} MB")
+    return 0
+
+
+def cmd_fit(args) -> int:
+    require_capabilities({"models": "dgxq fit"})
+    query = "model=" + urllib.parse.quote(args.model) + f"&extra_mb={args.extra_mb}"
+    if args.url:
+        query += "&url=" + urllib.parse.quote(args.url)
+    report = api("GET", "/v1/fit?" + query)
+    code = {"fits": 0, "already_resident": 0, "does_not_fit": 1, "unknown_model": EX_NOINPUT,
+            "unreachable": EX_UNAVAILABLE, "unknown": EX_UNAVAILABLE}[report["verdict"]]
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return code
+    v = report["verdict"]
+    if v == "already_resident":
+        print(f"{args.model} is already loaded; it needs no more room")
+    elif v in ("fits", "does_not_fit"):
+        word = "fits" if v == "fits" else "does NOT fit"
+        extra = f" + {report['extra_mb']:.0f} MB for context" if report["extra_mb"] else ""
+        print(f"{args.model} {word}: needs {report['size_mb']} MB{extra}, {report['available_mb']} MB available "
+              f"({report['headroom_mb']:+d} MB)")
+    elif v == "unknown_model":
+        print(f"{args.model} is not installed at {report['url']}; `dgxq pull {args.model}` installs it")
+    elif v == "unreachable":
+        print("no Ollama endpoint answered")
+    else:
+        print("available memory could not be read")
+    return code
+
+
+def cmd_pull(args) -> int:
+    require_capabilities({"models": "dgxq pull"})
+    body = {"model": args.model, "owner": args.owner or default_owner()}
+    if args.url:
+        body["url"] = args.url
+    job = api("POST", "/v1/pull", body)
+    print(f"dgxq: queued {describe(job)}", file=sys.stderr)
+    if args.no_wait:
+        print(job["id"])
+        return 0
+    return follow(job["id"], show_logs=True)
+
+
+def render_usage(data: dict, rate: float | None) -> list[str]:
+    t = data["totals"]
+    days = (data["until"] - data["since"]) / 86400
+    lines = [f"usage over the last {days:.1f} days, by {data['by']}: {t['jobs']} jobs ({t['failed']} not done), "
+             f"{t['gpu_hours']:.2f} GPU-hours"]
+    share = t["measured_share"]
+    if t["gpu_hours"]:
+        lines.append(f"energy: {t['energy_kwh']:.3f} kWh measured, covering "
+                     + ("none" if not share else f"{100 * share:.0f}%") + " of the GPU-hours "
+                     "(only --timed and --bench jobs are sampled)")
+    if data["idle_w"]:
+        lines.append(f"idle box: {data['idle_w']:.0f} W ({data['idle_source']}); "
+                     f"energy above idle: {t['net_kwh']:.3f} kWh")
+    else:
+        lines.append("idle box: not measured yet (a valid --bench records it, or set DGXQ_IDLE_W), so no net energy")
+    if rate is not None and t["energy_kwh"]:
+        lines.append(f"cost at {rate:g} per kWh: {t['energy_kwh'] * rate:.2f} measured"
+                     + (f", {t['net_kwh'] * rate:.2f} above idle" if t["net_kwh"] is not None else ""))
+    if data["rows"]:
+        lines.append("")
+        lines.append(f"{data['by']:<28} {'jobs':>5} {'failed':>6} {'GPU h':>8} {'light h':>8} {'kWh':>8} {'net kWh':>8} "
+                     f"{'covered':>8}")
+        for r in data["rows"]:
+            net = "-" if r["net_kwh"] is None else f"{r['net_kwh']:.3f}"
+            cov = "-" if r["measured_share"] is None else f"{100 * r['measured_share']:.0f}%"
+            lines.append(f"{r['key'][:28]:<28} {r['jobs']:>5} {r['failed']:>6} {r['gpu_hours']:>8.2f} "
+                         f"{r['light_hours']:>8.2f} {r['energy_kwh']:>8.3f} {net:>8} {cov:>8}")
+    return lines
+
+
+def cmd_usage(args) -> int:
+    require_capabilities({"usage": "dgxq usage"})
+    data = api("GET", f"/v1/usage?since={urllib.parse.quote(args.since)}&by={urllib.parse.quote(args.by)}")
+    if args.json:
+        print(json.dumps(data, indent=2))
+    elif args.csv:
+        cols = ("key", "jobs", "failed", "gpu_hours", "light_hours", "measured_hours",
+                "energy_kwh", "net_kwh", "avg_wait_s")
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(cols)
+        for r in data["rows"]:
+            writer.writerow(["" if r[k] is None else r[k] for k in cols])
+        sys.stdout.write(buf.getvalue())
+    else:
+        print("\n".join(render_usage(data, args.rate)))
+    return 0
+
+
+def cmd_stacks(args) -> int:
+    require_capabilities({"stack": "dgxq stacks"})
+    rows = api("GET", "/v1/stacks")["stacks"]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no stacks started by dgxq")
+        return 0
+    for row in rows:
+        who = ", ".join(f"#{h['id']} ({h['state']})" for h in row["holders"]) or "nobody"
+        owned = "started by dgxq" if row.get("started_by_dgxq") else "was already running"
+        print(f"{row['project']}: {owned}, needed by {who}")
+    return 0
+
+
+def _finished_job(job_id: int) -> dict:
+    return api("GET", f"/v1/jobs/{job_id}")
+
+
+def cmd_report(args) -> int:
+    from .. import report
+    job = _finished_job(args.id)
+    if args.json:
+        print(json.dumps(report.summary(job), indent=2))
+    else:
+        print(report.render(job), end="")
+    return 0
+
+
+def cmd_compare(args) -> int:
+    from .. import report
+    result = report.compare(_finished_job(args.a), _finished_job(args.b))
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(report.render_compare(result), end="")
+    return 0
+
+
+def cmd_history(args) -> int:
+    from .. import report
+    require_capabilities({"history": "dgxq history"})
+    jobs = api("GET", f"/v1/jobs?finished=1&limit={max(1, args.limit)}&label=" + urllib.parse.quote(args.label))["jobs"]
+    if args.json:
+        print(json.dumps(report.history(jobs), indent=2))
+        return 0 if jobs else EX_NOINPUT
+    if not jobs:
+        print(f"no finished jobs labelled {args.label!r}")
+        return EX_NOINPUT
+    print(report.render_history(args.label, report.history(jobs)), end="")
+    return 0
+
+
+def cmd_pins(args) -> int:
+    data = api("GET", "/v1/pins")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    for pin in data["pins"]:
+        print(f"{pin['model']} @ {pin['url']}")
+    if not data["pins"]:
+        print("no pins")
+    return 0

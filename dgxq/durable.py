@@ -5,17 +5,22 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 
+_append_lock = threading.Lock()
 
-def append_jsonl(path, record: dict) -> None:
+
+def append_jsonl(path, record: dict, sync: bool = True) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, sort_keys=True) + "\n"
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write(line)
-        handle.flush()
-        os.fsync(handle.fileno())
+    with _append_lock:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+            if sync:
+                os.fsync(handle.fileno())
 
 
 def read_jsonl(path) -> list[dict]:

@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import subprocess
+import time
 from datetime import datetime
 
 
@@ -17,7 +19,7 @@ def exe() -> str:
 
 def _run(args, timeout=30.0):
     try:
-        out = subprocess.run([exe(), *args], capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run([exe(), *args], capture_output=True, text=True, errors="replace", timeout=timeout)
         return out.returncode, out.stdout
     except (OSError, subprocess.SubprocessError):
         return None, ""
@@ -26,7 +28,7 @@ def _run(args, timeout=30.0):
 def _run_full(args, timeout=30.0):
     """(returncode, stdout, stderr), or (None, "", reason) when docker is missing or hangs."""
     try:
-        out = subprocess.run([exe(), *args], capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run([exe(), *args], capture_output=True, text=True, errors="replace", timeout=timeout)
         return out.returncode, out.stdout, out.stderr
     except subprocess.TimeoutExpired:
         return None, "", f"docker {args[0]} timed out after {timeout:.0f}s"
@@ -70,19 +72,34 @@ def _epoch(text: str) -> float | None:
         return None
 
 
+def _container_ip(net: dict) -> str:
+    ip = (net or {}).get("IPAddress") or ""
+    if ip:
+        return ip
+    for info in ((net or {}).get("Networks") or {}).values():
+        if isinstance(info, dict) and info.get("IPAddress"):
+            return str(info["IPAddress"])
+    return ""
+
+
 def inspect(ids) -> list[dict]:
     ids = list(ids)
     if not ids:
         return []
     rc, out = _run(["inspect", *ids])
-    if rc != 0:
+    # `docker inspect id1 id2` exits 1 if one ID vanished, while still printing valid JSON for the surviving IDs.
+    if rc is None or not (out or "").strip():
         return []
     try:
-        raw = json.loads(out or "[]")
+        raw = json.loads(out)
     except ValueError:
+        return []
+    if not isinstance(raw, list):
         return []
     rows = []
     for item in raw:
+        if not isinstance(item, dict):
+            continue
         labels = (item.get("Config") or {}).get("Labels") or {}
         rows.append({
             "id": item.get("Id", ""),
@@ -92,7 +109,7 @@ def inspect(ids) -> list[dict]:
             "started": _epoch((item.get("State") or {}).get("StartedAt", "")),
             "running": bool((item.get("State") or {}).get("Running")),
             "health": ((item.get("State") or {}).get("Health") or {}).get("Status", "none"),
-            "ip": (item.get("NetworkSettings") or {}).get("IPAddress", ""),
+            "ip": _container_ip(item.get("NetworkSettings") or {}),
             "project": labels.get("com.docker.compose.project"),
             "service": labels.get("com.docker.compose.service"),
             "exit_code": (item.get("State") or {}).get("ExitCode"),
@@ -102,13 +119,62 @@ def inspect(ids) -> list[dict]:
 
 def logs(container_id: str, tail: int = 500, max_bytes: int = 262_144, timeout: float = 30.0) -> str:
     """Recent stdout+stderr from one container, tail-capped so a chatty service cannot fill the disk."""
-    rc, out, err = _run_full(["logs", "--tail", str(int(tail)), container_id], timeout=timeout)
+    try:
+        proc = subprocess.Popen(
+            [exe(), "logs", "--tail", str(int(tail)), container_id],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+    except OSError:
+        return ""
+    # Read in chunks keeping only a rolling tail window so huge single-line `\r` bars cannot spike RAM.
+    # Use select + os.read so a stalled `docker logs` honors `timeout` instead of blocking inside read(65536).
+    cap = max(1024, int(max_bytes))
+    keep = cap * 2
+    buf = bytearray()
+    truncated = False
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    try:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            ready, _, _ = select.select([fd], [], [], min(rem, 0.5))
+            if not ready:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > keep:
+                del buf[:-cap]
+                truncated = True
+        if timed_out:
+            proc.kill()
+            proc.wait(timeout=2)
+            return ""
+        rc = proc.wait(timeout=max(0.5, deadline - time.monotonic()))
+    except (OSError, subprocess.SubprocessError):
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        return ""
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
     if rc != 0:
         return ""
-    combined = (out or "") + (("\n" + err) if out and err else (err or ""))
-    data = combined.encode("utf-8", errors="replace")
-    if len(data) > max_bytes:
-        data = b"... (truncated to tail) ...\n" + data[-max_bytes:]
+    data = bytes(buf)
+    if truncated or len(data) > cap:
+        data = b"... (truncated to tail) ...\n" + data[-cap:]
     return data.decode("utf-8", errors="replace")
 
 
@@ -122,7 +188,10 @@ def copy_from(container_id: str, src_path: str, dest, timeout: float = 60.0) -> 
 
 def project_containers(project: str) -> list[dict]:
     """Inspect every container (running or stopped) belonging to compose `project`."""
-    ids = all_ids()
+    rc, out = _run(["ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"])
+    if rc != 0:
+        return []
+    ids = [line.strip() for line in out.splitlines() if line.strip()]
     if not ids:
         return []
     return [row for row in inspect(ids) if row.get("project") == project]
@@ -161,8 +230,17 @@ def compose_rows(project, compose_file, include_all=False):
     rc, out = _run(["compose", "-p", project, "-f", compose_file, "ps", *extra])
     if rc != 0:
         return None
+    text = (out or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            return [r for r in parsed if isinstance(r, dict)] if isinstance(parsed, list) else []
+        except ValueError:
+            return []
     rows = []
-    for line in out.splitlines():
+    for line in text.splitlines():
         line = line.strip()
         if line.startswith("{"):
             try:

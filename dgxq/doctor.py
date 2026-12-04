@@ -10,8 +10,7 @@ import os
 import time
 from pathlib import Path
 
-from . import guardrails, ollama, orphans, reaper, stacks, sysinfo
-from .bench import is_ollama, pgrp_of
+from . import guardrails, ollama, orphans, reaper, runtimes, sysinfo
 
 MIN_FREE_DISK_MB = 1024
 
@@ -21,9 +20,10 @@ def _check(name, ok, detail, **extra):
 
 
 def report(store, home, worker=None, janitor=None) -> dict:
+    from . import reservations
     checks = []
-    checks.append(_check("database", store.integrity_ok(), "quick_check ok" if store.integrity_ok()
-                         else "quick_check failed"))
+    db_ok = store.integrity_ok()
+    checks.append(_check("database", db_ok, "quick_check ok" if db_ok else "quick_check failed"))
     if worker is not None:
         fresh = time.monotonic() - worker.last_tick < 60
         alive = worker.is_alive() and fresh
@@ -53,29 +53,22 @@ def report(store, home, worker=None, janitor=None) -> dict:
 
     gpu_ok, gpu_why = sysinfo.gpu_health()
     checks.append(_check("gpu_health", gpu_ok, gpu_why))
-    apps = sysinfo.compute_apps()
+    apps, foreign_raw = runtimes.classify_gpu_users(store)
     if apps is None:
         checks.append(_check("gpu_users", False, "compute processes unreadable"))
     else:
-        running = store.running()
-        own_pids = {j["pid"] for j in running if j.get("pid")}
-        own_pgids = {pgrp_of(pid) for pid in own_pids} - {None}
-        in_stack = stacks.owned_gpu_pids(store, [pid for pid, _, _ in apps])
-        def ours(pid):
-            return pid in own_pids or pgrp_of(pid) in own_pgids or pid in in_stack
-        foreign = [f"{name} (pid {pid})" for pid, name, _ in apps if not is_ollama(name) and not ours(pid)]
-        foreign += [orphans.describe(o) for o in orphans.find(apps, exclude=ours)]
+        foreign = [orphans.describe(f) if f.get("orphan") else f"{f['name']} (pid {f['pid']})"
+                   for f in foreign_raw]
         checks.append(_check("gpu_users", not foreign, "none" if not foreign else "; ".join(foreign)))
     throttled = sysinfo.gpu_throttled()
     checks.append(_check("gpu_throttle", throttled is False, "not throttled" if throttled is False
                          else ("throttled" if throttled else "unreadable")))
 
-    avail = sysinfo.mem_available_mb()
+    avail, swap = sysinfo.mem_and_swap_mb()
     floor = float(os.environ.get("DGXQ_MEM_FLOOR_MB", "0") or 0)
     checks.append(_check("memory", avail is not None and avail >= floor,
                          "unreadable" if avail is None else f"{avail:.0f} MB available, floor {floor:.0f} MB",
                          available_mb=avail, floor_mb=floor))
-    swap = sysinfo.swap_used_mb()
     checks.append(_check("swap", swap is not None, "unreadable" if swap is None else f"{swap:.0f} MB used",
                          swap_used_mb=swap))
 
@@ -92,7 +85,16 @@ def report(store, home, worker=None, janitor=None) -> dict:
                              "unreachable" if names is None else f"{len(names)} resident: {', '.join(names) or 'none'}"))
 
     lanes = store.lanes()
-    active_holds = store.active_holds()
+    now = store.clock()
+    active_holds = list(store.active_holds())
+    live_hold = store.hold(now)
+    if live_hold:
+        active_holds.append({"owner": live_hold.get("by") or "admin", "reason": live_hold.get("reason"),
+                             "until": live_hold.get("until"), "kind": "hold"})
+    live_res = reservations.active(store, now)
+    if live_res:
+        active_holds.append({"owner": live_res.get("owner"), "reason": live_res.get("reason"),
+                             "until": live_res.get("end"), "kind": "reservation"})
     return {
         "ok": all(c["ok"] for c in checks if c["name"] not in ("gpu_users", "gpu_throttle")),
         "checks": checks,

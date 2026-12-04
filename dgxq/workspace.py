@@ -38,11 +38,37 @@ def _float_env(name, default):
 
 # -- the request -----------------------------------------------------------
 
+def _allow_matches(repo: str, prefix: str) -> bool:
+    """Boundary-aware allowlist matching so /allowed does not match /allowed-evil or /allowed/../etc."""
+    if "://" in prefix:
+        if "://" not in repo:
+            return False
+        from urllib.parse import urlsplit
+        rp, pp = urlsplit(repo), urlsplit(prefix)
+        if rp.scheme != pp.scheme or (rp.hostname or "").lower() != (pp.hostname or "").lower() or rp.port != pp.port:
+            return False
+        if ".." in Path(rp.path).parts:
+            return False
+        p_path = pp.path.rstrip("/")
+        r_path = rp.path.rstrip("/")
+        return not p_path or r_path == p_path or r_path.startswith(p_path + "/")
+    if prefix.startswith("git@") or (":" in prefix and not prefix.startswith("/")):
+        p = prefix.rstrip("/")
+        return repo == p or repo.startswith(p + "/") or (prefix.endswith(":") and repo.startswith(prefix))
+    # Local filesystem path
+    if "://" in repo:
+        return False
+    try:
+        return Path(repo).resolve().is_relative_to(Path(prefix).resolve())
+    except (OSError, ValueError):
+        return False
+
+
 def parse_spec(spec: str) -> dict:
     """`REPO@REF` (a sha, branch or tag), `REPO#N` (pull request N), or a bare REPO (its HEAD).
 
-    A ref cannot contain ':', which tells `git@github.com:org/repo.git` (a user, no ref) from `repo@main`. A URL with a
-    user part and no ref, such as `https://user@host/repo`, must say `@HEAD` so its user is not read as a ref."""
+    A ref cannot contain ':', which tells `git@github.com:org/repo.git` (a user, no ref) from `repo@main`.
+    `ssh://user@host/org/repo.git` is also recognized when the '@' sits inside the authority part."""
     spec = (spec or "").strip()
     if not spec:
         raise ValueError("--checkout needs REPO@REF or REPO#PR")
@@ -51,7 +77,9 @@ def parse_spec(spec: str) -> dict:
         out = {"repo": match.group(1), "ref": None, "pr": int(match.group(2))}
     else:
         repo, sep, ref = spec.rpartition("@")
-        if sep and repo and ref and ":" not in ref:
+        # If '@' sits inside URL authority (e.g. ssh://git@host/org/repo.git), it is a username, not a ref.
+        in_authority = "://" in repo and "/" not in repo.split("://", 1)[1]
+        if sep and repo and ref and ":" not in ref and not in_authority:
             out = {"repo": repo, "ref": ref, "pr": None}
         else:
             out = {"repo": spec, "ref": "HEAD", "pr": None}
@@ -73,7 +101,7 @@ def validate(checkout: dict) -> None:
     elif not isinstance(ref, str) or not REF_OK.match(ref) or ".." in ref:
         raise ValueError(f"checkout ref {ref!r} is not a plain sha, branch or tag")
     allow = [p.strip() for p in os.environ.get("DGXQ_CHECKOUT_ALLOW", "").split(",") if p.strip()]
-    if allow and not any(repo.startswith(p) for p in allow):
+    if allow and not any(_allow_matches(repo, p) for p in allow):
         raise ValueError(f"checkout repo {repo!r} is not under an allowed prefix: {', '.join(allow)}")
 
 
@@ -181,7 +209,7 @@ def venv_key(requirements: Path) -> str:
     return digest.hexdigest()[:20]
 
 
-def ensure_venv(home, requirements: Path) -> tuple[Path, bool]:
+def ensure_venv(home, requirements: Path, cwd: Path | None = None) -> tuple[Path, bool]:
     """(venv path, whether it was built now). A venv is built once; a failed build leaves nothing behind."""
     if not requirements.is_file():
         raise WorkspaceError(f"requirements file not found in the checkout: {requirements.name}")
@@ -197,7 +225,7 @@ def ensure_venv(home, requirements: Path) -> tuple[Path, bool]:
             for args, what in (([sys.executable, "-m", "venv", str(venv)], "creating the virtualenv"),
                                ([str(venv / "bin" / "pip"), "install", "--disable-pip-version-check", "-r",
                                  str(requirements)], "installing requirements")):
-                out = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+                out = subprocess.run(args, cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=timeout)
                 if out.returncode != 0:
                     tail = "\n".join((out.stderr or out.stdout).strip().splitlines()[-6:])
                     raise WorkspaceError(f"{what} failed:\n{tail}")
@@ -225,16 +253,19 @@ def prepare(home, job_id: int, checkout: dict, requirements: str | None = None, 
     with _lock(mirror):  # worktree registration writes the mirror's metadata
         _git(["worktree", "prune"], cwd=mirror, timeout=30.0)
         _must(["worktree", "add", "--detach", "--", str(work), sha], cwd=mirror, what="checking out")
-    cwd = work / subdir if subdir else work
+    resolved_work = work.resolve()
+    cwd = (work / subdir).resolve() if subdir else resolved_work
+    if not cwd.is_relative_to(resolved_work):
+        raise WorkspaceError(f"--cwd {subdir!r} escapes the checkout directory")
     if not cwd.is_dir():
         raise WorkspaceError(f"--cwd {subdir!r} does not exist in the checkout at {sha[:10]}")
     info = {"repo": checkout["repo"], "ref": checkout.get("ref"), "pr": checkout.get("pr"), "sha": sha,
-            "worktree": str(work), "cwd": str(cwd), "venv": None, "venv_built": None, "requirements": None}
+            "worktree": str(resolved_work), "cwd": str(cwd), "venv": None, "venv_built": None, "requirements": None}
     if requirements:
         req = (work / requirements).resolve()
-        if work.resolve() not in req.parents:
+        if not req.is_relative_to(resolved_work):
             raise WorkspaceError("the requirements file must be inside the checkout")
-        venv, built = ensure_venv(home, req)
+        venv, built = ensure_venv(home, req, cwd=work)
         info.update(venv=str(venv), venv_built=built, requirements=requirements)
     info["setup_s"] = round(time.monotonic() - t0, 2)
     return info
@@ -265,7 +296,8 @@ def remove_work(home, job_id: int) -> bool:
         pass
     shutil.rmtree(work, ignore_errors=True)
     if mirror and mirror.is_dir():
-        _git(["worktree", "prune"], cwd=mirror, timeout=30.0)
+        with _lock(mirror):
+            _git(["worktree", "prune"], cwd=mirror, timeout=30.0)
     return True
 
 
@@ -291,8 +323,14 @@ def sweep(home, store, now: float | None = None) -> dict:
     venv_root = home / "venvs"
     if venv_root.is_dir():
         for path in venv_root.iterdir():
-            marker = path / ".dgxq-ok"
-            if path.is_dir() and marker.exists() and now - marker.stat().st_mtime > venv_ttl:
-                shutil.rmtree(path, ignore_errors=True)
-                report["venvs_removed"] += 1
+            if not path.is_dir():
+                continue
+            with _lock(path):
+                marker = path / ".dgxq-ok"
+                if marker.exists() and now - marker.stat().st_mtime > venv_ttl:
+                    shutil.rmtree(path, ignore_errors=True)
+                    report["venvs_removed"] += 1
+                elif not marker.exists() and now - path.stat().st_mtime > 3600:
+                    shutil.rmtree(path, ignore_errors=True)
+                    report["venvs_removed"] += 1
     return report

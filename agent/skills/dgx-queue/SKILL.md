@@ -51,7 +51,7 @@ Run and watch:
 | `dgxq submit [flags] -- <cmd>` | queue and print the id (same flags as `run`; add `--json` for the record) |
 | `dgxq wait <id> [-q]` | stream a queued job's output and exit with its code |
 | `dgxq logs <id> [-f]` | print a job's output, `-f` to follow |
-| `dgxq show <id>` | full record as JSON: state, reason, metrics, power, bench verdict |
+| `dgxq show <id> [--json]` | full record as JSON: state, reason, metrics, power, bench verdict (job `env` values are redacted to `env_names`) |
 | `dgxq artifacts <id> [--cat PATH] [--out FILE] [--json]` | list files the job left in `$DGXQ_JOB_DIR` (including captured `containers/*.log` and `collected/`), or read one with `--cat PATH` |
 | `dgxq session start [flags] [--idle 3m] [--ttl 20m] [--wait]` | queue a multi-step workflow session (keeps `--needs-stack` and containers alive across turns; auto-closes on idle or TTL). Use this instead of detached `sleep` jobs |
 | `dgxq session exec <id> [--cwd DIR] [--timeout S] [--shell] -- <cmd>` | run one command inside your open session and stream its output (a failed step leaves the session open for debugging) |
@@ -87,7 +87,8 @@ Check the box:
 | `dgxq progress PERCENT [-m TEXT]`, `dgxq progress --done N --total M` | inside a job: report how far along it is. `dgxq status` shows it and the queue uses it for the ETA. Outside a job it does nothing, so a script can call it unconditionally. Without the client, write `{"percent": 42, "message": "decoding"}` to `$DGXQ_PROGRESS` |
 | `dgxq reserve --for 2h [--in 30m] --reason TEXT`, `dgxq reserve`, `dgxq reserve --release ID` | book the GPU for a window: other owners' gpu and bench jobs wait, yours run, light jobs are unaffected, and a running job is never stopped. A job whose history says it cannot finish before a window opens waits for it. `dgxq free` then exits 24. Owners get at most 12 h and 3 windows. Release it when you are done |
 | `dgxq stacks [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
-| `dgxq pins` / `pin <model>` / `unpin <model>` | keep a model resident for a long session; remove your own pin when done |
+| `dgxq pins` / `pin <model>` / `unpin <model>` | list pinned models (`pin`/`unpin` require the admin token) |
+| `dgxq --version` | print the client version |
 
 Flags for `run` and `submit`:
 
@@ -138,7 +139,7 @@ An Ollama process that holds GPU memory while Ollama has no model loaded is an o
 
 A GPU process in a compose stack that a running gpu or bench job holds (for example `embed` or `rerank`) is that job's own, not foreign. A stack held only by a light job is foreign (exit 21).
 
-Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a queue job is running), 21 foreign GPU use (something outside the queue holds the GPU), 22 held, 23 unknown (`nvidia-smi` unreadable), 124 `wait-free` timed out.
+Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a queue job is running), 21 foreign GPU use (something outside the queue holds the GPU), 22 held, 23 unknown (`nvidia-smi` unreadable), 24 reserved (an active reservation holds the GPU), 124 `wait-free` timed out.
 
 ## Read the result
 

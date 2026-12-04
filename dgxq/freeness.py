@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import time
 
-from . import orphans, reservations, stacks, sysinfo
-from .bench import is_ollama, pgrp_of
+from . import reservations, runtimes
+from .common import format_duration as _age
 
 EXIT_FREE = 0
 EXIT_BUSY = 20
@@ -30,15 +30,6 @@ EXIT_CODES = {"free": EXIT_FREE, "busy": EXIT_BUSY, "foreign": EXIT_FOREIGN,
               "unknown": EXIT_UNKNOWN, "held": EXIT_HELD, "reserved": EXIT_RESERVED}
 
 
-def _age(seconds: float) -> str:
-    seconds = int(max(0, seconds))
-    if seconds < 90:
-        return f"{seconds}s"
-    if seconds < 90 * 60:
-        return f"{seconds // 60}m"
-    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
-
-
 def report(store, now: float | None = None) -> dict:
     now = store.clock() if now is None else now
     running = store.running()
@@ -47,22 +38,12 @@ def report(store, now: float | None = None) -> dict:
     queued = store.queued()
     hold = store.hold(now)
 
-    own_pids = {j["pid"] for j in running if j.get("pid")}
-    own_pgids = {pgrp_of(pid) for pid in own_pids} - {None}
-    apps = sysinfo.compute_apps()
-    in_stack = stacks.owned_gpu_pids(store, [pid for pid, _, _ in apps]) if apps else set()
-    def ours(pid):
-        return pid in own_pids or pgrp_of(pid) in own_pgids or pid in in_stack
-
-    foreign = []
-    if apps is not None:
-        for pid, name, _mem in apps:
-            if is_ollama(name) or ours(pid):
-                continue
-            foreign.append({"pid": pid, "name": name})
-        for orphan in orphans.find(apps, exclude=ours):
-            foreign.append({"pid": orphan["pid"], "name": orphan["name"], "orphan": True, "why": orphan["why"],
-                            "mb": orphan["mb"]})
+    apps, foreign_raw = runtimes.classify_gpu_users(store)
+    foreign = [
+        {"pid": f["pid"], "name": f["name"],
+         **({"orphan": True, "why": f["why"], "mb": f["mb"]} if f.get("orphan") else {})}
+        for f in foreign_raw
+    ]
 
     reservation = reservations.active(store, now)
     coming = reservations.upcoming(store, now)

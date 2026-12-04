@@ -13,7 +13,7 @@ BUSY_UTIL = 50
 
 
 def _smi() -> str:
-    return os.environ.get("DGXQ_NVIDIA_SMI", "nvidia-smi")
+    return sysinfo.smi_exe()
 
 
 def _number(text: str) -> float | None:
@@ -25,26 +25,7 @@ def _number(text: str) -> float | None:
 
 def read_sample() -> tuple[float | None, float | None]:
     """Return (power_w, utilization_pct) summed or maxed over GPUs. Unreadable values are None."""
-    try:
-        out = subprocess.run(
-            [_smi(), "--query-gpu=power.draw,utilization.gpu", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=10, check=True,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None, None
-    power = None
-    util = None
-    for line in out.splitlines():
-        parts = line.split(",")
-        if len(parts) < 2:
-            continue
-        watts = _number(parts[0])
-        pct = _number(parts[1])
-        if watts is not None:
-            power = (power or 0.0) + watts
-        if pct is not None:
-            util = pct if util is None else max(util, pct)
-    return power, util
+    return sysinfo.gpu_power_util()
 
 
 def power_limit_probe() -> str:

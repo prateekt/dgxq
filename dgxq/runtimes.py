@@ -10,9 +10,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from . import sysinfo
+from . import common, stacks, sysinfo
 
 LLAMA_BINARIES = ("llama-server", "llama-cli", "llama-bench", "llama-cpp", "llama.cpp", "llama-run", "llama-simple")
+_UNSET = object()
 
 
 def _arg_after(args, *names):
@@ -90,6 +91,56 @@ def holders(store=None) -> list[dict] | None:
                     "job": by_run.get(run_id) if run_id else None, "from_a_job": bool(run_id),
                     "cmd": " ".join(args)[:160]})
     return out
+
+
+def is_ollama_process(pid: int | None, name: str = "") -> bool:
+    """True if a GPU process belongs to Ollama itself (by /proc cmdline when readable, else process name)."""
+    args = read_cmdline(pid) if pid is not None else []
+    if args:
+        return classify(args, name)["runtime"] == "ollama"
+    return "ollama" in (name or "").lower()
+
+
+def classify_gpu_users(store, apps=_UNSET) -> tuple[list | None, list[dict]]:
+    """Single source of truth for GPU compute process ownership across freeness, doctor, and bench.
+
+    Returns (apps, foreign) where `apps` is None if nvidia-smi is unreadable, and `foreign` lists every
+    GPU compute process not owned by a running GPU/bench job (nor its compose stack) and not an active
+    Ollama runner, plus any orphaned Ollama runners. Light (`--no-gpu`) jobs never own GPU processes.
+    """
+    from . import orphans
+    if apps is _UNSET:
+        apps = sysinfo.compute_apps()
+    if apps is None:
+        return None, []
+    running = store.running()
+    gpu_jobs = [j for j in running if (j.get("kind") or "gpu") in ("gpu", "bench")]
+    own_pids = {j["pid"] for j in gpu_jobs if j.get("pid")}
+    own_pgids = {common.pgrp_of(pid) for pid in own_pids} - {None}
+    own_run_ids = {(j.get("metrics") or {}).get("run_id") for j in gpu_jobs} - {None}
+    in_stack = stacks.owned_gpu_pids(store, [pid for pid, _, _ in apps]) if apps else set()
+
+    def ours(pid: int) -> bool:
+        if pid in own_pids or pid in in_stack:
+            return True
+        pg = common.pgrp_of(pid)
+        if pg is not None and pg in own_pgids:
+            return True
+        if own_run_ids:
+            rid = run_id_of(pid)
+            if rid and rid in own_run_ids:
+                return True
+        return False
+
+    foreign: list[dict] = []
+    for pid, name, mem in apps:
+        if ours(pid) or is_ollama_process(pid, name):
+            continue
+        foreign.append({"pid": pid, "name": name, "mb": mem})
+    for orphan in orphans.find(apps, exclude=ours):
+        foreign.append({"pid": orphan["pid"], "name": orphan["name"], "orphan": True,
+                        "why": orphan["why"], "mb": orphan["mb"]})
+    return apps, foreign
 
 
 def describe(holder: dict) -> str:

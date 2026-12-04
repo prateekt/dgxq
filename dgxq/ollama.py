@@ -10,9 +10,12 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_URL = "http://127.0.0.1:11434"
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
 def endpoints(extra=None) -> list[str]:
@@ -31,23 +34,28 @@ def endpoints(extra=None) -> list[str]:
 
 def _call(url, path, payload=None, timeout=10.0):
     data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(url.rstrip("/") + path, data=data,
+    full = url.rstrip("/") + path
+    req = urllib.request.Request(full, data=data,
                                  headers={"Content-Type": "application/json"},
                                  method="POST" if payload is not None else "GET")
+    host = (urllib.parse.urlsplit(full).hostname or "").lower()
+    opener = _NO_PROXY_OPENER if host in _LOOPBACK else urllib.request
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) if host in _LOOPBACK else urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.load(resp)
     except (urllib.error.URLError, OSError, ValueError):
         return None
 
 
 def _same(name, wanted) -> bool:
-    """A name matches exactly, or a bare name matches its ':latest' tag."""
+    """Symmetric tag match: a bare name matches its ':latest' tag in either direction."""
+    if not name or not wanted:
+        return False
     if name == wanted:
         return True
-    if ":" not in wanted:
-        return name == f"{wanted}:latest"
-    return False
+    a = name if ":" in name else f"{name}:latest"
+    b = wanted if ":" in wanted else f"{wanted}:latest"
+    return a == b
 
 
 def resident(url) -> list[str] | None:
@@ -76,7 +84,10 @@ def is_loaded(url, model) -> bool | None:
 def unload(url, model, retries=3, pause=1.0) -> bool:
     """Ask Ollama to unload a model (keep_alive 0) and verify it is gone. Returns True when verified."""
     for _ in range(retries):
-        _call(url, "/api/generate", {"model": model, "keep_alive": 0}, timeout=60.0)
+        resp = _call(url, "/api/generate", {"model": model, "keep_alive": 0}, timeout=60.0)
+        if resp is None:
+            # Embedding-only models reject /api/generate with HTTP 400; try /api/embed too.
+            _call(url, "/api/embed", {"model": model, "input": "", "keep_alive": 0}, timeout=60.0)
         names = resident(url)
         if names is not None and not any(_same(n, model) for n in names):
             return True

@@ -16,7 +16,7 @@ from . import fairness, progress, triage
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -107,7 +107,13 @@ CREATE TABLE IF NOT EXISTS session_steps (
     log_path TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, priority, id);
+CREATE INDEX IF NOT EXISTS jobs_started ON jobs (started_at);
+CREATE INDEX IF NOT EXISTS jobs_ended ON jobs (ended_at);
+CREATE INDEX IF NOT EXISTS jobs_queued ON jobs (queued_at);
+CREATE INDEX IF NOT EXISTS jobs_owner_idem ON jobs (owner, idem_key, queued_at);
+CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
 CREATE INDEX IF NOT EXISTS session_steps_job ON session_steps (job_id, seq);
+CREATE INDEX IF NOT EXISTS session_steps_job_state ON session_steps (job_id, state, seq);
 """
 
 JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress", "checkout", "stack",
@@ -131,6 +137,7 @@ class Store:
         self.on_event = None  # optional callback(event dict), e.g. the webhook notifier; never inside the lock
         self._db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA busy_timeout=5000")
         self._db.execute("PRAGMA journal_mode=WAL")
         self._migrate()
 
@@ -139,17 +146,24 @@ class Store:
             self._db.close()
 
     def backup(self, dest) -> Path:
-        """Consistent copy of the whole database, written to a temp file, checked, then renamed into place."""
+        """Consistent copy of the whole database, written to a temp file, checked, then renamed into place.
+
+        Uses chunked pages (with short lock releases between chunks) so daily backups do not freeze the API."""
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".tmp")
         tmp.unlink(missing_ok=True)
-        with self._lock:
-            target = sqlite3.connect(str(tmp))
+        target = sqlite3.connect(str(tmp))
+        try:
+            # SQLite online backup from a separate read connection avoids blocking writers across the whole copy.
+            reader = sqlite3.connect(str(self.path))
+            reader.execute("PRAGMA busy_timeout=5000")
             try:
-                self._db.backup(target)
+                reader.backup(target, pages=100, sleep=0.01)
             finally:
-                target.close()
+                reader.close()
+        finally:
+            target.close()
         check = sqlite3.connect(str(tmp))
         try:
             ok = check.execute("PRAGMA quick_check").fetchone()[0] == "ok"
@@ -160,6 +174,12 @@ class Store:
             raise sqlite3.DatabaseError(f"backup to {dest} failed its integrity check")
         tmp.replace(dest)
         return dest
+
+    def maintain(self) -> None:
+        """Checkpoint WAL and update query planner stats."""
+        with self._lock:
+            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._db.execute("PRAGMA optimize")
 
     # -- control: open, paused (no new starts), draining (no new starts; running jobs finish) --
 
@@ -220,7 +240,8 @@ class Store:
                     if name not in have:
                         self._db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
             self._db.executescript(EVENTS_SQL)
-            if version != SCHEMA_VERSION:
+            # Never downgrade user_version if an older daemon starts against a newer DB after a rollback.
+            if version < SCHEMA_VERSION:
                 self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def integrity_ok(self) -> bool:
@@ -291,9 +312,54 @@ class Store:
             cur = self._db.execute(f"INSERT INTO jobs ({names}) VALUES ({marks})", list(row.values()))
             return int(cur.lastrowid)
 
+    def submit_checked(self, *, argv, idem_window_s: float = 86400.0, max_queued: int | None = None,
+                       rate_limit: int | None = None, rate_window_s: float = 60.0, **fields) -> tuple[int, dict | None, str | None]:
+        """Atomically check idempotency, owner queue quota, and rate limit before inserting.
+
+        Returns (job_id, existing_job, error_kind) where error_kind is None, 'quota', or 'rate'."""
+        owner = fields.get("owner")
+        idem_key = fields.get("idem_key")
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                now = self.clock()
+                if idem_key:
+                    row = self._db.execute(
+                        "SELECT * FROM jobs WHERE owner IS ? AND idem_key=? AND queued_at>=? ORDER BY id DESC LIMIT 1",
+                        (owner, idem_key, now - idem_window_s),
+                    ).fetchone()
+                    if row is not None:
+                        self._db.execute("COMMIT")
+                        existing = self.view(row)
+                        return existing["id"], existing, None
+                if max_queued is not None and max_queued >= 0:
+                    queued_n = self._db.execute(
+                        "SELECT COUNT(*) FROM jobs WHERE state='queued' AND owner IS ?", (owner,)
+                    ).fetchone()[0]
+                    if queued_n >= max_queued:
+                        self._db.execute("ROLLBACK")
+                        return 0, None, "quota"
+                if rate_limit is not None and rate_limit >= 0:
+                    recent_n = self._db.execute(
+                        "SELECT COUNT(*) FROM jobs WHERE owner IS ? AND queued_at>=?",
+                        (owner, now - rate_window_s),
+                    ).fetchone()[0]
+                    if recent_n >= rate_limit:
+                        self._db.execute("ROLLBACK")
+                        return 0, None, "rate"
+                job_id = self.submit(argv=argv, **fields)
+                self._db.execute("COMMIT")
+                return job_id, None, None
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+
     def update(self, job_id, **fields):
         if not fields:
             return
+        unknown = set(fields) - set(JOB_COLUMNS)
+        if unknown:
+            raise ValueError(f"unknown job fields: {sorted(unknown)}")
         for key, value in list(fields.items()):
             if key in JSON_FIELDS:
                 fields[key] = json.dumps(value)
@@ -338,11 +404,21 @@ class Store:
             self.update(job_id, metrics=metrics)
 
     def finish(self, job_id, state, exit_code, reason=None, reason_tail=None, ended_at=None):
+        marks = ",".join("?" for _ in TERMINAL)
         with self._lock:
-            self._db.execute(
-                "UPDATE jobs SET state=?, exit_code=?, reason=?, reason_tail=?, ended_at=? WHERE id=?",
-                (state, exit_code, reason, reason_tail, ended_at or self.clock(), job_id))
-        self._announce_finish(job_id)
+            cur = self._db.execute(
+                f"UPDATE jobs SET state=?, exit_code=?, reason=?, reason_tail=?, ended_at=? "
+                f"WHERE id=? AND state NOT IN ({marks})",
+                (state, exit_code, reason, reason_tail, ended_at or self.clock(), job_id, *TERMINAL))
+            changed = cur.rowcount == 1
+        if changed:
+            self._announce_finish(job_id)
+
+    def cancel_reason(self, job_id, default: str = "cancelled by request") -> str:
+        """Preserve any pre-recorded cancellation reason (e.g. lease expiration)."""
+        with self._lock:
+            row = self._db.execute("SELECT reason FROM jobs WHERE id=?", (job_id,)).fetchone()
+            return (row["reason"] if row and row["reason"] else None) or default
 
     def _announce_finish(self, job_id) -> None:
         """Record that a job ended, and that the queue is now empty when it was the last one.
@@ -385,8 +461,8 @@ class Store:
             row = self._db.execute("SELECT state, owner FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 return None
-            if owner is not None and not force and row["owner"] not in (None, owner):
-                raise PermissionError(f"job {job_id} belongs to {row['owner']}; use --force to cancel it")
+            if owner is not None and not force and row["owner"] != owner:
+                raise PermissionError(f"job {job_id} belongs to {row['owner'] or 'admin'}; use --force to cancel it")
             if row["state"] == "queued":
                 self._db.execute(
                     "UPDATE jobs SET state='cancelled', reason=COALESCE(reason,'cancelled while queued'),"
@@ -503,12 +579,16 @@ class Store:
         with self._lock:
             return [self.view(r) for r in self._db.execute(sql, args).fetchall()]
 
-    def ended_since(self, ts):
+    def ended_since(self, ts, kind: str | None = None):
         """Jobs that ended at or after ts, oldest first. Unlike `since`, this counts work that was queued earlier."""
+        sql = "SELECT * FROM jobs WHERE ended_at>=? AND state IN ('done','failed','cancelled','lost')"
+        params: list = [ts]
+        if kind is not None:
+            sql += " AND kind=?"
+            params.append(kind)
+        sql += " ORDER BY id"
         with self._lock:
-            rows = self._db.execute(
-                "SELECT * FROM jobs WHERE ended_at>=? AND state IN ('done','failed','cancelled','lost') ORDER BY id",
-                (ts,)).fetchall()
+            rows = self._db.execute(sql, params).fetchall()
             return [self.view(r) for r in rows]
 
     def since(self, ts):
@@ -516,36 +596,77 @@ class Store:
             rows = self._db.execute("SELECT * FROM jobs WHERE queued_at>=? ORDER BY id", (ts,)).fetchall()
             return [self.view(r) for r in rows]
 
-    def count_queued_by_owner(self, owner) -> int:
+    def state_counts(self) -> dict[str, int]:
         with self._lock:
-            return self._db.execute(
-                "SELECT COUNT(*) FROM jobs WHERE state='queued' AND owner IS ?", (owner,)).fetchone()[0]
+            rows = self._db.execute("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state").fetchall()
+            return {row["state"]: int(row["n"]) for row in rows}
 
-    def submits_since(self, owner, ts) -> int:
+    def recent_run_times(self, limit: int = 200) -> list[tuple[str | None, str, float]]:
+        """Lightweight (label, kind, run_s) projection for ETA/lookahead without JSON deserialization."""
         with self._lock:
-            return self._db.execute(
-                "SELECT COUNT(*) FROM jobs WHERE owner IS ? AND queued_at>=?", (owner, ts)).fetchone()[0]
+            rows = self._db.execute(
+                "SELECT label, kind, started_at, run_started_at, ended_at FROM jobs "
+                "WHERE state='done' AND ended_at IS NOT NULL ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        out = []
+        for r in rows:
+            start = r["run_started_at"] or r["started_at"]
+            if start and r["ended_at"]:
+                dur = max(0.0, r["ended_at"] - start)
+                if dur > 0:
+                    out.append((r["label"], r["kind"] or "gpu", dur))
+        return out
 
-    def find_idem(self, owner, key, since_ts):
+    def job_states(self, ids) -> dict[int, str]:
+        """Lightweight id -> state lookup for dependency checks."""
+        id_list = [int(i) for i in ids]
+        if not id_list:
+            return {}
+        marks = ",".join("?" for _ in id_list)
         with self._lock:
-            row = self._db.execute(
-                "SELECT * FROM jobs WHERE owner IS ? AND idem_key=? AND queued_at>=? ORDER BY id DESC LIMIT 1",
-                (owner, key, since_ts)).fetchone()
-            return self.view(row)
+            rows = self._db.execute(f"SELECT id, state FROM jobs WHERE id IN ({marks})", id_list).fetchall()
+            return {int(r["id"]): r["state"] for r in rows}
 
     def prune(self, before_ts: float, events_before_ts: float | None = None) -> dict:
-        """Delete finished jobs and old events. Running and queued jobs are never touched."""
+        """Delete finished jobs, orphaned session steps, stale kv keys, and old events."""
         marks = ",".join("?" for _ in TERMINAL)
+        now = self.clock()
         with self._lock:
-            jobs = self._db.execute(
-                f"DELETE FROM jobs WHERE state IN ({marks}) AND COALESCE(ended_at, queued_at) < ?",
-                [*TERMINAL, before_ts]).rowcount
-            events = self._db.execute(
-                "DELETE FROM events WHERE ts < ?", (events_before_ts if events_before_ts is not None
-                                                    else before_ts,)).rowcount
-            holds = self._db.execute("DELETE FROM holds WHERE released=1 AND until < ?",
-                                     (before_ts,)).rowcount
-        return {"jobs": jobs, "events": events, "holds": holds}
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                jobs = self._db.execute(
+                    f"DELETE FROM jobs WHERE state IN ({marks}) AND COALESCE(ended_at, queued_at) < ?",
+                    [*TERMINAL, before_ts]).rowcount
+                steps = self._db.execute(
+                    "DELETE FROM session_steps WHERE job_id NOT IN (SELECT id FROM jobs)").rowcount
+                events = self._db.execute(
+                    "DELETE FROM events WHERE ts < ?", (events_before_ts if events_before_ts is not None
+                                                        else before_ts,)).rowcount
+                holds = self._db.execute("DELETE FROM holds WHERE until < ?", (before_ts,)).rowcount
+                # Clean up session_end:<id> markers for jobs that are gone or already terminal, and expired keepwarm.
+                kv_removed = 0
+                for row in self._db.execute("SELECT key, value FROM kv WHERE key LIKE 'session_end:%'").fetchall():
+                    try:
+                        jid = int(row["key"].split(":", 1)[1])
+                    except ValueError:
+                        continue
+                    jrow = self._db.execute("SELECT state FROM jobs WHERE id=?", (jid,)).fetchone()
+                    if jrow is None or jrow["state"] in TERMINAL:
+                        self._db.execute("DELETE FROM kv WHERE key=?", (row["key"],))
+                        kv_removed += 1
+                for row in self._db.execute("SELECT key, value FROM kv WHERE key LIKE 'keepwarm|%'").fetchall():
+                    try:
+                        if float(row["value"] or 0) <= now:
+                            self._db.execute("DELETE FROM kv WHERE key=?", (row["key"],))
+                            kv_removed += 1
+                    except ValueError:
+                        pass
+                self._db.execute("COMMIT")
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+        return {"jobs": jobs, "steps": steps, "events": events, "holds": holds, "kv": kv_removed}
 
     def starts_by_owner(self, since_ts) -> dict:
         with self._lock:
@@ -685,22 +806,84 @@ class Store:
                 (reason, self.clock(), job_id))
             return cur.rowcount
 
+    def add_session_step_if_open(self, job_id: int, argv: list[str], cwd=None, env=None, timeout=None,
+                                 owner=None, admin: bool = True) -> tuple[dict | None, str | None, int]:
+        """Atomically verify the session is open and owned, then enqueue a step.
+
+        Returns (step, error_message, http_status)."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if row is None:
+                    self._db.execute("ROLLBACK")
+                    return None, f"session {job_id} not found", 404
+                job = self.view(row)
+                if not job.get("session"):
+                    self._db.execute("ROLLBACK")
+                    return None, f"job {job_id} is not a session", 400
+                if not admin and job.get("owner") != owner:
+                    self._db.execute("ROLLBACK")
+                    return None, f"session {job_id} belongs to {job.get('owner') or 'admin'}", 403
+                if job["state"] == "queued":
+                    self._db.execute("ROLLBACK")
+                    return None, f"session {job_id} is still queued (wait for it to start)", 409
+                end_row = self._db.execute("SELECT value FROM kv WHERE key=?", (f"session_end:{job_id}",)).fetchone()
+                if job["state"] != "running" or (end_row and end_row["value"] == "1"):
+                    self._db.execute("ROLLBACK")
+                    return None, f"session {job_id} is {job['state']} and cannot accept steps", 409
+                if not ((job.get("metrics") or {}).get("session") or {}).get("ready"):
+                    self._db.execute("ROLLBACK")
+                    return None, f"session {job_id} is still starting (waiting for stack/admission)", 409
+                seq_row = self._db.execute(
+                    "SELECT COALESCE(MAX(seq), 0) AS n FROM session_steps WHERE job_id=?", (job_id,)).fetchone()
+                seq = int(seq_row["n"]) + 1
+                cur = self._db.execute(
+                    "INSERT INTO session_steps(job_id,seq,argv,cwd,env,timeout,state,queued_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (job_id, seq, json.dumps(argv), cwd, json.dumps(env or {}), timeout, "queued", self.clock()))
+                step = self._step_view(
+                    self._db.execute("SELECT * FROM session_steps WHERE id=?", (int(cur.lastrowid),)).fetchone()
+                )
+                self._db.execute("COMMIT")
+                return step, None, 201
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+
+    def session_step_counts(self, job_ids) -> dict[int, int]:
+        """Batch step count per session job_id (avoids N+1 queries in GET /v1/sessions)."""
+        ids = [int(i) for i in job_ids]
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT job_id, COUNT(*) AS n FROM session_steps WHERE job_id IN ({marks}) GROUP BY job_id", ids
+            ).fetchall()
+            return {int(r["job_id"]): int(r["n"]) for r in rows}
+
     def request_session_end(self, job_id: int, owner=None, force: bool = False) -> str:
+        cancel_queued = False
         with self._lock:
             job = self.get(job_id)
             if job is None:
                 return "missing"
             if not job.get("session"):
                 raise ValueError(f"job {job_id} is not a session")
-            if owner is not None and not force and job.get("owner") not in (None, owner):
-                raise PermissionError(f"session {job_id} belongs to {job.get('owner')}")
+            if owner is not None and not force and job.get("owner") != owner:
+                raise PermissionError(f"session {job_id} belongs to {job.get('owner') or 'admin'}")
             if job["state"] in TERMINAL:
                 return job["state"]
             if job["state"] == "queued":
-                self.finish(job_id, "cancelled", None, "session closed before starting")
-                return "cancelled"
-            self.kv_set(f"session_end:{job_id}", "1")
-            return "closing"
+                cancel_queued = True
+            else:
+                self.kv_set(f"session_end:{job_id}", "1")
+                return "closing"
+        if cancel_queued:
+            # Call finish() outside self._lock so on_event webhooks never run while holding the store lock.
+            self.finish(job_id, "cancelled", None, "session closed before starting")
+            return "cancelled"
+        return "closing"
 
     def session_end_requested(self, job_id: int) -> bool:
         return self.kv_get(f"session_end:{job_id}") == "1"

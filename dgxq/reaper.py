@@ -277,18 +277,28 @@ def _reap_containers(store, job, snap, others, actions) -> None:
         remove_ids.append(row["id"])
         stopped.append(row["name"])
         removed.append(row["name"])
-    if stop_ids:
-        docker.stop(stop_ids)
+    # Capture logs & --collect BEFORE docker stop so `--rm` containers are not auto-deleted before capture.
     if remove_ids and job.get("job_dir"):
         to_capture = [r for r in rows if r["id"] in remove_ids]
         collect_specs = () if job.get("stack") else (job.get("collect") or ())
         cap = capture.capture_containers(job["job_dir"], to_capture, collect=collect_specs)
         if cap:
             actions["captured"] = cap
+    if stop_ids:
+        docker.stop(stop_ids)
     if remove_ids and not docker.remove(remove_ids):
-        # Stop worked, removal did not: say so, and keep the ids so the janitor tries again.
-        deferred.extend(r for r in rows if r["id"] in remove_ids)
-        removed = []
+        # Retry individually so one auto-removed `--rm` container does not defer the entire batch.
+        still_present = {r["id"] for r in docker.inspect(remove_ids)}
+        kept_removed = []
+        for row in rows:
+            cid = row["id"]
+            if cid not in remove_ids:
+                continue
+            if cid not in still_present or docker.remove([cid]):
+                kept_removed.append(row["name"])
+            else:
+                deferred.append(row)
+        removed = kept_removed
     actions["stopped"] = stopped
     actions["removed"] = removed
     actions["deferred"].extend({"container": r["name"]} for r in deferred)
@@ -350,13 +360,14 @@ def reap(store, job, snap, now=None, group=True) -> dict:
 class Janitor(threading.Thread):
     """Unloads idle models on a timer. Pauses while a bench runs, because a bench owns the box."""
 
-    def __init__(self, store, interval=None, home=None, housekeeping_s=None):
+    def __init__(self, store, interval=None, home=None, housekeeping_s=None, coord_lock=None):
         super().__init__(daemon=True, name="dgxq-janitor")
         self.store = store
         self.interval = interval if interval is not None else interval_s()
         self.home = home
         self.housekeeping_s = housekeeping_s if housekeeping_s is not None else float(
             os.environ.get("DGXQ_HOUSEKEEPING_S", "3600"))
+        self.coord_lock = coord_lock or threading.RLock()
         self.last_housekeeping = 0.0
         self.idle_since: dict = {}
         self.orphans_seen: set = set()
@@ -394,10 +405,11 @@ class Janitor(threading.Thread):
 
     def sweep_stacks(self) -> list:
         """Take down stacks dgxq started that no job needs any more (a cancelled queue entry, a daemon that died)."""
-        if self.home is None or any(j["kind"] == "bench" for j in self.store.running()):
-            return []
-        from . import stacks
-        gone = stacks.sweep_orphans(self.home, self.store)
+        with self.coord_lock:
+            if self.home is None or any(j["kind"] == "bench" for j in self.store.running()):
+                return []
+            from . import stacks
+            gone = stacks.sweep_orphans(self.home, self.store)
         for item in gone:
             if item["action"] == "stopped":
                 self.store.add_event("info", "stack_stopped", f"stack {item['project']} stopped: nothing needed it",
@@ -413,42 +425,50 @@ class Janitor(threading.Thread):
         Only once nothing is running, so no job can be using them. A container a queued job's stack still needs is kept.
         The ids come from the metrics of recent jobs, and each job's list is trimmed as its containers go.
         """
-        if self.store.running():
-            return []
-        pending = {}
-        jobs = self.store.recent(limit=500)
-        for job in jobs:
-            for cid in ((job.get("metrics") or {}).get("reaper") or {}).get("deferred_containers") or []:
-                pending.setdefault(cid, job["id"])
-        if not pending:
-            return []
-        # inspect fails for the whole list when one id is gone, so ask one id at a time
-        found = {}
-        for cid in pending:
-            for row in docker.inspect([cid]):
-                found[cid] = row
-        removable = []
-        for cid, row in found.items():
-            if row.get("project") and self.store.stack_holders(row["project"]):
-                continue
-            removable.append(row)
-        gone = set()
-        if removable:
-            docker.stop([r["id"] for r in removable if r["running"]])
-            if docker.remove([r["id"] for r in removable]):
-                gone = {r["id"] for r in removable}
-                self.store.add_event("info", "containers_removed",
-                                     "removed containers left by earlier jobs: " + ", ".join(r["name"] for r in removable),
-                                     {"containers": [r["name"] for r in removable]})
-        # Still in docker and not removed: keep it for next time. Gone from docker already: forget it.
-        still = {cid for cid, row in found.items() if row["id"] not in gone}
-        for job in jobs:
-            reaped = (job.get("metrics") or {}).get("reaper") or {}
-            mine = reaped.get("deferred_containers") or []
-            kept = [cid for cid in mine if cid in still]
-            if kept != mine:
-                self.store.merge_metrics(job["id"], reaper={**reaped, "deferred_containers": kept})
-        return sorted(gone)
+        with self.coord_lock:
+            if self.store.running():
+                return []
+            pending = {}
+            jobs = self.store.recent(limit=500)
+            for job in jobs:
+                for cid in ((job.get("metrics") or {}).get("reaper") or {}).get("deferred_containers") or []:
+                    pending.setdefault(cid, job["id"])
+            if not pending:
+                return []
+            found = {}
+            rows = docker.inspect(list(pending))
+            for row in rows:
+                full = row.get("id") or ""
+                for cid in pending:
+                    if full.startswith(cid):
+                        found[cid] = row
+            removable = []
+            for cid, row in found.items():
+                if row.get("project") and self.store.stack_holders(row["project"]):
+                    continue
+                removable.append(row)
+            gone = set()
+            if removable:
+                docker.stop([r["id"] for r in removable if r["running"]])
+                if docker.remove([r["id"] for r in removable]):
+                    gone = {r["id"] for r in removable}
+                else:
+                    for row in removable:
+                        if docker.remove([row["id"]]):
+                            gone.add(row["id"])
+                if gone:
+                    removed_names = [r["name"] for r in removable if r["id"] in gone]
+                    self.store.add_event("info", "containers_removed",
+                                         "removed containers left by earlier jobs: " + ", ".join(removed_names),
+                                         {"containers": removed_names})
+            still = {cid for cid, row in found.items() if row["id"] not in gone}
+            for job in jobs:
+                reaped = (job.get("metrics") or {}).get("reaper") or {}
+                mine = reaped.get("deferred_containers") or []
+                kept = [cid for cid in mine if cid in still]
+                if kept != mine:
+                    self.store.merge_metrics(job["id"], reaper={**reaped, "deferred_containers": kept})
+            return sorted(gone)
 
     def housekeep(self, force=False) -> dict | None:
         """Retention, at most once per housekeeping interval. Only when a home directory is known."""
@@ -475,54 +495,61 @@ class Janitor(threading.Thread):
 
         ignore_job is the job asking for memory during its own admission; it does not count as running.
         """
-        now = self.store.clock()
-        report = {"unloaded": [], "unload_failed": [], "unreachable": [], "skipped": []}
-        running = [j for j in self.store.running() if j["id"] != ignore_job]
-        if any(j["kind"] == "bench" for j in running):
-            report["skipped"].append("bench running")
-            self.idle_since.clear()
-            return report
-        if running:
-            report["skipped"].append("jobs running")
-            self.idle_since.clear()
-            return report
-        reserved = any(h["owner"] for h in self.store.active_holds())
-        if reserved and not force:
-            report["skipped"].append("reservation active")
-            return report
-        owned = [j["model"] for j in running if j["model"]]
-        seen = set()
-        for url in ollama.endpoints():
-            names = ollama.resident(url)
-            if names is None:
-                report["unreachable"].append(url)
-                continue
-            for name in names:
-                key = (url, name)
-                seen.add(key)
-                if _owned(name, owned) or is_pinned(self.store, url, name):
+        from . import reservations
+        with self.coord_lock:
+            now = self.store.clock()
+            report = {"unloaded": [], "unload_failed": [], "unreachable": [], "skipped": []}
+            running = [j for j in self.store.running() if j["id"] != ignore_job]
+            if any(j["kind"] == "bench" for j in running):
+                report["skipped"].append("bench running")
+                self.idle_since.clear()
+                return report
+            if running:
+                report["skipped"].append("jobs running")
+                # Only GPU jobs reset idle_since; continuous light jobs must not keep idle GPU models resident forever.
+                if any((j.get("kind") or "gpu") != "light" for j in running):
+                    self.idle_since.clear()
+                return report
+            reserved = (
+                self.store.hold(now) is not None
+                or reservations.active(self.store, now) is not None
+                or any(h["owner"] for h in self.store.active_holds())
+            )
+            if reserved and not force:
+                report["skipped"].append("reservation active")
+                return report
+            seen = set()
+            for url in ollama.endpoints():
+                names = ollama.resident(url)
+                if names is None:
+                    report["unreachable"].append(url)
+                    continue
+                for name in names:
+                    key = (url, name)
+                    seen.add(key)
+                    if is_pinned(self.store, url, name):
+                        self.idle_since.pop(key, None)
+                        continue
+                    if keep_warm_active(self.store, url, name, now):
+                        self.idle_since.pop(key, None)
+                        continue
+                    first = self.idle_since.setdefault(key, now)
+                    if not force and now - first < grace_s():
+                        continue
+                    if ollama.unload(url, name):
+                        report["unloaded"].append({"url": url, "model": name})
+                        self.store.add_event("info", "janitor_unload", f"Unloaded idle {name} at {url}",
+                                             {"url": url, "model": name})
+                    else:
+                        report["unload_failed"].append({"url": url, "model": name})
+                        self.store.add_event("alert", "unload_failed",
+                                             f"Janitor could not unload {name} at {url}",
+                                             {"url": url, "model": name})
                     self.idle_since.pop(key, None)
-                    continue
-                if keep_warm_active(self.store, url, name, now):
+            for key in list(self.idle_since):
+                if key not in seen:
                     self.idle_since.pop(key, None)
-                    continue
-                first = self.idle_since.setdefault(key, now)
-                if not force and now - first < grace_s():
-                    continue
-                if ollama.unload(url, name):
-                    report["unloaded"].append({"url": url, "model": name})
-                    self.store.add_event("info", "janitor_unload", f"Unloaded idle {name} at {url}",
-                                         {"url": url, "model": name})
-                else:
-                    report["unload_failed"].append({"url": url, "model": name})
-                    self.store.add_event("alert", "unload_failed",
-                                         f"Janitor could not unload {name} at {url}",
-                                         {"url": url, "model": name})
-                self.idle_since.pop(key, None)
-        for key in list(self.idle_since):
-            if key not in seen:
-                self.idle_since.pop(key, None)
-        return report
+            return report
 
 
 def wait_until_gone(url, model, timeout=60.0) -> bool:

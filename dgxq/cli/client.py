@@ -1,0 +1,350 @@
+"""HTTP keep-alive client, target/auth resolution, exit codes, and shared CLI helpers."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+from .. import common
+
+DEFAULT_URL = "http://127.0.0.1:7878"
+FORWARD_ENV = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "LD_LIBRARY_PATH",
+               "PYTHONPATH", "HF_HOME", "CUDA_VISIBLE_DEVICES", "OLLAMA_HOST")
+
+# Exit codes. Job results use 0 (done), 1 (failed), 124 (timed out), 125 (lost), 130 (cancelled); the rest are
+# client and daemon conditions, using the sysexits.h meanings where one fits.
+EX_USAGE = 2
+EX_NOINPUT = 66     # no such job, session, or path
+EX_UNAVAILABLE = 69  # daemon unreachable
+EX_SOFTWARE = 70    # daemon error
+EX_TEMPFAIL = 75    # rate limited or quota reached: try again later
+EX_NOPERM = 77      # token missing, wrong, or not allowed for this action
+EX_CONFIG = 78      # the daemon is older than this client and cannot honor what was asked
+
+
+class _Transient(Exception):
+    pass
+
+
+_pool = threading.local()
+
+
+def _active_target() -> str | None:
+    pkg = sys.modules.get("dgxq.cli")
+    return getattr(pkg, "ACTIVE_TARGET", None) if pkg is not None else None
+
+
+def config_dir() -> Path:
+    return Path(os.environ.get("DGXQ_CONFIG_DIR") or Path.home() / ".config" / "dgxq")
+
+
+def die(message: str, code: int = 2) -> "None":
+    print(f"dgxq: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def _target_entry() -> dict | None:
+    target = _active_target()
+    if not target:
+        return None
+    from .. import targets
+    try:
+        return targets.resolve(config_dir(), target)
+    except targets.TargetError as exc:
+        die(str(exc), EX_USAGE)
+
+
+def base_url() -> str:
+    entry = _target_entry()
+    if entry:
+        return entry["url"]
+    if os.environ.get("DGXQ_URL"):
+        return os.environ["DGXQ_URL"].rstrip("/")
+    path = config_dir() / "url"
+    if path.exists():
+        return path.read_text().strip().rstrip("/")
+    return DEFAULT_URL
+
+
+def base_url_safe() -> str:
+    try:
+        return base_url()
+    except SystemExit:
+        return "?"
+
+
+def is_local(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def token() -> str:
+    entry = _target_entry()
+    if entry:
+        from .. import targets
+        try:
+            return targets.token_for(entry)
+        except targets.TargetError as exc:
+            die(f"target {_active_target()}: {exc}", EX_NOPERM)
+    if os.environ.get("DGXQ_TOKEN"):
+        return os.environ["DGXQ_TOKEN"].strip()
+    path = Path(os.environ.get("DGXQ_TOKEN_FILE") or config_dir() / "token")
+    if not path.exists():
+        die(f"no token: set DGXQ_TOKEN or create {path}")
+    return path.read_text().strip()
+
+
+def _conn_pool() -> dict:
+    conns = getattr(_pool, "conns", None)
+    if conns is None:
+        conns = {}
+        _pool.conns = conns
+    return conns
+
+
+def _open_conn(scheme: str, host: str, port: int | None, timeout: float):
+    if scheme == "https":
+        return http.client.HTTPSConnection(host, port, timeout=timeout)
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+def _close_pooled(key) -> None:
+    conn = _conn_pool().pop(key, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _http_exchange(url_base: str, method: str, path: str, body: dict | None, tok: str,
+                   timeout: float) -> tuple[int, bytes]:
+    parsed = urlparse(url_base)
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if scheme == "https" else 80)
+    full_path = parsed.path.rstrip("/") + path
+    payload = json.dumps(body).encode() if body is not None else None
+    headers = {
+        "Authorization": f"Bearer {tok}",
+        "Content-Type": "application/json",
+        "Connection": "keep-alive",
+    }
+    key = (scheme, host, port)
+    conns = _conn_pool()
+
+    for attempt in range(2):
+        reused = key in conns
+        conn = conns.get(key)
+        if conn is None:
+            conn = _open_conn(scheme, host, port, timeout)
+            conns[key] = conn
+        else:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    pass
+        try:
+            conn.request(method, full_path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            if resp.will_close or status >= 500:
+                _close_pooled(key)
+            return status, raw
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine, http.client.IncompleteRead,
+                ConnectionResetError, BrokenPipeError) as exc:
+            _close_pooled(key)
+            if reused and attempt == 0:
+                continue
+            raise _Transient(f"cannot reach {url_base}: {exc}") from None
+        except (http.client.HTTPException, OSError) as exc:
+            _close_pooled(key)
+            raise _Transient(f"cannot reach {url_base}: {exc}") from None
+    raise _Transient(f"cannot reach {url_base}")  # pragma: no cover
+
+
+def _request_once(method: str, path: str, body: dict | None, timeout: float = 60.0) -> dict:
+    url_base = call_base_url()
+    tok = call_token()
+    status, raw = _http_exchange(url_base, method, path, body, tok, timeout)
+    if 200 <= status < 300:
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise _Transient(f"{method} {path}: invalid JSON from {url_base}: {exc}") from None
+    try:
+        detail = json.loads(raw.decode("utf-8", errors="replace")).get("error", "")
+    except Exception:
+        detail = ""
+    if status in (502, 503, 504):
+        raise _Transient(f"HTTP {status} {detail}".strip())
+    if status == 404:
+        is_resource_path = bool(re.match(r"^/v1/(jobs|sessions)/\d+", path))
+        if not is_resource_path and (not detail or detail == "not found"):
+            die(f"{method} {path}: the daemon at {url_base} does not have this endpoint, so it is older than this "
+                "client (`dgxq status` shows its version). Tell the user the DGX queue needs its rollout.",
+                EX_CONFIG)
+        die(f"{method} {path}: HTTP 404 {detail}".strip(), EX_NOINPUT)
+    code = {401: EX_NOPERM, 403: EX_NOPERM, 429: EX_TEMPFAIL}.get(
+        status, EX_SOFTWARE if status >= 500 else EX_USAGE)
+    die(f"{method} {path}: HTTP {status} {detail}".strip(), code)
+
+
+def api(method: str, path: str, body: dict | None = None, timeout: float = 60.0) -> dict:
+    """One API call. Transient failures (daemon down, 502-504) are retried with backoff when the call is safe to
+    repeat: reads, heartbeats, cancels, and submits that carry an idempotency key. DGXQ_RETRIES sets the attempts."""
+    retries = max(0, int(os.environ.get("DGXQ_RETRIES", "3")))
+    safe = method == "GET" or path.endswith(("/heartbeat", "/cancel")) or bool((body or {}).get("idem_key"))
+    pkg = sys.modules.get("dgxq.cli")
+    req_fn = getattr(pkg, "_request_once", _request_once) if pkg is not None else _request_once
+    attempt = 0
+    while True:
+        try:
+            if req_fn is _request_once:
+                return _request_once(method, path, body, timeout=timeout)
+            return req_fn(method, path, body)
+        except _Transient as exc:
+            if not safe or attempt >= retries:
+                die(str(exc), EX_UNAVAILABLE)
+            time.sleep(0.5 * (2 ** attempt))
+            attempt += 1
+
+
+def duration(seconds: float | None) -> str:
+    return common.format_duration(seconds)
+
+
+def parse_duration(text: str) -> float:
+    """'45s', '90m', '3h', '2d' in seconds. A bare number is minutes."""
+    if not re.fullmatch(r"\s*\d+(?:\.\d+)?\s*[smhd]?\s*", text or ""):
+        raise argparse.ArgumentTypeError(f"expected a duration like 45s, 90m, 3h or 2d, got {text!r}")
+    try:
+        return common.parse_duration(text, default_unit="m", allow_zero=False)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def describe(job: dict) -> str:
+    who = f"{job.get('project') or '-'}/{job.get('owner') or '-'}"
+    extra = " timed" if job.get("timed") else ""
+    kind = job.get("kind") or "gpu"
+    kind_tag = "" if kind == "gpu" else f" [{kind}]"
+    fallback = job["argv"][0] if job.get("argv") else ("session" if job.get("session") else "job")
+    return (f"#{job['id']} {job.get('label') or fallback}{kind_tag}"
+            f" ({who}, prio {job['priority']}{extra})")
+
+
+def exit_code_for(job: dict) -> int:
+    state = job["state"]
+    if state == "done":
+        return 0
+    if state == "cancelled":
+        return 130
+    if state == "lost":
+        return 125
+    if str(job.get("reason") or "").startswith("timeout"):
+        return 124
+    code = job.get("exit_code")
+    if code is None:
+        return 1
+    return 128 - code if code < 0 else code or 1
+
+
+def workspace_project(checkout: dict) -> str:
+    from .. import workspace
+    return workspace.default_project(checkout)
+
+
+def default_owner() -> str:
+    return os.environ.get("DGXQ_OWNER") or f"{getpass.getuser()}@{socket.gethostname()}"
+
+
+def default_project(cwd: str) -> str:
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    return os.path.basename(top or cwd) or "unknown"
+
+
+def call_base_url() -> str:
+    pkg = sys.modules.get("dgxq.cli")
+    fn = getattr(pkg, "base_url", base_url) if pkg is not None else base_url
+    return fn()
+
+
+def call_token() -> str:
+    pkg = sys.modules.get("dgxq.cli")
+    fn = getattr(pkg, "token", token) if pkg is not None else token
+    return fn()
+
+
+def call_api(method: str, path: str, body: dict | None = None, timeout: float = 60.0) -> dict:
+    pkg = sys.modules.get("dgxq.cli")
+    fn = getattr(pkg, "api", api) if pkg is not None else api
+    if fn is api:
+        return api(method, path, body, timeout=timeout)
+    return fn(method, path, body)
+
+
+def require_capabilities(needs: dict) -> None:
+    """Refuse, before anything is queued, a flag the daemon would silently ignore."""
+    if not needs:
+        return
+    daemon = call_api("GET", "/v1/status")["daemon"]
+    have = set(daemon.get("capabilities") or [])
+    missing = sorted({flag for cap, flag in needs.items() if cap not in have})
+    if missing:
+        die(f"the daemon at {call_base_url()} is dgxq {daemon.get('version', 'unknown')} and does not support "
+            f"{', '.join(missing)}. An older daemon ignores these flags and would run the job without what they "
+            "promise (for --bench: no isolation and no power sampling, so the number would not be a valid "
+            "benchmark). Nothing was queued. Tell the user the DGX queue needs its rollout.", EX_CONFIG)
+
+
+def resolve_workspace_and_stack(args, *, local: bool) -> tuple[dict | None, dict | None, str | None, dict]:
+    """Shared --checkout / --requirements / --needs-stack / --cwd / --env resolution for submit & session start."""
+    checkout = None
+    if args.requirements and not args.checkout:
+        die("--requirements names a file inside a --checkout")
+    if args.checkout:
+        from .. import workspace
+        try:
+            checkout = workspace.parse_spec(args.checkout)
+            workspace.check_subdir(args.cwd)
+        except ValueError as exc:
+            die(str(exc))
+        here = os.path.expanduser(checkout["repo"])
+        if local and "://" not in here and ":" not in here and os.path.isdir(here):
+            checkout["repo"] = os.path.abspath(here)
+
+    stack = None
+    if args.needs_stack:
+        if not args.stack_project:
+            die("--needs-stack needs --stack-project NAME, the compose project to bring up")
+        stack = {"file": args.needs_stack, "project": args.stack_project, "wait": args.stack_wait}
+    elif args.stack_project:
+        die("--stack-project goes with --needs-stack FILE")
+
+    cwd = args.cwd if checkout else (args.cwd or (os.getcwd() if local else None))
+    env = {k: os.environ[k] for k in FORWARD_ENV if k in os.environ} if local else {}
+    for item in args.env or []:
+        key, sep, value = item.partition("=")
+        if not sep:
+            die(f"bad -e value {item!r}, expected KEY=VALUE")
+        env[key] = value
+    return checkout, stack, cwd, env

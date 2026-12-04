@@ -26,35 +26,19 @@ import threading
 import time
 from pathlib import Path
 
-from . import docker, ollama, stacks, sysinfo
+from . import common, docker, ollama, runtimes, stacks, sysinfo
 
 MAX_LOAD_PER_CPU = 0.5
 BUSY_UTIL = 50
 INVALID_SWAP_GROWTH_MB = 512
 
-
-def _env_float(name, default):
-    try:
-        return float(os.environ.get(name, default))
-    except ValueError:
-        return float(default)
+_env_float = common.env_float
+pgrp_of = common.pgrp_of
 
 
-def is_ollama(name: str) -> bool:
+def is_ollama(name: str, pid: int | None = None) -> bool:
     """GPU processes from Ollama itself. dgxq manages those models directly, so they are not intruders."""
-    return "ollama" in (name or "").lower()
-
-
-def pgrp_of(pid: int):
-    """Process group of a pid from /proc, or None when the process is gone."""
-    try:
-        stat = (sysinfo.proc_root() / str(pid) / "stat").read_text()
-    except OSError:
-        return None
-    try:
-        return int(stat.rsplit(")", 1)[1].split()[2])
-    except (IndexError, ValueError):
-        return None
+    return runtimes.is_ollama_process(pid, name)
 
 
 def sha256_file(path: Path) -> str:
@@ -143,7 +127,7 @@ def quiet_check(own_pgid=None, max_load=None, allow_projects=()) -> list[str]:
         def own(pid):
             return (own_pgid is not None and pgrp_of(pid) == own_pgid) or pid in in_stack
         for pid, name, _mem in apps:
-            if is_ollama(name) or own(pid):
+            if is_ollama(name, pid) or own(pid):
                 continue
             offenders.append(f"foreign GPU process {name} (pid {pid})")
         for orphan in orphans.find(apps, exclude=own):
@@ -228,29 +212,35 @@ class Recorder(threading.Thread):
             self._stop_event.wait(self.interval)
 
     def sample(self) -> dict:
-        power, util = sysinfo.gpu_power_util()
+        tel = sysinfo.gpu_telemetry()
+        mem_avail, swap_mb = sysinfo.mem_and_swap_mb()
         apps = sysinfo.compute_apps()
+        with self._lock:
+            own_projects = set(self.own_projects)
+            job_pgid = self.job_pgid
         foreign = []
         if apps is None:
             self.unreadable += 1
         else:
-            in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], self.own_projects)
+            in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], own_projects)
             for pid, name, mem in apps:
-                if is_ollama(name) or pid in in_stack or (self.job_pgid is not None and pgrp_of(pid) == self.job_pgid):
+                if is_ollama(name, pid) or pid in in_stack or (job_pgid is not None and pgrp_of(pid) == job_pgid):
                     continue
                 foreign.append({"pid": pid, "name": name, "mem_mb": mem})
         sample = {
             "ts": round(time.time(), 3),
-            "power_w": power,
-            "util": util,
-            "temp_c": sysinfo.gpu_temp_c(),
-            "throttled": sysinfo.gpu_throttled(),
-            "mem_avail_mb": sysinfo.mem_available_mb(),
-            "swap_mb": sysinfo.swap_used_mb(),
+            "power_w": tel["power_w"],
+            "util": tel["util"],
+            "temp_c": tel["temp_c"],
+            "throttled": tel["throttled"],
+            "mem_avail_mb": mem_avail,
+            "swap_mb": swap_mb,
             "load_per_cpu": sysinfo.load_per_cpu(),
             "foreign_apps": foreign,
         }
         with self._lock:
+            if self._file.closed:
+                return sample
             sample["phase"] = self.phase
             self._file.write(json.dumps(sample) + "\n")
             self._file.flush()
@@ -329,15 +319,17 @@ class BenchRun:
         self.recorder.start()
 
     def begin_run(self, pgid: int) -> None:
-        self.recorder.job_pgid = pgid
-        self.recorder.own_projects = allowed_projects([(self.job.get("stack") or {}).get("project")])
+        with self.recorder._lock:
+            self.recorder.job_pgid = pgid
+            self.recorder.own_projects = allowed_projects([(self.job.get("stack") or {}).get("project")])
         self.recorder.mark("run")
 
     def close(self) -> None:
-        if self.closed or not self.started:
+        if self.closed:
             return
         self.closed = True
-        self.recorder.mark("postflight")
+        if self.started:
+            self.recorder.mark("postflight")
         self.recorder.stop()
 
     # preflight -------------------------------------------------------
@@ -405,19 +397,36 @@ class BenchRun:
 
     def run_baselines(self) -> bool:
         base_s = _env_float("DGXQ_BASELINE_S", 10)
-        self.recorder.mark("baseline_unloaded")
+        # Unload all resident models BEFORE marking baseline_unloaded so unload spikes do not pollute the baseline.
         for url in self.endpoints:
-            for name in ollama.resident(url) or []:
+            names = ollama.resident(url)
+            if names is None:
+                self.report["baseline_error"] = f"Ollama at {url} is unreachable during unloaded baseline"
+                return False
+            for name in names:
                 if not ollama.unload(url, name):
                     self.report["baseline_error"] = f"could not unload {name} for the unloaded baseline"
                     return False
+        if self.should_stop():
+            self.report["baseline_error"] = "stopped during unloaded baseline"
+            return False
+        self.recorder.mark("baseline_unloaded")
         self._sleep_sampled(base_s)
+        if self.should_stop():
+            self.report["baseline_error"] = "stopped during unloaded baseline"
+            return False
         if self.model:
             if not self.url or not ollama.warm(self.url, self.model):
                 self.report["baseline_error"] = f"could not warm {self.model}"
                 return False
+            if self.should_stop():
+                self.report["baseline_error"] = "stopped after warming model"
+                return False
             self.recorder.mark("baseline_resident")
             self._sleep_sampled(base_s)
+            if self.should_stop():
+                self.report["baseline_error"] = "stopped during resident baseline"
+                return False
         return True
 
     def _sleep_sampled(self, seconds: float) -> None:

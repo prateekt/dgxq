@@ -29,7 +29,7 @@ class SessionValidationTest(unittest.TestCase):
 
     def test_session_submission_must_be_gpu_lane(self):
         ok = validate_submission({"session": {"idle_s": 60, "ttl_s": 300}})
-        self.assertEqual(ok["argv"], ["dgxq-session"])
+        self.assertEqual(ok["argv"], [])
         self.assertEqual(ok["session"], {"idle_s": 60.0, "ttl_s": 300.0})
         with self.assertRaises(ValueError):
             validate_submission({"kind": "bench", "session": {}})

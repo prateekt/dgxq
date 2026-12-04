@@ -27,9 +27,9 @@ def idle_watts(store, now: float) -> tuple[float | None, str | None]:
         except ValueError:
             pass
     seen = []
-    for job in store.ended_since(now - IDLE_LOOKBACK_S):
+    for job in store.ended_since(now - IDLE_LOOKBACK_S, kind="bench"):
         bench = (job.get("metrics") or {}).get("bench") or {}
-        if job.get("kind") != "bench" or bench.get("valid") is not True:
+        if bench.get("valid") is not True:
             continue
         watts = ((bench.get("phases") or {}).get("baseline_unloaded") or {}).get("avg_power_w")
         if watts:

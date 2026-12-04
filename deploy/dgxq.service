@@ -2,11 +2,15 @@
 Description=dgxq shared DGX job queue
 
 [Service]
-# notify: the daemon reports READY, and sends WATCHDOG=1 while its worker is alive and ticking.
+# notify: the daemon reports READY, and sends WATCHDOG=1 while its worker and janitor are alive and ticking.
 Type=notify
 NotifyAccess=main
 WatchdogSec=120
-EnvironmentFile=%h/.config/dgxq/env
+UMask=0077
+LimitNOFILE=65536
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=%h/.config/dgxq/env.managed
+EnvironmentFile=-%h/.config/dgxq/env
 ExecStart=/usr/bin/python3 __REPO__/bin/dgxq serve
 Restart=always
 RestartSec=3

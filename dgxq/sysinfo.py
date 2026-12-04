@@ -37,21 +37,26 @@ def _meminfo() -> dict:
     return out
 
 
+def mem_and_swap_mb() -> tuple[float | None, float | None]:
+    """Read /proc/meminfo once and return (mem_available_mb, swap_used_mb)."""
+    info = _meminfo()
+    avail = None if "MemAvailable" not in info else info["MemAvailable"] / 1024.0
+    swap = (None if "SwapTotal" not in info or "SwapFree" not in info
+            else (info["SwapTotal"] - info["SwapFree"]) / 1024.0)
+    return avail, swap
+
+
 def mem_available_mb() -> float | None:
-    value = _meminfo().get("MemAvailable")
-    return None if value is None else value / 1024.0
+    return mem_and_swap_mb()[0]
 
 
 def swap_used_mb() -> float | None:
-    info = _meminfo()
-    if "SwapTotal" not in info or "SwapFree" not in info:
-        return None
-    return (info["SwapTotal"] - info["SwapFree"]) / 1024.0
+    return mem_and_swap_mb()[1]
 
 
 def boot_id() -> str | None:
     try:
-        return (proc_root() / "sys" / "boot_id").read_text().strip() or None
+        return (proc_root() / "sys" / "kernel" / "random" / "boot_id").read_text().strip() or None
     except OSError:
         return None
 
@@ -118,26 +123,90 @@ def gpu_power_util():
     return power, util
 
 
+# NVML active throttle bits that indicate real performance throttling:
+# 0x04 SwPowerCap | 0x08 HwSlowdown | 0x20 SwThermal | 0x40 HwThermal | 0x80 HwPowerBrake.
+# Excludes 0x01 GpuIdle, 0x02 ApplicationsClocksSetting, 0x10 SyncBoost, 0x100 DisplayClockSetting.
+THROTTLE_MASK = 0x04 | 0x08 | 0x20 | 0x40 | 0x80
+
+
+def _parse_throttle_mask(text: str) -> bool | None:
+    seen = False
+    for line in (text or "").splitlines():
+        token = line.strip()
+        if not token:
+            continue
+        try:
+            mask = int(token, 16)
+        except ValueError:
+            continue
+        seen = True
+        if mask & THROTTLE_MASK:
+            return True
+    return False if seen else None
+
+
 def gpu_temp_c() -> float | None:
     rc, out = _smi(["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"])
     if rc != 0:
         return None
-    try:
-        return max(float(line) for line in out.split() if line.strip())
-    except ValueError:
-        return None
+    temps = []
+    for line in out.splitlines():
+        token = line.strip()
+        if not token:
+            continue
+        try:
+            temps.append(float(token))
+        except ValueError:
+            continue
+    return max(temps) if temps else None
 
 
 def gpu_throttled() -> bool | None:
-    """True when any throttle reason bit is set, False when none, None when unreadable."""
-    rc, out = _smi(["--query-gpu=clocks_throttle_reasons.active", "--format=csv,noheader"])
+    """True when any real throttle bit is set, False when none, None when unreadable."""
+    for field in ("clocks_throttle_reasons.active", "clocks_event_reasons.active"):
+        rc, out = _smi([f"--query-gpu={field}", "--format=csv,noheader"])
+        if rc != 0:
+            continue
+        parsed = _parse_throttle_mask(out)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def gpu_telemetry() -> dict:
+    """Power, utilization, temperature, and throttle state in a single nvidia-smi call."""
+    rc, out = _smi([
+        "--query-gpu=power.draw,utilization.gpu,temperature.gpu,clocks_throttle_reasons.active",
+        "--format=csv,noheader,nounits",
+    ])
     if rc != 0:
-        return None
-    text = out.strip()
-    try:
-        return int(text, 16) != 0
-    except ValueError:
-        return None
+        power, util = gpu_power_util()
+        return {"power_w": power, "util": util, "temp_c": gpu_temp_c(), "throttled": gpu_throttled()}
+    power = util = temp = None
+    throttle_lines = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4:
+            continue
+        try:
+            power = (power or 0.0) + float(parts[0])
+        except ValueError:
+            pass
+        try:
+            pct = float(parts[1])
+            util = pct if util is None else max(util, pct)
+        except ValueError:
+            pass
+        try:
+            t = float(parts[2])
+            temp = t if temp is None else max(temp, t)
+        except ValueError:
+            pass
+        throttle_lines.append(parts[3])
+    throttled = _parse_throttle_mask("\n".join(throttle_lines))
+    if throttled is None:
+        throttled = gpu_throttled()
+    return {"power_w": power, "util": util, "temp_c": temp, "throttled": throttled}
 
 
 def compute_apps():

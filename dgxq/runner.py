@@ -19,13 +19,36 @@ import sys
 import time
 
 
+def _reset_oom_score() -> None:
+    """Keep the daemon's OOMScoreAdjust=-900 from protecting runaway child GPU jobs."""
+    try:
+        with open("/proc/self/oom_score_adj", "w", encoding="ascii") as handle:
+            handle.write("0\n")
+    except OSError:
+        pass
+
+
 def write_record(path: str, record: dict) -> None:
     tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(record, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        try:
+            dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def main(argv) -> int:
@@ -33,10 +56,14 @@ def main(argv) -> int:
         sys.stderr.write("usage: runner.py EXIT_FILE -- COMMAND [ARGS...]\n")
         return 2
     exit_file, command = argv[0], argv[2:]
-    signal.signal(signal.SIGTERM, lambda *_: None)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(sig, lambda *_: None)
+        except (OSError, ValueError):
+            pass
     record = {"started": time.time(), "pid": os.getpid()}
     try:
-        child = subprocess.Popen(command)  # inherits env and cwd; signal dispositions reset to default
+        child = subprocess.Popen(command, preexec_fn=_reset_oom_score)
     except OSError as exc:
         record.update(exit_code=127, error=f"cannot start: {exc}", ended=time.time())
         write_record(exit_file, record)
@@ -46,9 +73,17 @@ def main(argv) -> int:
     record.update(exit_code=rc, ended=time.time())
     write_record(exit_file, record)
     if rc < 0:
-        signal.signal(-rc, signal.SIG_DFL)
-        os.kill(os.getpid(), -rc)
-        time.sleep(1)  # the signal is delivered at once; this is only a guard
+        sig = -rc
+        try:
+            signal.signal(sig, signal.SIG_DFL)
+        except (OSError, ValueError):
+            pass  # SIGKILL / SIGSTOP cannot have a handler changed; os.kill still delivers them
+        try:
+            os.kill(os.getpid(), sig)
+            time.sleep(1)  # the signal is delivered at once; this is only a guard
+        except OSError:
+            pass
+        return 128 + sig
     return rc
 
 

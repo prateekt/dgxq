@@ -1,6 +1,6 @@
 """dgxq: a shared job queue for the DGX Spark."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 # What this build of the daemon can do, advertised in /v1/status. The client refuses a flag the daemon it is talking
 # to does not list: an older daemon ignores fields it does not know, so --bench would run as a plain GPU job with

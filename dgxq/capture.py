@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import time
 from pathlib import Path
 
 from . import docker
@@ -18,6 +20,9 @@ MAX_COLLECT = 32
 DEFAULT_LOG_TAIL = 500
 DEFAULT_LOG_BYTES = 262_144
 DEFAULT_READ_BYTES = 2 * 1024 * 1024
+DEFAULT_COLLECT_MAX_BYTES = 100 * 1024 * 1024
+DEFAULT_COLLECT_BUDGET_S = 120.0
+MIN_ID_PREFIX = 6
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -28,9 +33,47 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
 def _safe_name(text: str) -> str:
     cleaned = _SAFE.sub("_", (text or "").strip()).strip("._-")
     return cleaned or "item"
+
+
+def _tree_size(path: Path) -> int:
+    if path.is_symlink():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    if path.is_dir():
+        for item in path.rglob("*"):
+            if item.is_symlink():
+                continue
+            if item.is_file():
+                try:
+                    total += item.stat().st_size
+                except OSError:
+                    pass
+    return total
+
+
+def _remove_path(path: Path) -> None:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def validate_collect(specs) -> list[str]:
@@ -54,10 +97,11 @@ def _match_container(target: str, rows: list[dict]) -> dict | None:
     for row in rows:
         if row.get("name") == target or row.get("service") == target:
             return row
-    for row in rows:
-        cid = row.get("id") or ""
-        if cid and cid.startswith(target):
-            return row
+    if len(target) >= MIN_ID_PREFIX:
+        for row in rows:
+            cid = row.get("id") or ""
+            if cid and cid.startswith(target):
+                return row
     return None
 
 
@@ -66,11 +110,17 @@ def capture_containers(job_dir, rows: list[dict], collect=(), tail: int | None =
     """Save container state, logs, and any `--collect` files into `job_dir`. Never raises: teardown must still run."""
     if not job_dir or not rows:
         return {}
-    root = Path(job_dir)
-    cdir = root / "containers"
-    cdir.mkdir(parents=True, exist_ok=True)
+    try:
+        root = Path(job_dir)
+        cdir = root / "containers"
+        cdir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {"capture_error": str(exc)}
+
     tail = _env_int("DGXQ_CAPTURE_LOG_TAIL", DEFAULT_LOG_TAIL) if tail is None else tail
     max_bytes = _env_int("DGXQ_CAPTURE_LOG_BYTES", DEFAULT_LOG_BYTES) if max_bytes is None else max_bytes
+    collect_cap = max(1, _env_int("DGXQ_COLLECT_MAX_BYTES", DEFAULT_COLLECT_MAX_BYTES))
+    collect_deadline = time.monotonic() + max(5.0, _env_float("DGXQ_COLLECT_BUDGET_S", DEFAULT_COLLECT_BUDGET_S))
 
     ps_path = cdir / "ps.json"
     existing_ps = []
@@ -79,18 +129,21 @@ def capture_containers(job_dir, rows: list[dict], collect=(), tail: int | None =
             existing_ps = json.loads(ps_path.read_text())
         except (OSError, ValueError):
             existing_ps = []
-    seen_ids = {r.get("id") for r in existing_ps if isinstance(r, dict)}
+    seen_ids = {(r.get("id") or "")[:12] for r in existing_ps if isinstance(r, dict) and r.get("id")}
+    used_names: set[str] = {p.stem for p in cdir.glob("*.log")}
 
-    used_names: set[str] = set()
     captured = []
     for row in rows:
-        label = _safe_name(row.get("service") or row.get("name") or (row.get("id") or "")[:12])
+        short_id = (row.get("id") or "")[:12]
+        label = _safe_name(row.get("service") or row.get("name") or short_id)
         if label in used_names:
-            label = _safe_name(row.get("name") or f"{label}_{(row.get('id') or '')[:8]}")
+            label = _safe_name(row.get("name") or f"{label}_{short_id[:8]}")
+        while label in used_names:
+            label = f"{label}_{short_id[:8]}"
         used_names.add(label)
-        if row.get("id") not in seen_ids:
+        if short_id and short_id not in seen_ids:
             existing_ps.append({
-                "id": (row.get("id") or "")[:12],
+                "id": short_id,
                 "name": row.get("name"),
                 "service": row.get("service"),
                 "project": row.get("project"),
@@ -99,35 +152,57 @@ def capture_containers(job_dir, rows: list[dict], collect=(), tail: int | None =
                 "health": row.get("health"),
                 "exit_code": row.get("exit_code"),
             })
-            seen_ids.add(row.get("id"))
-        text = docker.logs(row["id"], tail=tail, max_bytes=max_bytes)
-        (cdir / f"{label}.log").write_text(text, encoding="utf-8", errors="replace")
-        captured.append(label)
+            seen_ids.add(short_id)
+        try:
+            text = docker.logs(row["id"], tail=tail, max_bytes=max_bytes)
+            (cdir / f"{label}.log").write_text(text, encoding="utf-8", errors="replace")
+            captured.append(label)
+        except Exception:
+            pass
 
-    ps_path.write_text(json.dumps(existing_ps, indent=2), encoding="utf-8")
+    try:
+        ps_path.write_text(json.dumps(existing_ps, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
     collected = []
     errors = []
+    total_collected_bytes = 0
     for spec in collect or ():
+        if time.monotonic() >= collect_deadline:
+            errors.append({"spec": spec, "error": "collect time budget exceeded"})
+            continue
         target, src = spec.split(":", 1)
         match = _match_container(target, rows)
         if match is None:
             errors.append({"spec": spec, "error": f"no container matched {target!r}"})
             continue
-        dest_dir = root / "collected" / _safe_name(target)
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        leaf = _safe_name(Path(src).name or "file")
-        dest = dest_dir / leaf
-        n = 1
-        while dest.exists():
-            dest = dest_dir / f"{n}_{leaf}"
-            n += 1
-        ok, err = docker.copy_from(match["id"], src, dest)
-        if ok:
+        try:
+            dest_dir = root / "collected" / _safe_name(target)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            leaf = _safe_name(Path(src).name or "file")
+            dest = dest_dir / leaf
+            n = 1
+            while dest.exists():
+                dest = dest_dir / f"{n}_{leaf}"
+                n += 1
+            remaining_s = max(1.0, min(60.0, collect_deadline - time.monotonic()))
+            ok, err = docker.copy_from(match["id"], src, dest, timeout=remaining_s)
+            if not ok:
+                _remove_path(dest)
+                errors.append({"spec": spec, "container": match.get("name"), "error": err})
+                continue
+            size = _tree_size(dest)
+            if total_collected_bytes + size > collect_cap:
+                _remove_path(dest)
+                errors.append({"spec": spec, "container": match.get("name"),
+                               "error": f"collected size exceeds cap ({collect_cap // (1024 * 1024)} MB)"})
+                continue
+            total_collected_bytes += size
             collected.append({"spec": spec, "container": match.get("name"),
                               "artifact": str(dest.relative_to(root))})
-        else:
-            errors.append({"spec": spec, "container": match.get("name"), "error": err})
+        except Exception as exc:
+            errors.append({"spec": spec, "container": match.get("name"), "error": str(exc)})
 
     summary: dict = {"captured": captured}
     if collected:

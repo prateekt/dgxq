@@ -1,0 +1,90 @@
+"""Shared low-level helpers used across dgxq modules (env parsing, durations, /proc)."""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+
+from . import sysinfo
+
+DURATION_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}
+CONTAINER_CGROUP_RE = re.compile(r"docker-[0-9a-f]{12,}\.scope|/docker/[0-9a-f]{12,}|containerd|kubepods|libpod-")
+
+
+def env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+        return value if math.isfinite(value) else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def parse_duration(text: str, *, default_unit: str = "s", allow_zero: bool = False) -> float:
+    """Parse durations like '45s', '90m', '2h', '1d', '1w' into seconds.
+
+    `default_unit` controls what a bare number means ('s' for seconds, 'm' for minutes).
+    """
+    raw = (text or "").strip().lower()
+    if not raw:
+        raise ValueError("duration cannot be empty; use for example 90m, 2h or 1d")
+    unit = raw[-1] if raw[-1] in DURATION_UNITS else default_unit
+    num = raw[:-1] if raw[-1] in DURATION_UNITS else raw
+    try:
+        seconds = float(num) * DURATION_UNITS[unit]
+    except (ValueError, KeyError):
+        raise ValueError(f"cannot read {text!r} as a duration; use for example 90m, 2h or 1d") from None
+    if not math.isfinite(seconds):
+        raise ValueError("duration must be finite")
+    if seconds < 0 or (not allow_zero and seconds == 0):
+        raise ValueError("duration must be more than zero")
+    return seconds
+
+
+def format_duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    total = int(max(0, seconds))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def proc_stat_fields(pid: int) -> list[str] | None:
+    """Fields after `(comm)` from /proc/<pid>/stat, or None if unavailable."""
+    try:
+        stat = (sysinfo.proc_root() / str(pid) / "stat").read_text()
+        return stat.rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+
+
+def pgrp_of(pid: int) -> int | None:
+    """Process group id of `pid` from /proc, or None when gone."""
+    fields = proc_stat_fields(pid)
+    if not fields or len(fields) < 3:
+        return None
+    try:
+        return int(fields[2])
+    except ValueError:
+        return None
+
+
+def in_container(pid: int) -> bool:
+    """True when `pid` runs inside a container according to /proc/<pid>/cgroup."""
+    try:
+        text = (sysinfo.proc_root() / str(pid) / "cgroup").read_text()
+    except OSError:
+        return False
+    return bool(CONTAINER_CGROUP_RE.search(text))

@@ -50,10 +50,14 @@ def main(argv):
                     pass
             print(f"{pid}, {name}, {mem}")
         return 0
+    if "power.draw" in joined and "temperature.gpu" in joined and "clocks_throttle_reasons" in joined:
+        print(f"{state.get('power_w', 30.0)}, {state.get('util', 80)}, "
+              f"{state.get('temp_c', 40)}, {state.get('throttle', '0x0000000000000000')}")
+        return 0
     if "temperature.gpu" in joined:
         print(state.get("temp_c", 40))
         return 0
-    if "clocks_throttle_reasons" in joined:
+    if "clocks_throttle_reasons" in joined or "clocks_event_reasons" in joined:
         print(state.get("throttle", "0x0000000000000000"))
         return 0
     if "power.limit" in joined:

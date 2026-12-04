@@ -14,28 +14,19 @@ is not limited beyond 7 days.
 from __future__ import annotations
 
 import json
-import os
+import math
+
+from . import common
 
 MAX_AHEAD_S = 30 * 86400
 ADMIN_MAX_S = 7 * 86400
 MIN_S = 60.0
 
-
-def _env_float(name, default):
-    try:
-        return float(os.environ.get(name, default))
-    except ValueError:
-        return float(default)
+_env_float = common.env_float
 
 
 def parse_duration(text: str) -> float:
-    text = (text or "").strip().lower()
-    units = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
-    try:
-        seconds = float(text[:-1]) * units[text[-1]] if text and text[-1] in units else float(text)
-    except ValueError:
-        raise ValueError(f"cannot read {text!r} as a duration; use for example 90m, 2h or 1d") from None
-    return seconds
+    return common.parse_duration(text, default_unit="s", allow_zero=True)
 
 
 def _load(store) -> list[dict]:
@@ -74,6 +65,8 @@ def create(store, owner, seconds, reason, start_in=0.0, by=None, admin=False) ->
     if not reason:
         raise ValueError("a reservation needs a reason, shown to everyone who asks for the box")
     seconds, start_in = float(seconds), float(start_in or 0)
+    if not math.isfinite(seconds) or not math.isfinite(start_in):
+        raise ValueError("reservation duration and start_in must be finite numbers")
     limit = ADMIN_MAX_S if admin else _env_float("DGXQ_RESERVE_MAX_S", 12 * 3600)
     if not MIN_S <= seconds <= limit:
         raise ValueError(f"a reservation lasts between 1 minute and {limit / 3600:g} hours"

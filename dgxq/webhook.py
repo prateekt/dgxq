@@ -14,12 +14,32 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import threading
+import urllib.parse
 import urllib.request
 
 from .worker import log
 
 PRIORITY = {"alert": "high", "warn": "default", "info": "low"}
+MAX_WEBHOOK_QUEUE = 256
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _clean_header(text: str) -> str:
+    return str(text or "").replace("\r", " ").replace("\n", " ").strip()[:200]
+
+
+def _valid_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url or "")
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
 
 
 def summary(event: dict) -> str:
@@ -27,17 +47,21 @@ def summary(event: dict) -> str:
 
 
 def post(url: str, payload: dict, timeout: float = 5.0, fmt: str = "json") -> bool:
+    if not _valid_url(url):
+        log(f"webhook skipped: invalid url scheme for {url!r}")
+        return False
     event = payload.get("event") or {}
     if fmt == "text":
         data = summary(event).encode()
-        headers = {"Content-Type": "text/plain; charset=utf-8", "Title": f"dgxq {event.get('kind', 'event')}",
+        headers = {"Content-Type": "text/plain; charset=utf-8",
+                   "Title": _clean_header(f"dgxq {event.get('kind', 'event')}"),
                    "Priority": PRIORITY.get(event.get("severity"), "default")}
     else:
         data = json.dumps({"text": summary(event), **payload}).encode()
         headers = {"Content-Type": "application/json"}
     req = urllib.request.Request(url, data=data, method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout):
+        with _OPENER.open(req, timeout=timeout):
             return True
     except Exception as exc:  # the receiver is someone else's service: never let it break the queue
         log(f"webhook delivery failed: {exc!r}")
@@ -57,15 +81,34 @@ def wanted(event: dict, kinds=()) -> bool:
 def notifier(url: str | None = None, kinds=None, fmt: str | None = None):
     """A function to hand to Store.on_event. None when no URL is configured."""
     url = url or os.environ.get("DGXQ_WEBHOOK_URL")
-    if not url:
+    if not url or not _valid_url(url):
         return None
     if kinds is None:
         kinds = [k.strip() for k in os.environ.get("DGXQ_WEBHOOK_KINDS", "").split(",") if k.strip()]
     fmt = (fmt or os.environ.get("DGXQ_WEBHOOK_FORMAT") or "json").lower()
+    q: queue.Queue = queue.Queue(maxsize=MAX_WEBHOOK_QUEUE)
+    started = threading.Event()
+    start_lock = threading.Lock()
+
+    def _sender() -> None:
+        while True:
+            event = q.get()
+            try:
+                post(url, {"event": event}, fmt=fmt)
+            finally:
+                q.task_done()
 
     def notify(event: dict) -> None:
-        if wanted(event, kinds):
-            threading.Thread(target=post, args=(url, {"event": event}), kwargs={"fmt": fmt}, daemon=True,
-                             name="dgxq-webhook").start()
+        if not wanted(event, kinds):
+            return
+        if not started.is_set():
+            with start_lock:
+                if not started.is_set():
+                    threading.Thread(target=_sender, daemon=True, name="dgxq-webhook").start()
+                    started.set()
+        try:
+            q.put_nowait(event)
+        except queue.Full:
+            log("webhook queue full; dropping event")
 
     return notify

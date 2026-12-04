@@ -6,7 +6,8 @@
 #
 # Layout in $HOME:  dgxq (live) | dgxq.next (staged by push.sh) | dgxq.prev (the tree this replaced) | dgxq.failed
 #
-# Safety order: refuse if a job is running, back up and verify queue.db, swap, install, verify, else roll back.
+# Safety order: lock, verify manifest, drain if open, refuse if a job is running, back up and verify queue.db,
+# swap, install, verify, resume if we drained, else roll back.
 # A rollback needs no database restore: the previous code reads and writes the upgraded database (tests/test_upgrade.py).
 set -uo pipefail
 
@@ -24,12 +25,43 @@ state="${DGXQ_STATE_DIR:-$HOME/.local/state/dgxq}"
 say() { echo "[activate] $*"; }
 refuse() { echo "[activate] refusing: $*" >&2; exit 1; }
 
+# Prevent concurrent activations (portable mkdir lock works on Linux and macOS).
+mkdir -p "$state"
+lockdir="$state/deploy.lock.d"
+if ! mkdir "$lockdir" 2>/dev/null; then
+  refuse "another deploy is already in progress ($lockdir)"
+fi
+drained_by_us=0
+cleanup_lock() {
+  if [ "$drained_by_us" = 1 ]; then
+    "$dgxq_bin" resume >/dev/null 2>&1 </dev/null || true
+  fi
+  rmdir "$lockdir" 2>/dev/null || true
+}
+trap cleanup_lock EXIT
+
 running_jobs() { "$dgxq_bin" status 2>/dev/null </dev/null | grep -cE '^RUNNING +#[0-9]' || true; }
 
 [ -d "$next" ] || refuse "nothing is staged at $next"
 
-# 1. Never restart under a running job.
+# 0. Verify staged tree integrity before touching anything.
+if [ -f "$next/MANIFEST.sha256" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    ( cd "$next" && sha256sum -c --quiet MANIFEST.sha256 ) || refuse "staged tree failed MANIFEST.sha256 verification"
+  elif command -v shasum >/dev/null 2>&1; then
+    ( cd "$next" && shasum -a 256 -c --quiet MANIFEST.sha256 ) || refuse "staged tree failed MANIFEST.sha256 verification"
+  fi
+fi
+
+# 1. Drain (closing the TOCTOU window where a job starts mid-swap) and never restart under a running job.
 if "$dgxq_bin" status >/dev/null 2>&1 </dev/null; then
+  prev_control="$("$dgxq_bin" status --json 2>/dev/null </dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("control",""))' 2>/dev/null || true)"
+  if [ "$prev_control" = "open" ]; then
+    if "$dgxq_bin" drain >/dev/null 2>&1 </dev/null; then
+      drained_by_us=1
+      say "drained queue for swap"
+    fi
+  fi
   n="$(running_jobs)"
   [ "${n:-0}" -eq 0 ] || refuse "$n job(s) running. Deploy when the queue is idle."
 else
@@ -77,7 +109,7 @@ healthy() {
   case "$first" in "dgxq $want "*) ;; *) return 1 ;; esac
   "$dgxq_bin" free >/dev/null 2>&1 </dev/null
   rc=$?
-  case "$rc" in 0|20|21|22|23) return 0 ;; *) return 1 ;; esac
+  case "$rc" in 0|20|21|22|23|24) return 0 ;; *) return 1 ;; esac
 }
 ok=0
 if [ "$install_ok" = 1 ]; then
@@ -89,6 +121,10 @@ if [ "$install_ok" = 1 ]; then
 fi
 
 if [ "$ok" = 1 ]; then
+  if [ "$drained_by_us" = 1 ]; then
+    "$dgxq_bin" resume >/dev/null 2>&1 </dev/null || true
+    drained_by_us=0
+  fi
   rm -rf "$failed"
   say "new daemon is healthy: $("$dgxq_bin" status 2>/dev/null </dev/null | head -1)"
   [ -n "$backup" ] && say "pre-deploy backup: $backup"

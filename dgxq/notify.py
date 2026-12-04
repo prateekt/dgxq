@@ -3,21 +3,16 @@ while they were away. The webhook (webhook.py) delivers events; this module deci
 
 from __future__ import annotations
 
-import os
 import time
 
+from . import common
 from .store import TERMINAL, run_seconds
 
 # Events that describe routine traffic, not something to look at. The digest counts them; `dgxq events` hides them
 # unless asked.
 ROUTINE_KINDS = ("job_finished", "queue_empty")
 
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, default))
-    except ValueError:
-        return float(default)
+_env_float = common.env_float
 
 
 def hold_warn_s() -> float:
@@ -57,15 +52,23 @@ def tick(store, quarantined: bool = False) -> list[str]:
 def stuck_job(store, now: float, quarantined: bool = False):
     """The oldest queued job that should have started by now but has not, or None.
 
-    Only a box with nothing running, an open queue, no hold and no quarantine can be stuck: anything else is a good
-    reason to wait. A job behind an unfinished --after dependency is waiting for that dependency, not stuck."""
+    Only a box with nothing running, an open queue, no hold, no active reservation and no quarantine can be stuck:
+    anything else is a good reason to wait. A job behind an unfinished --after dependency is waiting for that
+    dependency, not stuck."""
+    from . import reservations
     if quarantined or store.running() or store.hold(now) or store.control_state() != "open":
         return None
+    active_res = reservations.active(store, now)
+    queued = store.queued()
+    if not queued:
+        return None
     limit = stuck_after_s()
-    done = {j["id"] for j in store.recent(10000, states=("done",))} if any(
-        j.get("after_ids") for j in store.queued()) else set()
-    for job in store.queued():
-        if job.get("after_ids") and not set(job["after_ids"]) <= done:
+    all_deps = sorted({dep for j in queued for dep in (j.get("after_ids") or [])})
+    dep_states = store.job_states(all_deps) if all_deps else {}
+    for job in queued:
+        if active_res and job.get("kind") != "light" and job.get("owner") != active_res.get("owner"):
+            continue
+        if job.get("after_ids") and not all(dep_states.get(dep) == "done" for dep in job["after_ids"]):
             continue
         if now - job["queued_at"] > limit:
             return job
@@ -160,12 +163,5 @@ def seen_key(who: str) -> str:
 
 def parse_since(text: str, now: float | None = None) -> float:
     """Seconds back from now for '90s', '30m', '8h', '2d', '1w', or a bare number of seconds."""
-    text = (text or "").strip().lower()
-    units = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
-    try:
-        seconds = float(text[:-1]) * units[text[-1]] if text and text[-1] in units else float(text)
-    except ValueError:
-        raise ValueError(f"cannot read {text!r} as a duration; use for example 90m, 8h or 2d") from None
-    if seconds <= 0:
-        raise ValueError("the duration must be more than zero")
+    seconds = common.parse_duration(text, default_unit="s", allow_zero=False)
     return (time.time() if now is None else now) - seconds
