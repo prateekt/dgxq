@@ -29,13 +29,23 @@ Queue wait and run time are reported separately on every job.
 
 ```bash
 dgxq doctor            # GPU health, foreign GPU users, memory, swap, disk, Ollama residency, pins; exit 1 if not ready
-dgxq events            # recent unloads, alerts, adoption and retention
+dgxq events            # recent unloads, alerts, adoption and retention (--all adds job_finished and queue_empty)
+dgxq last              # my last finished job: outcome, run and wait time, power, bench verdict (-n N, --all)
+dgxq digest --since 8h # what happened while you were away (--since last with --mark, --mine, --json)
 dgxq pin MODEL         # keep MODEL resident: the janitor will not unload it (--url for another endpoint)
 dgxq unpin MODEL
 dgxq pins
 ```
 
-`doctor`, `events`, `pins` and `status` take `--json`. `show` always prints JSON.
+`doctor`, `events`, `pins`, `status`, `last` and `digest` take `--json`. `show` always prints JSON.
+
+### Notifications
+
+Every job end records a `job_finished` event (`done` and `cancelled` info, `failed` and `lost` warn), and the last job to leave records `queue_empty`. Two time-based events come from the scheduler: `hold_expiring` (a hold has `DGXQ_HOLD_WARN_S` seconds left, default 600) and `lane_stuck` (a job has waited `DGXQ_STUCK_S` seconds, default 300, with nothing running and no hold, pause or `--after` dependency in the way). Each fires once per cause.
+
+Set `DGXQ_WEBHOOK_URL` on the daemon to deliver them. The webhook gets every alert event, the end of any job submitted with `--notify`, and any kind listed in `DGXQ_WEBHOOK_KINDS` (comma separated, `*` for all). `DGXQ_WEBHOOK_FORMAT=json` (default) posts `{"text": "<one line>", "event": {...}}`, which Slack and Mattermost incoming webhooks accept. `text` posts the one line with `Title` and `Priority` headers, which ntfy accepts. Delivery runs on a background thread and is never retried.
+
+`dgxq digest` is the pull side: outcomes by owner, failures with their last output line, how many benchmarks were valid and why the others were not, measured energy, and the alerts that need a look. `--since last --mark` gives "since I last looked".
 
 ### Controls and self-protection
 

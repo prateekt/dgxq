@@ -22,7 +22,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import ergonomics
+from . import ergonomics, notify
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -160,6 +160,7 @@ class Worker(threading.Thread):
         self.wake = threading.Event()
         self.stopping = threading.Event()
         self.last_tick = time.monotonic()
+        self._notify_at = 0.0
         self.quarantined = False
         self.thermal = ThermalGuard(store, self.log_dir.parent / "telemetry" / "thermal.jsonl")
         self.boot = BootGuard(store)
@@ -335,6 +336,7 @@ class Worker(threading.Thread):
             try:
                 self.store.expire_leases()
                 self.schedule()
+                self._notify_tick()
             except Exception as exc:  # the scheduler must survive a bad row or a store hiccup
                 log(f"scheduler error: {exc!r}")
                 self.store.add_event("alert", "scheduler_error", f"scheduler error: {exc!r}")
@@ -342,6 +344,17 @@ class Worker(threading.Thread):
             self.wake.clear()
         self.drain()
         self.boot.mark_clean_stop()
+
+    def _notify_tick(self) -> None:
+        """Time-based notifications (a hold about to lapse, a queue that is not moving), checked every few seconds."""
+        now = time.monotonic()
+        if now - self._notify_at < _env_float("DGXQ_NOTIFY_TICK_S", 10):
+            return
+        self._notify_at = now
+        try:
+            notify.tick(self.store, quarantined=self.quarantined)
+        except Exception as exc:  # a notification check must never stop the scheduler
+            log(f"notify tick error: {exc!r}")
 
     def drain(self, timeout: float = TERM_GRACE_S + KILL_WAIT_S) -> None:
         """Wait for job threads after a stop. Their watchdogs have already been told to stop."""

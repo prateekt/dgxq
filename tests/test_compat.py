@@ -30,7 +30,7 @@ class OldDaemonTest(HttpQueue):
     def test_every_feature_flag_is_refused_and_nothing_is_queued(self):
         cases = [("--bench",), ("--no-gpu",), ("--after", "1"), ("--idem", "k"), ("--lease", "30"),
                  ("--max-wait", "30"), ("--resumable",), ("--require-input", "/x"), ("--stall-timeout", "5"),
-                 ("--model", "m", "--keep-warm", "60")]
+                 ("--model", "m", "--keep-warm", "60"), ("--notify",)]
         for flags in cases:
             with self.subTest(flags=flags):
                 code, err, posted = self.run_against_old("submit", *flags, "-l", "x", "--", "true")
@@ -38,6 +38,18 @@ class OldDaemonTest(HttpQueue):
                 self.assertIn("does not support", err)
                 self.assertIn("0.1.0", err)
                 self.assertEqual(posted, [], "nothing may be queued")
+
+    def test_last_and_digest_are_refused_by_an_old_daemon(self):
+        # An old daemon ignores owner=..., so `last` would show someone else's job as mine.
+        for command in (("last",), ("digest",)):
+            with self.subTest(command=command):
+                code, err, posted = self.run_against_old(*command)
+                self.assertEqual(code, cli.EX_CONFIG)
+                self.assertIn("does not support", err)
+
+    def test_the_new_commands_check_capabilities_the_daemon_really_advertises(self):
+        for needed in ("notify", "last", "digest"):
+            self.assertIn(needed, CAPABILITIES)
 
     def test_bench_refusal_explains_the_silent_downgrade(self):
         code, err, posted = self.run_against_old("submit", "--bench", "-l", "x", "--", "true")
@@ -75,7 +87,7 @@ class CurrentDaemonTest(HttpQueue):
     def test_every_capability_the_client_checks_is_one_the_daemon_advertises(self):
         import argparse
         ns = argparse.Namespace(require_input=["/x"], expect_count=1, after=["1"], idem="k", lease=1.0,
-                                max_wait=1.0, resumable=True, stall_timeout=1.0, keep_warm=1.0)
+                                max_wait=1.0, resumable=True, stall_timeout=1.0, keep_warm=1.0, notify=True)
         for kind in ("bench", "light", "gpu"):
             self.assertLessEqual(set(cli._needs(ns, kind)), set(CAPABILITIES))
 

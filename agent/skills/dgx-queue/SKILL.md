@@ -66,7 +66,9 @@ Check the box:
 | `dgxq free [--json]` | is the GPU free? Exit codes below |
 | `dgxq wait-free [--timeout S] [--interval S] [-q]` | block until free (exit 0), or exit 124 on timeout |
 | `dgxq doctor [--json]` | GPU health, foreign GPU users, memory, swap, disk, Ollama residency, queue lanes, pins. Exits 1 when the box is not ready |
-| `dgxq events [--limit N] [--json]` | recent unloads, alerts (`residue_left`, `unload_failed`, `thermal_pause`, `job_lost`), adoption, retention |
+| `dgxq events [--limit N] [--all] [--json]` | recent unloads, alerts (`residue_left`, `unload_failed`, `thermal_pause`, `job_lost`, `lane_stuck`), adoption, retention. `--all` adds the routine `job_finished` and `queue_empty` lines |
+| `dgxq last [-n N] [--all] [--json]` | what happened to my last finished job: outcome, run and wait time, power, bench verdict, and for a failure the reason and last output line. Exit 66 when there is none |
+| `dgxq digest [--since 90m\|8h\|2d\|last] [--mark] [--mine] [--json]` | what happened while you were away: counts by outcome and owner, failures, benchmark validity, measured energy, alerts and holds. `--mark` remembers now so `--since last` starts there next time |
 | `dgxq pins` / `pin <model>` / `unpin <model>` | keep a model resident for a long session; remove your own pin when done |
 
 Flags for `run` and `submit`:
@@ -93,6 +95,7 @@ Flags for `run` and `submit`:
 | `--after ID[,ID]` | start only after these jobs finish successfully. It is cancelled if one fails |
 | `--idem KEY` | a retried submit returns the same job instead of a duplicate |
 | `--lease S`, `--max-wait S` | cancel if nobody heartbeats for S seconds, or if still queued after S seconds |
+| `--notify` | send the webhook when this job ends, whatever the outcome (the daemon needs `DGXQ_WEBHOOK_URL`). Use it on long unattended work |
 | `--resumable`, `--max-attempts N` | requeue at the front if lost to a daemon restart or host reset (default 3 attempts) |
 | `--json` | print the job record as JSON |
 | `--wait` | on `submit`, stream and exit like `run` |

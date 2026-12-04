@@ -139,6 +139,10 @@ def describe(job: dict) -> str:
 # -- commands ----------------------------------------------------------
 
 
+def default_owner() -> str:
+    return os.environ.get("DGXQ_OWNER") or f"{getpass.getuser()}@{socket.gethostname()}"
+
+
 def default_project(cwd: str) -> str:
     try:
         top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
@@ -171,6 +175,8 @@ def _needs(args, kind: str) -> dict:
         needs["stall"] = "--stall-timeout"
     if args.keep_warm:
         needs["keepwarm"] = "--keep-warm"
+    if args.notify:
+        needs["notify"] = "--notify"
     return needs
 
 
@@ -241,7 +247,7 @@ def cmd_submit(args, wait: bool = False) -> int:
         "label": args.label or (command[2].split()[0] if command[:2] == ["bash", "-lc"] and command[2].split()
                                 else os.path.basename(command[0])),
         "project": args.project or os.environ.get("DGXQ_PROJECT") or (default_project(cwd) if cwd else None),
-        "owner": args.owner or os.environ.get("DGXQ_OWNER") or f"{getpass.getuser()}@{socket.gethostname()}",
+        "owner": args.owner or default_owner(),
         "priority": args.priority,
         "timeout": args.timeout,
         "stall_timeout": args.stall_timeout,
@@ -258,6 +264,7 @@ def cmd_submit(args, wait: bool = False) -> int:
         "require_inputs": require_inputs,
         "model": args.model,
         "keep_warm": args.keep_warm,
+        "notify": bool(args.notify),
         "ollama_url": args.ollama_url,
     }
     job = api("POST", "/v1/jobs", body)
@@ -553,13 +560,137 @@ def cmd_doctor(args) -> int:
 
 
 def cmd_events(args) -> int:
-    data = api("GET", f"/v1/events?limit={args.limit}")
+    data = api("GET", f"/v1/events?limit={args.limit}" + ("&all=1" if args.all else ""))
     if args.json:
         print(json.dumps(data, indent=2))
         return 0
     for event in reversed(data["events"]):
         stamp = time.strftime("%m-%d %H:%M:%S", time.localtime(event["ts"]))
         print(f"{stamp} {event['severity']:<5} {event['kind']:<18} {event['message']}")
+    return 0
+
+
+def _clock(ts) -> str:
+    return time.strftime("%H:%M" if time.time() - ts < 86400 else "%m-%d %H:%M", time.localtime(ts))
+
+
+def job_outcome(job: dict) -> list[str]:
+    """The lines that say what happened to one finished job."""
+    metrics = job.get("metrics") or {}
+    head = f"{job['state'].upper()} #{job['id']} {job.get('label') or job['argv'][0]}"
+    if job.get("exit_code") not in (None, 0):
+        head += f" (exit {job['exit_code']})"
+    lines = [head]
+    ended = job.get("ended_at")
+    run_s = None
+    if ended and (job.get("run_started_at") or job.get("started_at")):
+        run_s = ended - (job.get("run_started_at") or job["started_at"]) - (job.get("paused_s") or 0)
+    wait_s = (job["started_at"] - job["queued_at"]) if job.get("started_at") else None
+    parts = [f"ran {duration(run_s)}", f"waited {duration(wait_s)}"]
+    if ended:
+        parts.append(f"ended {_clock(ended)} ({duration(time.time() - ended)} ago)")
+    lines.append("  " + ", ".join(parts) + f"; {job.get('project') or '-'}/{job.get('owner') or '-'}")
+    power = metrics.get("power") or {}
+    if power.get("avg_power_w") is not None:
+        text = f"power avg {power['avg_power_w']:g} W"
+        if power.get("max_power_w") is not None:
+            text += f", max {power['max_power_w']:g} W"
+        if power.get("avg_busy_power_w") is not None:
+            text += f", busy avg {power['avg_busy_power_w']:g} W"
+        lines.append("  " + text)
+    bench = metrics.get("bench")
+    if bench:
+        if bench.get("valid"):
+            lines.append("  bench: valid")
+        else:
+            lines.append("  bench: INVALID")
+            for reason in (bench.get("invalid_reasons") or [])[:4]:
+                lines.append(f"    - {str(reason)[:200]}")
+    if job["state"] != "done":
+        if job.get("reason"):
+            lines.append(f"  reason: {str(job['reason'])[:240]}")
+        tail_lines = (job.get("reason_tail") or "").strip().splitlines()
+        if tail_lines:
+            lines.append(f"  last output: {tail_lines[-1][:200]}")
+    return lines
+
+
+def cmd_last(args) -> int:
+    require_capabilities({"last": "dgxq last"})
+    query = f"limit={max(1, args.limit)}&finished=1"
+    if not args.all:
+        query += "&owner=" + urllib.parse.quote(default_owner())
+    jobs = api("GET", "/v1/jobs?" + query)["jobs"]
+    if args.json:
+        print(json.dumps(jobs, indent=2))
+        return 0 if jobs else EX_NOINPUT
+    if not jobs:
+        print("no finished jobs" + ("" if args.all else f" for {default_owner()} (use --all for every owner)"))
+        return EX_NOINPUT
+    for index, job in enumerate(jobs):
+        if index:
+            print()
+        print("\n".join(job_outcome(job)))
+    return 0
+
+
+def render_digest(d: dict) -> list[str]:
+    t = d["totals"]
+    out = [f"dgxq digest, last {duration(d['window_s'])}" + (f", owner {d['owner']}" if d.get("owner") else "")]
+    if not t["jobs"]:
+        out.append("no jobs finished in this window")
+    else:
+        out.append(f"{t['jobs']} jobs: {t['done']} done, {t['failed']} failed, {t['cancelled']} cancelled, "
+                   f"{t['lost']} lost; {duration(t['run_s'])} of run time, longest queue wait "
+                   f"{duration(t['max_queue_wait_s'])}")
+        if len(d["by_owner"]) > 1 or d.get("owner") is None:
+            for name, row in sorted(d["by_owner"].items(), key=lambda kv: -kv[1]["run_s"]):
+                out.append(f"  {name}: {row['jobs']} jobs, {row['done']} done, {row['failed'] + row['lost']} "
+                           f"failed/lost, {duration(row['run_s'])}")
+    if d["energy"]["jobs"]:
+        out.append(f"measured energy: {d['energy']['measured_wh']:g} Wh across {d['energy']['jobs']} sampled jobs")
+    b = d["benches"]
+    if b["total"]:
+        out.append(f"benchmarks: {b['valid']} of {b['total']} valid")
+        for item in b["invalid"]:
+            out.append(f"  INVALID #{item['id']} {item.get('label') or ''}: " + "; ".join(item["reasons"]))
+    if d["failures"]:
+        out.append("failures:")
+        for f in d["failures"]:
+            line = f"  #{f['id']} {f.get('label') or ''} {f['state']}"
+            if f.get("exit_code") not in (None, 0):
+                line += f" (exit {f['exit_code']})"
+            if f.get("reason"):
+                line += f": {str(f['reason'])[:120]}"
+            out.append(line)
+            if f.get("last_line"):
+                out.append(f"      last output: {f['last_line'][:140]}")
+    if d["attention"]:
+        out.append("needs a look:")
+        for a in d["attention"]:
+            out.append(f"  {a['severity']:<5} {a['kind']} x{a['count']}, latest {_clock(a['last_ts'])}: {a['last_message']}")
+    for h in d["holds"]:
+        out.append(f"  hold {_clock(h['ts'])}: {h['message']}")
+    if d["activity"]:
+        out.append("housekeeping: " + ", ".join(f"{k} x{v}" for k, v in sorted(d["activity"].items())))
+    now = d["now"]
+    out.append(f"now: {len(now['running'])} running, {now['queued']} queued"
+               + (f", HELD: {now['hold']['reason']}" if now.get("hold") else ""))
+    return out
+
+
+def cmd_digest(args) -> int:
+    require_capabilities({"digest": "dgxq digest"})
+    query = "since=" + urllib.parse.quote(args.since)
+    if args.mark:
+        query += "&mark=1"
+    if args.mine:
+        query += "&owner=" + urllib.parse.quote(default_owner())
+    report = api("GET", "/v1/digest?" + query)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print("\n".join(render_digest(report)))
     return 0
 
 
@@ -655,6 +786,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--keep-warm", type=float, dest="keep_warm", metavar="SECONDS",
                        help="leave --model resident this long after the job ends, so the next job on it "
                             "does not reload it (default: unload at once)")
+        p.add_argument("--notify", action="store_true",
+                       help="send the webhook (DGXQ_WEBHOOK_URL on the daemon) when this job ends, "
+                            "whether it succeeded, failed or was lost")
         p.add_argument("--after", action="append", metavar="ID[,ID]",
                        help="start only after these jobs finish successfully; cancelled if one fails")
         p.add_argument("--json", action="store_true", help="print the job record as JSON instead of its id")
@@ -731,8 +865,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("events", help="recent daemon events: unloads, alerts, adoption, retention")
     p.add_argument("--limit", type=int, default=30)
+    p.add_argument("--all", action="store_true",
+                   help="include routine job_finished and queue_empty events (hidden by default)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_events)
+
+    p = sub.add_parser("last", help="what happened to my last finished job: outcome, time, power, bench verdict")
+    p.add_argument("-n", "--limit", type=int, default=1, help="how many recent jobs (default 1)")
+    p.add_argument("--all", action="store_true", help="any owner, not only me")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_last)
+
+    p = sub.add_parser("digest", help="what happened while you were away: outcomes, failures, benches, alerts")
+    p.add_argument("--since", default="12h",
+                   help="window: 90m, 8h, 2d, or `last` for since you last ran this with --mark (default 12h)")
+    p.add_argument("--mark", action="store_true", help="remember now, so `--since last` starts here next time")
+    p.add_argument("--mine", action="store_true", help="only my jobs; alerts about the box are always shown")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_digest)
 
     p = sub.add_parser("pin", help="keep a model resident: the janitor will not unload it")
     p.add_argument("model")

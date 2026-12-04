@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import CAPABILITIES, __version__
 from .store import TERMINAL, Store
-from . import auth, durable, ergonomics, ollama, reaper, sdnotify, webhook
+from . import auth, durable, ergonomics, notify, ollama, reaper, sdnotify, webhook
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -137,6 +137,10 @@ def validate_submission(body: dict) -> dict:
     if keep is not None and (isinstance(keep, bool) or not isinstance(keep, (int, float)) or not 0 <= keep <= 86400):
         raise ValueError("keep_warm must be between 0 and 86400 seconds")
     clean["keep_warm"] = float(keep or 0)
+    want_notify = body.get("notify", False)
+    if not isinstance(want_notify, bool):
+        raise ValueError("notify must be true or false")
+    clean["notify"] = want_notify
     resumable = body.get("resumable", False)
     if not isinstance(resumable, bool):
         raise ValueError("resumable must be true or false")
@@ -334,7 +338,25 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/v1/events":
                 limit = int(query.get("limit", ["50"])[0])
                 since = float(query.get("since", ["0"])[0])
-                return self.send_json(200, {"events": store.events(since=since, limit=limit)})
+                if query.get("all", ["0"])[0] in ("1", "true"):
+                    return self.send_json(200, {"events": store.events(since=since, limit=limit)})
+                # job_finished and queue_empty are routine traffic: one per job would bury the alerts.
+                rows = [e for e in store.events(since=since, limit=limit * 20 + 200)
+                        if e["kind"] not in notify.ROUTINE_KINDS]
+                return self.send_json(200, {"events": rows[:limit]})
+            if method == "GET" and path == "/v1/digest":
+                who_name, _ = self.who()
+                text = query.get("since", [""])[0]
+                if text == "last":
+                    seen = store.kv_get(notify.seen_key(who_name))
+                    since_ts = float(seen) if seen else notify.parse_since("12h", store.clock())
+                else:
+                    since_ts = notify.parse_since(text or "12h", store.clock())
+                owner = query.get("owner", [None])[0]
+                report = notify.digest(store, since_ts, owner=owner)
+                if query.get("mark", ["0"])[0] in ("1", "true"):
+                    store.kv_set(notify.seen_key(who_name), report["until"])
+                return self.send_json(200, report)
             if method == "GET" and path == "/v1/pins":
                 return self.send_json(200, {"pins": [{"url": u, "model": m} for u, m in reaper.pins(store)]})
             if method == "POST" and path == "/v1/pins":
@@ -357,8 +379,12 @@ class Handler(BaseHTTPRequestHandler):
                 project = query.get("project", [None])[0]
                 state = query.get("state", [None])[0]
                 text = (query.get("q", [None])[0] or "").lower()
-                states = (state,) if state else (*TERMINAL, "queued", "running")
-                rows = store.recent(limit * 20 if text else limit, project, states=states)
+                owner = query.get("owner", [None])[0]
+                if query.get("finished", ["0"])[0] in ("1", "true"):
+                    states = TERMINAL
+                else:
+                    states = (state,) if state else (*TERMINAL, "queued", "running")
+                rows = store.recent(limit * 20 if text else limit, project, owner=owner, states=states)
                 if text:
                     rows = [j for j in rows if text in (j["label"] or "").lower()
                             or text in " ".join(j["argv"]).lower() or text in (j["project"] or "").lower()]

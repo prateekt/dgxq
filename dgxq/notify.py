@@ -1,0 +1,170 @@
+"""Things worth telling a person: a hold about to lapse, a queue that is not moving, and the digest of what happened
+while they were away. The webhook (webhook.py) delivers events; this module decides which events exist."""
+
+from __future__ import annotations
+
+import os
+import time
+
+from .store import TERMINAL, run_seconds
+
+# Events that describe routine traffic, not something to look at. The digest counts them; `dgxq events` hides them
+# unless asked.
+ROUTINE_KINDS = ("job_finished", "queue_empty")
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+def hold_warn_s() -> float:
+    return _env_float("DGXQ_HOLD_WARN_S", 600)
+
+
+def stuck_after_s() -> float:
+    return _env_float("DGXQ_STUCK_S", 300)
+
+
+def tick(store, quarantined: bool = False) -> list[str]:
+    """Raise the events that depend on the passage of time. Each fires once per cause. Returns the kinds raised."""
+    raised = []
+    now = store.clock()
+
+    held = store.hold(now)
+    if held and held["until"] - now <= hold_warn_s() and store.kv_get("hold_warned") != str(held["until"]):
+        store.kv_set("hold_warned", held["until"])
+        left = max(0, int(held["until"] - now))
+        store.add_event("warn", "hold_expiring",
+                        f"hold ends in {left // 60}m{left % 60:02d}s: {held['reason']}",
+                        {"until": held["until"], "reason": held["reason"], "by": held.get("by")})
+        raised.append("hold_expiring")
+
+    stuck = stuck_job(store, now, quarantined)
+    if stuck is not None and store.kv_get("stuck_warned") != str(stuck["id"]):
+        store.kv_set("stuck_warned", stuck["id"])
+        waited = int(now - stuck["queued_at"])
+        store.add_event("alert", "lane_stuck",
+                        f"job #{stuck['id']} {stuck.get('label') or ''} has waited {waited}s with nothing running "
+                        "and no hold or pause in the way",
+                        {"job": stuck["id"], "waited_s": waited, "kind": stuck.get("kind")})
+        raised.append("lane_stuck")
+    return raised
+
+
+def stuck_job(store, now: float, quarantined: bool = False):
+    """The oldest queued job that should have started by now but has not, or None.
+
+    Only a box with nothing running, an open queue, no hold and no quarantine can be stuck: anything else is a good
+    reason to wait. A job behind an unfinished --after dependency is waiting for that dependency, not stuck."""
+    if quarantined or store.running() or store.hold(now) or store.control_state() != "open":
+        return None
+    limit = stuck_after_s()
+    done = {j["id"] for j in store.recent(10000, states=("done",))} if any(
+        j.get("after_ids") for j in store.queued()) else set()
+    for job in store.queued():
+        if job.get("after_ids") and not set(job["after_ids"]) <= done:
+            continue
+        if now - job["queued_at"] > limit:
+            return job
+    return None
+
+
+# -- the digest ---------------------------------------------------------
+
+def _last_line(text) -> str:
+    for line in reversed((text or "").strip().splitlines()):
+        if line.strip():
+            return line.strip()[:200]
+    return ""
+
+
+def digest(store, since_ts: float, owner: str | None = None) -> dict:
+    """What happened since since_ts, for a person coming back: outcomes, failures, benches, energy, and what needs
+    attention. Pass owner to see only that owner's jobs; alerts are about the box and are always included."""
+    now = store.clock()
+    jobs = [j for j in store.ended_since(since_ts) if owner is None or j["owner"] == owner]
+    by_state = {s: 0 for s in TERMINAL}
+    by_owner: dict = {}
+    failures, invalid_benches = [], []
+    benches = {"total": 0, "valid": 0}
+    energy_wh, energy_jobs, run_total, max_wait = 0.0, 0, 0.0, 0.0
+    for job in jobs:
+        state = job["state"]
+        by_state[state] = by_state.get(state, 0) + 1
+        run_s = run_seconds(job) or 0.0
+        run_total += run_s
+        row = by_owner.setdefault(job["owner"] or "-", {"jobs": 0, "run_s": 0.0, **{s: 0 for s in TERMINAL}})
+        row["jobs"] += 1
+        row["run_s"] = round(row["run_s"] + run_s, 1)
+        row[state] = row.get(state, 0) + 1
+        if job.get("started_at") and job.get("queued_at"):
+            max_wait = max(max_wait, job["started_at"] - job["queued_at"])
+        if state in ("failed", "lost"):
+            failures.append({"id": job["id"], "label": job.get("label"), "owner": job["owner"], "state": state,
+                             "exit_code": job.get("exit_code"), "reason": job.get("reason"),
+                             "last_line": _last_line(job.get("reason_tail"))})
+        metrics = job.get("metrics") or {}
+        bench = metrics.get("bench")
+        if bench:
+            benches["total"] += 1
+            if bench.get("valid"):
+                benches["valid"] += 1
+            else:
+                invalid_benches.append({"id": job["id"], "label": job.get("label"),
+                                        "reasons": [str(r)[:160] for r in (bench.get("invalid_reasons") or [])][:3]})
+        power = metrics.get("power") or {}
+        if power.get("avg_power_w") is not None and run_s:
+            energy_wh += power["avg_power_w"] * run_s / 3600
+            energy_jobs += 1
+
+    attention: dict = {}
+    activity: dict = {}
+    holds = []
+    for event in reversed(store.events(since=since_ts, limit=5000)):  # oldest first, so "last" is the latest
+        kind = event["kind"]
+        if kind in ROUTINE_KINDS:
+            continue
+        if kind == "hold":
+            holds.append({"ts": event["ts"], "message": event["message"]})
+        if event["severity"] in ("warn", "alert"):
+            row = attention.setdefault(kind, {"kind": kind, "severity": event["severity"], "count": 0})
+            row["count"] += 1
+            row["last_message"] = event["message"][:240]
+            row["last_ts"] = event["ts"]
+            if event["severity"] == "alert":
+                row["severity"] = "alert"
+        else:
+            activity[kind] = activity.get(kind, 0) + 1
+
+    return {
+        "since": since_ts, "until": now, "window_s": round(now - since_ts, 1), "owner": owner,
+        "totals": {"jobs": len(jobs), **by_state, "run_s": round(run_total, 1), "max_queue_wait_s": round(max_wait, 1)},
+        "by_owner": by_owner,
+        "failures": failures[-20:],
+        "benches": {**benches, "invalid": invalid_benches[-10:]},
+        "energy": {"measured_wh": round(energy_wh, 2), "jobs": energy_jobs},
+        "attention": sorted(attention.values(), key=lambda r: (r["severity"] != "alert", -r["last_ts"])),
+        "activity": activity,
+        "holds": holds[-10:],
+        "now": {"running": [j["id"] for j in store.running()], "queued": len(store.queued()), "hold": store.hold(now)},
+    }
+
+
+def seen_key(who: str) -> str:
+    return f"digest_seen:{who}"
+
+
+def parse_since(text: str, now: float | None = None) -> float:
+    """Seconds back from now for '90s', '30m', '8h', '2d', '1w', or a bare number of seconds."""
+    text = (text or "").strip().lower()
+    units = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+    try:
+        seconds = float(text[:-1]) * units[text[-1]] if text and text[-1] in units else float(text)
+    except ValueError:
+        raise ValueError(f"cannot read {text!r} as a duration; use for example 90m, 8h or 2d") from None
+    if seconds <= 0:
+        raise ValueError("the duration must be more than zero")
+    return (time.time() if now is None else now) - seconds

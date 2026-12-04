@@ -16,7 +16,7 @@ from . import fairness
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -57,6 +57,8 @@ JOB_COLUMNS = {
     "exit_file": "TEXT",
     # version 5: client lease in seconds (0 = none). `lease` above is an older boolean, kept for compatibility.
     "lease_s": "REAL NOT NULL DEFAULT 0",
+    # version 6: tell the webhook when this job ends, whatever its outcome
+    "notify": "INTEGER NOT NULL DEFAULT 0",
 }
 
 EVENTS_SQL = """
@@ -84,6 +86,14 @@ CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, priority, id);
 """
 
 JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress")
+
+
+def run_seconds(job) -> float | None:
+    """How long a finished job ran: from its process start (or claim) to its end, less thermal pauses."""
+    start = job.get("run_started_at") or job.get("started_at")
+    if not start or not job.get("ended_at"):
+        return None
+    return round(max(0.0, job["ended_at"] - start - (job.get("paused_s") or 0)), 1)
 
 
 class Store:
@@ -207,6 +217,7 @@ class Store:
         job["lease"] = bool(job["lease"])
         job["check_only"] = bool(job["check_only"])
         job["allow_noisy"] = bool(job["allow_noisy"])
+        job["notify"] = bool(job.get("notify"))
         # strict: nothing else ran on the box while this job ran. shared: other lanes may have run alongside.
         job["isolation"] = "strict" if job["kind"] == "bench" else "shared"
         now = self.clock()
@@ -239,7 +250,7 @@ class Store:
         for key, value in fields.items():
             if key in JSON_FIELDS:
                 value = json.dumps(value)
-            elif key in ("timed", "resumable", "lease", "check_only", "allow_noisy"):
+            elif key in ("timed", "resumable", "lease", "check_only", "allow_noisy", "notify"):
                 value = 1 if value else 0
             row[key] = value
         row.setdefault("env", json.dumps({}))
@@ -255,7 +266,7 @@ class Store:
         for key, value in list(fields.items()):
             if key in JSON_FIELDS:
                 fields[key] = json.dumps(value)
-            elif key in ("timed", "resumable", "lease", "check_only", "cancel_requested", "allow_noisy"):
+            elif key in ("timed", "resumable", "lease", "check_only", "cancel_requested", "allow_noisy", "notify"):
                 fields[key] = 1 if value else 0
         sets = ",".join(f"{key}=?" for key in fields)
         with self._lock:
@@ -300,6 +311,42 @@ class Store:
             self._db.execute(
                 "UPDATE jobs SET state=?, exit_code=?, reason=?, reason_tail=?, ended_at=? WHERE id=?",
                 (state, exit_code, reason, reason_tail, ended_at or self.clock(), job_id))
+        self._announce_finish(job_id)
+
+    def _announce_finish(self, job_id) -> None:
+        """Record that a job ended, and that the queue is now empty when it was the last one.
+
+        The webhook sees these through on_event. Never raises: a notification problem must not turn a finished job
+        into an error."""
+        try:
+            job = self.get(job_id)
+            if job is None:
+                return
+            run_s = run_seconds(job)
+            wait_s = round(job["started_at"] - job["queued_at"], 1) if job.get("started_at") else None
+            state = job["state"]
+            # lost is "warn", not "alert": the paths that lose a job already raise their own alert, and one
+            # incident must not page twice.
+            severity = {"done": "info", "cancelled": "info", "failed": "warn"}.get(state, "warn")
+            label = job.get("label") or (job["argv"][0] if job["argv"] else "job")
+            text = f"job #{job_id} {label} {state}"
+            if job.get("exit_code") not in (None, 0):
+                text += f" (exit {job['exit_code']})"
+            if run_s is not None:
+                text += f" after {run_s:g}s"
+            if state != "done" and job.get("reason"):
+                text += f": {str(job['reason'])[:160]}"
+            self.add_event(severity, "job_finished", text, {
+                "job": job_id, "label": job.get("label"), "owner": job.get("owner"), "project": job.get("project"),
+                "state": state, "exit_code": job.get("exit_code"), "reason": job.get("reason"),
+                "run_s": run_s, "queue_wait_s": wait_s, "kind": job.get("kind"), "notify": bool(job.get("notify"))})
+            with self._lock:
+                busy = self._db.execute(
+                    "SELECT COUNT(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]
+            if busy == 0:
+                self.add_event("info", "queue_empty", f"queue is empty after job #{job_id}", {"job": job_id})
+        except Exception:
+            pass
 
     def request_cancel(self, job_id, owner=None, force=False):
         """Return the resulting state. Raises PermissionError when another owner's job is cancelled without force."""
@@ -405,6 +452,14 @@ class Store:
         args.append(int(limit))
         with self._lock:
             return [self.view(r) for r in self._db.execute(sql, args).fetchall()]
+
+    def ended_since(self, ts):
+        """Jobs that ended at or after ts, oldest first. Unlike `since`, this counts work that was queued earlier."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM jobs WHERE ended_at>=? AND state IN ('done','failed','cancelled','lost') ORDER BY id",
+                (ts,)).fetchall()
+            return [self.view(r) for r in rows]
 
     def since(self, ts):
         with self._lock:
