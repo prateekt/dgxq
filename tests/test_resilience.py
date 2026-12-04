@@ -189,7 +189,8 @@ class AdoptionTest(QueueBase):
         job = self.done(job_id, timeout=20)
         self.assertEqual(job["state"], "failed")
         self.assertEqual(job["exit_code"], 4)
-        self.assertIn("job_recovered", [e["kind"] for e in self.store.events()])
+        # the event is written just after the state, so wait for it rather than race it
+        wait_for(lambda: "job_recovered" in [e["kind"] for e in self.store.events()])
 
     def test_running_job_with_no_record_and_dead_process_is_lost(self):
         job_id = self.store.submit(argv=["sleep", "60"], label="killed-group")

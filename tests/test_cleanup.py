@@ -75,7 +75,11 @@ class ReaperTest(OllamaBase):
         self.assertIn("unload_failed", kinds)
         reap_s = job["metrics"]["phases"]["reaper_s"]
         self.assertGreaterEqual(reap_s, 2.0)
-        self.assertLess(job["ended_at"] - job["started_at"], reap_s)  # run time excludes the reap
+        # The job ends when its process ends: the reap (at least 2 s here) is not in ended_at. Compared with the
+        # job's own phases rather than with the reap time, so a slow machine cannot make a long run look like a reap.
+        phases = job["metrics"]["phases"]
+        spent = (job["ended_at"] - job["started_at"]) - (phases.get("preflight_s", 0) + phases["run_s"])
+        self.assertLess(spent, reap_s - 1.0, f"ended_at includes the reap: {spent:.2f}s unexplained")
 
     def test_unreachable_endpoint_is_reported_not_silent(self):
         self.box.set_env({"DGXQ_OLLAMA_URLS": "http://127.0.0.1:1"})
