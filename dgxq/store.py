@@ -226,10 +226,11 @@ class Store:
         # strict: nothing else ran on the box while this job ran. shared: other lanes may have run alongside.
         job["isolation"] = "strict" if job["kind"] == "bench" else "shared"
         now = self.clock()
-        job["queue_wait_s"] = round((job["started_at"] or now) - job["queued_at"], 3)
+        # A wall clock that stepped back (NTP, resume from suspend) must not produce a negative duration.
+        job["queue_wait_s"] = round(max(0.0, (job["started_at"] or now) - job["queued_at"]), 3)
         # Run time starts when the process starts, so preflight and baselines are not counted.
         run_start = job["run_started_at"] or job["started_at"]
-        job["run_s"] = round((job["ended_at"] or now) - run_start, 3) if run_start else None
+        job["run_s"] = round(max(0.0, (job["ended_at"] or now) - run_start), 3) if run_start else None
         if job["state"] == "running":
             job["progress_eta_s"] = progress.remaining_s(job, now)
         elif job["state"] in ("failed", "lost"):

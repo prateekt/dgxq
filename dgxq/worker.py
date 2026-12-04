@@ -803,6 +803,7 @@ class Worker(threading.Thread):
         started = time.monotonic()
         progress_state = {"path": self.job_dir(job_id) / "progress.json", "mtime": None, "wrote": 0.0}
         stall_hold = started  # no stall check before this time: a thermal resume restarts the idle clock
+        log_seen, log_changed = None, started  # idle time is measured on the monotonic clock, not file mtimes
         low_mem_checks = 0
         stop_reason = None
         rc = None
@@ -829,7 +830,7 @@ class Worker(threading.Thread):
             elif self.stopping.is_set():
                 stop_reason = ("lost", "daemon stopped while a bench was running (a bench cannot be adopted)")
             elif (stall_s and not paused and now > stall_hold and now - started > stall_s
-                  and self._log_idle(log_path) > stall_s):
+                  and (now - log_changed) > stall_s):
                 stop_reason = ("failed", f"stalled: no output for {stall_s:.0f}s")
             elif self._log_size(log_path) > max_log:
                 stop_reason = ("failed", f"log size cap exceeded ({max_log / 1048576:.0f} MB)")
@@ -845,6 +846,10 @@ class Worker(threading.Thread):
                 rc = proc.poll()
                 break
             self._poll_progress(job_id, progress_state)
+            if stall_s:
+                seen = self._log_stamp(log_path)
+                if seen != log_seen:
+                    log_seen, log_changed = seen, time.monotonic()
             try:
                 proc.wait(timeout=0.25)  # returns the moment the job exits; the timeout is the watchdog tick
             except subprocess.TimeoutExpired:
@@ -877,11 +882,14 @@ class Worker(threading.Thread):
             return 0
 
     @staticmethod
-    def _log_idle(path: Path) -> float:
+    def _log_stamp(path: Path):
+        """Size and mtime of the log. Only a change matters; the value is never compared with the wall clock, so a
+        clock that steps cannot make a busy job look stalled or a stalled one look busy."""
         try:
-            return time.time() - path.stat().st_mtime
+            info = path.stat()
+            return info.st_size, info.st_mtime_ns
         except OSError:
-            return 0.0
+            return None
 
     def terminate(self, proc: subprocess.Popen) -> int | None:
         """Stop the whole process group: TERM, a grace period, then KILL. Quarantine if it will not die."""
