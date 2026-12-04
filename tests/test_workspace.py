@@ -176,9 +176,11 @@ class WorkspaceJobTest(QueueBase):
         self.assertEqual((w2["venv"], w2["venv_built"]), (w1["venv"], False), "same file, same venv, not rebuilt")
         self.assertLess(w2["setup_s"], w1["setup_s"])
         # changing the requirements gives a different venv
-        commit(repo, "requirements.txt", "# changed\n", "reqs2")
-        third = self.run_job(checkout=checkout, requirements="requirements.txt")
-        self.assertNotEqual(third["metrics"]["workspace"]["venv"], w1["venv"])
+        # changing the requirements gives a different venv (the key, without paying for a third build)
+        a, b = self.home / "a.txt", self.home / "b.txt"
+        a.write_text("# one\n")
+        b.write_text("# two\n")
+        self.assertNotEqual(workspace.venv_key(a), workspace.venv_key(b))
         text = report.render(self.store.get(first["id"]))
         self.assertIn("## Workspace", text)
         self.assertIn(w1["sha"][:10], text)

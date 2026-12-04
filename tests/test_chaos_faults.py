@@ -40,15 +40,15 @@ class WallClockStepTest(QueueBase):
         return skew
 
     def talker(self, seconds):
-        return [PY, "-c", f"import time\nfor _ in range(int({seconds} / 0.3)):\n"
-                          "    print('tick', flush=True)\n    time.sleep(0.3)\n"]
+        return [PY, "-c", f"import time\nfor _ in range(int({seconds} / 0.2)):\n"
+                          "    print('tick', flush=True)\n    time.sleep(0.2)\n"]
 
     def test_a_forward_clock_step_does_not_look_like_a_stalled_job(self):
         skew = self.skewed()
         self.start()
-        job_id = self.submit(self.talker(3.6), stall_timeout=2)
+        job_id = self.submit(self.talker(2.4), stall_timeout=1)
         wait_for(lambda: self.store.get(job_id)["state"] == "running")
-        time.sleep(0.6)
+        time.sleep(0.3)
         skew.step(86400)  # a day, all at once: every log file now looks a day old
         job = self.done(job_id, timeout=30)
         self.assertEqual((job["state"], job["reason"]), ("done", None))
@@ -56,7 +56,7 @@ class WallClockStepTest(QueueBase):
     def test_a_forward_clock_step_does_not_time_a_job_out(self):
         skew = self.skewed()
         self.start()
-        job_id = self.submit(self.talker(2.0), timeout=30)
+        job_id = self.submit(self.talker(1.0), timeout=30)
         wait_for(lambda: self.store.get(job_id)["state"] == "running")
         skew.step(86400)
         self.assertEqual(self.done(job_id, timeout=30)["state"], "done")
@@ -64,7 +64,7 @@ class WallClockStepTest(QueueBase):
     def test_a_real_stall_is_still_caught_after_a_clock_step(self):
         skew = self.skewed()
         self.start()
-        job_id = self.submit([PY, "-c", "print('once', flush=True)\nimport time; time.sleep(60)"], stall_timeout=1.5)
+        job_id = self.submit([PY, "-c", "print('once', flush=True)\nimport time; time.sleep(60)"], stall_timeout=1)
         wait_for(lambda: self.store.get(job_id)["state"] == "running")
         skew.step(-3600)
         job = self.done(job_id, timeout=30)

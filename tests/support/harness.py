@@ -20,6 +20,27 @@ import tempfile
 from pathlib import Path
 
 SUPPORT = Path(__file__).resolve().parent
+SHARED_BIN = SUPPORT.parent / ".tmp" / "bin"
+
+
+def shared_tool(name: str, script: str) -> Path:
+    """One wrapper per tool for the whole run, not one per test. The first execution of a file the system has not seen
+    costs ~120 ms (macOS assesses it, one file at a time, machine-wide), and a fresh pair of wrappers in every test's
+    sandbox made that the largest cost of the suite. The wrapper holds no state: the state files come from the
+    environment (FAKE_SMI_STATE, FAKE_DOCKER_STATE), which each sandbox sets for itself."""
+    text = f"#!/bin/sh\nexec {sys.executable} {SUPPORT / script} \"$@\"\n"
+    path = SHARED_BIN / name
+    try:
+        if path.read_text() == text:
+            return path
+    except OSError:
+        pass
+    SHARED_BIN.mkdir(parents=True, exist_ok=True)
+    scratch = SHARED_BIN / f".{name}.{os.getpid()}"
+    scratch.write_text(text)
+    scratch.chmod(scratch.stat().st_mode | stat.S_IXUSR)
+    os.replace(scratch, path)  # atomic: a parallel shard sees the old file or the whole new one
+    return path
 
 
 class Sandbox:
@@ -113,9 +134,7 @@ class Sandbox:
     # fake tools ----------------------------------------------------------
 
     def make_smi(self):
-        path = self.bin / "nvidia-smi"
-        path.write_text(f"#!/bin/sh\nexec {sys.executable} {SUPPORT / 'fake_smi.py'} \"$@\"\n")
-        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        path = shared_tool("nvidia-smi", "fake_smi.py")
         os.environ["FAKE_SMI_STATE"] = str(self.root / "smi_state.json")
         self.set_env({"DGXQ_NVIDIA_SMI": str(path)})
         self.save_smi()
@@ -125,9 +144,7 @@ class Sandbox:
         (self.root / "smi_state.json").write_text(json.dumps(self.smi_state))
 
     def make_docker(self):
-        path = self.bin / "docker"
-        path.write_text(f"#!/bin/sh\nexec {sys.executable} {SUPPORT / 'fake_docker.py'} \"$@\"\n")
-        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        path = shared_tool("docker", "fake_docker.py")
         os.environ["FAKE_DOCKER_STATE"] = str(self.root / "docker_state.json")
         self.set_env({"DGXQ_DOCKER": str(path)})
         self.save_docker()

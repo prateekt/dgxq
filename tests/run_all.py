@@ -249,7 +249,7 @@ def main(argv=None) -> int:
     partial = len(ids) != len(all_ids)
     timings = load_timings()
     jobs = max(1, args.jobs)
-    chunks = pack(ids, timings, jobs * 2)
+    chunks = pack(ids, timings, jobs)
 
     wall = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="dgxq-shards-") as workdir:

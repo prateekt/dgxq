@@ -80,7 +80,7 @@ class DeployBase(unittest.TestCase):
         for name, text in (("ssh", SSH), ("scp", SCP), ("systemctl", SYSTEMCTL)):
             write(self.home / "bin" / name, text, 0o755)
         self.env = dict(os.environ, HOME=str(self.home), PATH=f"{self.home / 'bin'}:{os.environ['PATH']}",
-                        DGXQ_HEALTH_WAIT_S="2", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                        DGXQ_HEALTH_WAIT_S="2", DGXQ_HEALTH_POLL_S="0.2", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
         self.state = self.home / ".local/state/dgxq"
         self.state.mkdir(parents=True)

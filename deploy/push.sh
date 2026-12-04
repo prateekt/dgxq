@@ -9,12 +9,13 @@
 # It refuses a dirty tree, a queue with a running job, and Spark files that were edited by hand since the last deploy.
 # The idle check uses `dgxq status`, which every dgxq version has, so it works for the first rollout from 0.1.0.
 #
-# Environment: DGXQ_SPARK_HOST (default dgx-spark), DGXQ_REMOTE_DIR (default dgxq), DGXQ_HEALTH_WAIT_S (default 45).
+# Environment: DGXQ_SPARK_HOST (default dgx-spark), DGXQ_REMOTE_DIR (default dgxq), DGXQ_HEALTH_WAIT_S (default 45), DGXQ_HEALTH_POLL_S (default 1).
 set -euo pipefail
 
 HOST="${DGXQ_SPARK_HOST:-dgx-spark}"
 REMOTE_DIR="${DGXQ_REMOTE_DIR:-dgxq}"
 HEALTH_WAIT_S="${DGXQ_HEALTH_WAIT_S:-45}"
+HEALTH_POLL_S="${DGXQ_HEALTH_POLL_S:-1}"
 DRY=0
 FORCE=0
 ACTIVATE=0
@@ -87,7 +88,7 @@ fi
 remote_script="/tmp/dgxq-activate-$sha.sh"
 scp -q "$repo/deploy/activate.sh" "$HOST:$remote_script"
 set +e
-ssh "$HOST" "REMOTE_DIR=$REMOTE_DIR SHA=$sha HEALTH_WAIT_S=$HEALTH_WAIT_S bash $remote_script"
+ssh "$HOST" "REMOTE_DIR=$REMOTE_DIR SHA=$sha HEALTH_WAIT_S=$HEALTH_WAIT_S HEALTH_POLL_S=$HEALTH_POLL_S bash $remote_script"
 rc=$?
 set -e
 ssh "$HOST" "rm -f $remote_script" || true

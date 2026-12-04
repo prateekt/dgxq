@@ -2,7 +2,7 @@
 # Runs ON the Spark (deploy/push.sh --activate copies it over and runs it). Swaps the staged tree in, restarts the
 # service, checks that the new daemon answers as the new version, and rolls back to the previous tree if it does not.
 #
-# Environment: REMOTE_DIR (default dgxq, relative to $HOME), SHA (for the backup name), HEALTH_WAIT_S (default 45).
+# Environment: REMOTE_DIR (default dgxq, relative to $HOME), SHA (for the backup name), HEALTH_WAIT_S (default 45), HEALTH_POLL_S (default 1).
 #
 # Layout in $HOME:  dgxq (live) | dgxq.next (staged by push.sh) | dgxq.prev (the tree this replaced) | dgxq.failed
 #
@@ -12,6 +12,7 @@ set -uo pipefail
 
 REMOTE_DIR="${REMOTE_DIR:-dgxq}"
 HEALTH_WAIT_S="${HEALTH_WAIT_S:-45}"
+HEALTH_POLL_S="${HEALTH_POLL_S:-1}"
 cd "$HOME" || exit 1
 cur="$HOME/$REMOTE_DIR"
 next="$cur.next"
@@ -80,9 +81,10 @@ healthy() {
 }
 ok=0
 if [ "$install_ok" = 1 ]; then
-  for _ in $(seq 1 "$HEALTH_WAIT_S"); do
+  tries="$(awk -v w="$HEALTH_WAIT_S" -v p="$HEALTH_POLL_S" 'BEGIN { n = int(w / p); if (n < 1) n = 1; print n }')"
+  for _ in $(seq 1 "$tries"); do
     if healthy; then ok=1; break; fi
-    sleep 1
+    sleep "$HEALTH_POLL_S"
   done
 fi
 
@@ -104,7 +106,7 @@ rm -rf "$failed"
 mv "$cur" "$failed"
 mv "$prev" "$cur"
 ( cd "$cur" && bash deploy/install.sh ) </dev/null || echo "[activate] the previous install.sh failed too. Inspect by hand." >&2
-sleep 1
+sleep "$HEALTH_POLL_S"
 say "previous daemon: $("$dgxq_bin" status 2>/dev/null </dev/null | head -1)"
 say "the failed tree is kept at $failed. Backup, if you want it: ${backup:-none}"
 exit 1
