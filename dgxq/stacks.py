@@ -171,6 +171,36 @@ def _wait_after_init_exit(project, file, deadline: float, env_file=None, stop_wa
         time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
 
 
+def _partial_down_services(project: str, file: str, env_file: str | None = None) -> list[str]:
+    """Return human-readable descriptions of any exited/unhealthy/non-running services in a partly-up stack."""
+    down: list[str] = []
+    rows = docker.compose_rows(project, file, include_all=True, env_file=env_file)
+    if rows:
+        for row in rows:
+            if not _row_ok(row):
+                svc = row.get("Service") or row.get("Name") or "container"
+                state = str(row.get("State") or "unknown").lower()
+                health = str(row.get("Health") or "").lower()
+                exit_code = row.get("ExitCode")
+                detail = state
+                if state == "exited" and exit_code is not None:
+                    detail = f"exited {exit_code}"
+                elif health and health != "healthy":
+                    detail = f"{state}/{health}"
+                down.append(f"{svc} ({detail})")
+        return down
+    for row in docker.project_containers(project):
+        if not row.get("running") or (row.get("health") and row.get("health") not in ("healthy", "none", "")):
+            svc = row.get("service") or row.get("name") or row.get("id", "")[:12]
+            if not row.get("running"):
+                ec = row.get("exit_code")
+                detail = f"exited {ec}" if ec is not None else "stopped"
+            else:
+                detail = f"running/{row.get('health')}"
+            down.append(f"{svc} ({detail})")
+    return down
+
+
 def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wanted=None) -> dict:
     """Make sure the stack is up and healthy. Returns what was done. Raises StackError."""
     from . import ollama
@@ -247,8 +277,10 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wante
             _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
                                          "env_file": env_file, "started_by_dgxq": False, "started_at": None,
                                          "started_by_job": None})
+        partial = bool(any_running and not up)
+        partial_down = _partial_down_services(project, str(file), env_file) if partial else []
     return {"project": project, "file": str(file), "started_now": started_now, "owned": ours,
-            "partial": bool(any_running and not up),
+            "partial": partial, "partial_down": partial_down,
             "up_s": round(time.monotonic() - t0, 2)}
 
 

@@ -132,6 +132,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="bench only: run even if the box is not quiet, and mark the result invalid")
         p.add_argument("--bench-wait", type=float, default=None,
                        help="bench only: seconds to wait for a quiet box before failing (default 600)")
+        p.add_argument("--bench-cool-below", type=float, default=None, dest="bench_cool_below", metavar="C",
+                       help="bench only: wait before baselines until GPU temp is at or below C degrees "
+                            "(timeout DGXQ_BENCH_COOL_TIMEOUT_S, default 180s)")
         p.add_argument("--expect-count", type=int, default=None,
                        help="bench only: result.json in $DGXQ_JOB_DIR must report this count, or the bench is invalid")
         p.add_argument("--require-input", action="append", metavar="PATH[:SHA256]",
@@ -182,6 +185,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="do not notify, even for a bench or a long job")
         p.add_argument("--after", action="append", metavar="ID[,ID]",
                        help="start only after these jobs finish successfully; cancelled if one fails")
+        p.add_argument("--after-any", action="append", dest="after_any", metavar="ID[,ID]",
+                       help="start only after these jobs finish (whether done, failed, or cancelled); "
+                            "expresses ordering without cascade cancellation")
         p.add_argument("--json", action="store_true", help="print the job record as JSON instead of its id")
         p.add_argument("--resumable", action="store_true",
                        help="if the job is lost to a daemon restart or host reset, requeue it at the front "
@@ -242,8 +248,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_submit("run", "queue a job, stream its output, exit with its exit code").set_defaults(
         func=lambda a: cmd_submit(a, wait=True))
 
-    p = sub.add_parser("wait", help="wait for a job and stream its output")
-    p.add_argument("id", type=int)
+    p = sub.add_parser("wait", help="wait for one or more jobs and stream output")
+    p.add_argument("id", nargs="+", type=int, help="job id(s) to wait for")
     p.add_argument("-q", "--quiet", action="store_true", help="do not stream output")
     p.add_argument("--slice", type=float, metavar="S", default=None,
                    help="wait at most S seconds, then exit 75 if the job is still running (poll again with the same "
@@ -253,6 +259,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("logs", help="print a job's output")
     p.add_argument("id", type=int)
     p.add_argument("-f", "--follow", action="store_true")
+    p.add_argument("-n", "--tail", type=int, default=None, metavar="N",
+                   help="show only the last N lines of output")
     p.set_defaults(func=cmd_logs)
 
     p = sub.add_parser("show", help="print a job record as JSON, including power metrics")
@@ -325,11 +333,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--remove", action="store_true", help="remove the Keychain token")
     p.set_defaults(func=cmd_login)
 
-    p = sub.add_parser("retry", help="resubmit an earlier job with the same command, directory and settings")
+    p = sub.add_parser("retry", help="resubmit an earlier job (clones flags + non-secret env; supports overrides)")
     p.add_argument("id", type=int, help="the job to repeat")
-    p.add_argument("-e", "--env", action="append", metavar="KEY=VALUE",
-                   help="environment values: the queue keeps only names, so pass each one the job had")
+    p.add_argument("-e", "--env", action="append", default=[], metavar="KEY=VALUE",
+                   help="add/override env vars (required for secret-named vars the original job had)")
+    p.add_argument("--unset-env", action="append", default=[], dest="unset_env", metavar="NAME",
+                   help="drop an inherited or secret environment variable from the retry")
     p.add_argument("-l", "--label", help="a new label (default: the same)")
+    p.add_argument("--timeout", type=parse_duration, help="override wall-clock timeout")
+    p.add_argument("--stall-timeout", type=parse_duration, help="override silence timeout")
+    p.add_argument("--priority", type=int, help="override queue priority")
+    p.add_argument("--after", type=int, action="append", default=[],
+                   help="wait for these job id(s) to succeed before starting")
+    p.add_argument("--after-any", type=int, action="append", default=[], dest="after_any",
+                   help="wait for these job id(s) to finish (any outcome) before starting")
+    p.add_argument("--needs-stack", help="override compose file path")
+    p.add_argument("--stack-project", help="compose project name (with --needs-stack)")
+    p.add_argument("--stack-wait", type=parse_duration, help="how long to wait for the stack to come up")
+    p.add_argument("--stack-env-file", help="compose --env-file (with --needs-stack)")
+    p.add_argument("--allow-noisy", action="store_true", default=None,
+                   help="allow bench to run even if another process holds GPU memory")
+    p.add_argument("--bench-wait", type=parse_duration, help="override --bench-wait duration")
+    p.add_argument("--bench-cool-below", type=float, dest="bench_cool_below",
+                   help="override pre-bench GPU cooldown threshold in C")
+    p.add_argument("--bench-fail-fast", action="store_true", default=None,
+                   help="abort bench early if contamination hits mid-run")
+    p.add_argument("--no-crash-loop-guard", action="store_true", default=False,
+                   help="disable the crash-loop guard on this retry")
+    p.add_argument("--no-check", action="store_true", help="skip preflight checks")
+    p.add_argument("--dry-run", action="store_true", help="run preflight on the retry spec without queuing")
     p.add_argument("--json", action="store_true", help="print the new job record as JSON")
     p.add_argument("--wait", action="store_true", help="stream the new job and exit with its code")
     p.set_defaults(func=cmd_retry)

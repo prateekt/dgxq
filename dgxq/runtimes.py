@@ -59,14 +59,60 @@ def read_cmdline(pid: int) -> list[str]:
     return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
 
 
-def run_id_of(pid: int) -> str | None:
+def env_of(pid: int, key: str) -> str | None:
     try:
         raw = (sysinfo.proc_root() / str(pid) / "environ").read_bytes()
     except OSError:
         return None
+    prefix = (key + "=").encode("utf-8")
     for item in raw.split(b"\0"):
-        if item.startswith(b"DGXQ_RUN_ID="):
-            return item[len(b"DGXQ_RUN_ID="):].decode("utf-8", "replace")
+        if item.startswith(prefix):
+            return item[len(prefix):].decode("utf-8", "replace")
+    return None
+
+
+def run_id_of(pid: int) -> str | None:
+    return env_of(pid, "DGXQ_RUN_ID")
+
+
+def ppid_of(pid: int) -> int | None:
+    fields = common.proc_stat_fields(pid)
+    if not fields or len(fields) < 2:
+        return None
+    try:
+        ppid = int(fields[1])
+        return ppid if ppid > 0 else None
+    except ValueError:
+        return None
+
+
+def _normalize_ollama_host(raw: str | None) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if "://" not in text:
+        if text.startswith(":"):
+            text = "127.0.0.1" + text
+        elif text.startswith("0.0.0.0:"):
+            text = "127.0.0.1:" + text.split(":", 1)[1]
+        elif text == "0.0.0.0":
+            text = "127.0.0.1:11434"
+        elif ":" not in text:
+            text = f"{text}:11434"
+        text = "http://" + text
+    else:
+        text = text.replace("://0.0.0.0:", "://127.0.0.1:").replace("://0.0.0.0/", "://127.0.0.1/")
+    return text.rstrip("/")
+
+
+def ollama_host_of(pid: int) -> str | None:
+    """Normalized HTTP base URL from OLLAMA_HOST on `pid` or its parent process, or None."""
+    host = _normalize_ollama_host(env_of(pid, "OLLAMA_HOST"))
+    if host:
+        return host
+    ppid = ppid_of(pid)
+    if ppid is not None:
+        return _normalize_ollama_host(env_of(ppid, "OLLAMA_HOST"))
     return None
 
 
@@ -137,7 +183,7 @@ def classify_gpu_users(store, apps=_UNSET) -> tuple[list | None, list[dict]]:
         if ours(pid) or is_ollama_process(pid, name):
             continue
         foreign.append({"pid": pid, "name": name, "mb": mem})
-    for orphan in orphans.find(apps, exclude=ours):
+    for orphan in orphans.find(apps, exclude=ours, active_run_ids=own_run_ids):
         foreign.append({"pid": orphan["pid"], "name": orphan["name"], "orphan": True,
                         "why": orphan["why"], "mb": orphan["mb"]})
     return apps, foreign

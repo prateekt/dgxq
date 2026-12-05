@@ -13,14 +13,16 @@ from .store import TERMINAL
 
 
 def dependency_state(store, job: dict) -> tuple[str, str | None]:
-    """("ready", None) when every --after job is done, ("waiting", why) while one is still running or queued,
-    ("blocked", why) when one ended without success, so this job cannot run."""
-    deps = job.get("after_ids") or []
-    if not deps:
+    """("ready", None) when every --after job is done and every --after-any job has reached a terminal state,
+    ("waiting", why) while one is still running or queued, ("blocked", why) when a strict --after job ended without
+    success, so this job cannot run."""
+    strict = job.get("after_ids") or []
+    soft = job.get("after_any_ids") or []
+    if not strict and not soft:
         return "ready", None
-    states = store.job_states(deps)
+    states = store.job_states(list(strict) + list(soft))
     waiting = []
-    for dep_id in deps:
+    for dep_id in strict:
         dep_state = states.get(int(dep_id))
         if dep_state is None:
             return "blocked", f"dependency #{dep_id} does not exist"
@@ -28,6 +30,12 @@ def dependency_state(store, job: dict) -> tuple[str, str | None]:
             waiting.append(dep_id)
         elif dep_state != "done":
             return "blocked", f"dependency #{dep_id} ended {dep_state}"
+    for dep_id in soft:
+        dep_state = states.get(int(dep_id))
+        if dep_state is None:
+            continue  # pruned or missing soft ordering target does not cancel the job
+        if dep_state not in TERMINAL:
+            waiting.append(dep_id)
     if waiting:
         return "waiting", f"waiting for #{', #'.join(str(w) for w in waiting)}"
     return "ready", None

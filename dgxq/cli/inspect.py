@@ -236,7 +236,9 @@ def cmd_status(args) -> int:
         print(json.dumps(data, indent=2))
         return 0
     daemon = data["daemon"]
-    print(f"dgxq {daemon['version']} on {daemon['host']}, up {duration(time.time() - daemon['started_at'])}")
+    sha = daemon.get("sha")
+    sha_tag = f" ({sha})" if sha and sha != "unknown" else ""
+    print(f"dgxq {daemon['version']}{sha_tag} on {daemon['host']}, up {duration(time.time() - daemon['started_at'])}")
     held = data.get("hold")
     if held:
         print(f"HOLD     {held['reason']} (until {time.strftime('%H:%M', time.localtime(held['until']))}, "

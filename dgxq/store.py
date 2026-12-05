@@ -16,7 +16,7 @@ from . import fairness, progress, triage
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -77,6 +77,10 @@ JOB_COLUMNS = {
     "require_manifest": "TEXT",
     # version 14: container crash-loop watchdog opt-out (1 = enabled, 0 = disabled via --no-crash-loop-guard)
     "crash_loop_guard": "INTEGER NOT NULL DEFAULT 1",
+    # version 15: pre-bench cooldown target temp, soft ordering dependencies (--after-any), and persisted submit spec
+    "bench_cool_below_c": "REAL",
+    "after_any_ids": "TEXT",
+    "submit_spec": "TEXT",
 }
 
 EVENTS_SQL = """
@@ -129,8 +133,8 @@ CREATE INDEX IF NOT EXISTS session_steps_job ON session_steps (job_id, seq);
 CREATE INDEX IF NOT EXISTS session_steps_job_state ON session_steps (job_id, state, seq);
 """
 
-JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "require_inputs", "progress", "checkout", "stack",
-               "session", "collect", "staged", "require_manifest")
+JSON_FIELDS = ("argv", "env", "metrics", "snapshot", "after_ids", "after_any_ids", "require_inputs", "progress",
+               "checkout", "stack", "session", "collect", "staged", "require_manifest", "submit_spec")
 
 
 def run_seconds(job) -> float | None:
@@ -269,7 +273,7 @@ class Store:
         job = dict(row)
         for field in JSON_FIELDS:
             value = job.get(field)
-            if field == "require_manifest":
+            if field in ("require_manifest", "submit_spec"):
                 default = None
             elif field in ("env", "metrics", "snapshot", "progress", "checkout", "stack", "session", "staged"):
                 default = {}

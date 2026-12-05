@@ -48,6 +48,8 @@ def _needs(args, kind: str) -> dict:
         needs["inputs"] = "--expect-count"
     if args.after:
         needs["after"] = "--after"
+    if getattr(args, "after_any", None):
+        needs["after-any"] = "--after-any"
     if args.idem:
         needs["idem"] = "--idem"
     if args.lease or args.max_wait:
@@ -76,6 +78,8 @@ def _needs(args, kind: str) -> dict:
         needs["stack-env"] = "--stack-env-file"
     if getattr(args, "bench_fail_fast", False):
         needs["bench-fail-fast"] = "--bench-fail-fast"
+    if getattr(args, "bench_cool_below", None) is not None:
+        needs["bench-cool"] = "--bench-cool-below"
     if getattr(args, "require_manifest", None):
         needs["manifest"] = "--require-manifest"
     if getattr(args, "no_crash_loop_guard", False):
@@ -108,13 +112,28 @@ def _read_local(path: str, what: str, max_bytes: int | None = None) -> bytes:
     return data
 
 
-def _staged_files(args) -> tuple[list[dict], list[str], str | None]:
+def _daemon_stage_limit_bytes() -> int:
+    """Ask the daemon for its advertised stage_max_mb so client-side size checks match the server's real cap."""
+    local_limit = staging.limit_bytes()
+    try:
+        daemon = api("GET", "/v1/status").get("daemon") or {}
+        mb = daemon.get("stage_max_mb")
+        if isinstance(mb, (int, float)) and not isinstance(mb, bool) and mb >= 1:
+            return int(float(mb) * 1024 * 1024)
+    except SystemExit:
+        pass
+    except Exception:
+        pass
+    return local_limit
+
+
+def _staged_files(args, max_bytes: int | None = None) -> tuple[list[dict], list[str], str | None]:
     """Files named by --script and --stage, read here so the job never depends on a copy in /tmp on the Spark.
     Returns (files as {name, data (bytes), mode}, default command for --script when none given, default label)."""
     files: list[dict] = []
     default_command: list[str] = []
     script_label: str | None = None
-    limit = staging.limit_bytes()
+    limit = staging.limit_bytes() if max_bytes is None else max_bytes
     if args.script:
         if args.script == "-":
             if not args.command or args.command == ["--"]:
@@ -161,7 +180,9 @@ def cmd_submit(args, wait: bool = False) -> int:
     command = list(args.command)
     if command and command[0] == "--":
         command = command[1:]
-    files, default_command, script_label = _staged_files(args)
+    need_stage_limit = bool(args.script or args.stage or args.checkout_local is not None)
+    stage_limit = _daemon_stage_limit_bytes() if need_stage_limit else staging.limit_bytes()
+    files, default_command, script_label = _staged_files(args, max_bytes=stage_limit)
     if not command:
         if not default_command:
             die("no command given. Usage: dgxq submit [options] -- <command>")
@@ -212,7 +233,8 @@ def cmd_submit(args, wait: bool = False) -> int:
     kind = "bench" if args.bench else "light" if args.no_gpu else "gpu"
     checkout_local = None
     if args.checkout_local is not None:
-        checkout_local, local_files, summary = local_checkout.build(args.checkout_local, args.allow_dirty)
+        checkout_local, local_files, summary = local_checkout.build(
+            args.checkout_local, args.allow_dirty, max_bytes=stage_limit)
         if summary["dirty"] and kind == "bench" and not args.allow_dirty:
             die("a bench needs a clean tree: commit your changes, or pass --allow-dirty (the result is then marked "
                 "invalid). Nothing was queued.")
@@ -220,9 +242,9 @@ def cmd_submit(args, wait: bool = False) -> int:
         if len(files) > staging.MAX_FILES:
             die(f"staged files plus --checkout-local exceed {staging.MAX_FILES} files")
         total = sum(len(f["data"]) for f in files)
-        if total > staging.limit_bytes():
+        if total > stage_limit:
             die(f"staged files plus --checkout-local total {total // (1024 * 1024)} MB, more than the daemon takes "
-                f"({staging.limit_bytes() // (1024 * 1024)} MB)")
+                f"({stage_limit // (1024 * 1024)} MB)")
         if not args.json:
             state = "uncommitted changes included" if summary["dirty"] else "clean"
             shallow_tag = ", shallow snapshot" if summary.get("shallow") else ""
@@ -242,6 +264,13 @@ def cmd_submit(args, wait: bool = False) -> int:
                 if not item.strip().isdigit():
                     die(f"--after takes job ids, got {item!r}")
                 after_ids.append(int(item))
+    after_any_ids = []
+    for chunk in getattr(args, "after_any", None) or []:
+        for item in chunk.split(","):
+            if item.strip():
+                if not item.strip().isdigit():
+                    die(f"--after-any takes job ids, got {item!r}")
+                after_any_ids.append(int(item))
     default_label = (
         script_label
         or (command[2].split()[0] if command[:2] == ["bash", "-lc"] and command[2].split()
@@ -249,6 +278,7 @@ def cmd_submit(args, wait: bool = False) -> int:
     )
     body = {
         "after_ids": after_ids or None,
+        "after_any_ids": after_any_ids or None,
         "argv": command,
         "cwd": cwd,
         "env": env,
@@ -282,6 +312,7 @@ def cmd_submit(args, wait: bool = False) -> int:
         "check": not getattr(args, "no_check", False),  # preflight by default: a refusal now beats one after the wait
         "dry_run": bool(args.dry_run),
         "bench_fail_fast": bool(args.bench_fail_fast),
+        "bench_cool_below_c": getattr(args, "bench_cool_below", None),
         "crash_loop_guard": not getattr(args, "no_crash_loop_guard", False),
     }
     if files:
@@ -350,8 +381,29 @@ def cmd_heartbeat(args) -> int:
     return 0
 
 
-def follow(job_id: int, show_logs: bool, slice_s: float | None = None) -> int:
-    offset = 0
+def _print_job_summary(job: dict) -> None:
+    job_id = job["id"]
+    summary = (f"dgxq: #{job_id} {job['state']} exit={job['exit_code']} "
+               f"queue_wait={duration(job['queue_wait_s'])} run={duration(job['run_s'])}"
+               f" isolation={job.get('isolation', 'shared')}")
+    if job.get("reason"):
+        summary += f" ({job['reason']})"
+    print(summary, file=sys.stderr)
+    for line in triage.lines(job):
+        print(f"dgxq: {line}", file=sys.stderr)
+    power = job.get("metrics", {}).get("power")
+    if power:
+        print("dgxq: power " + json.dumps(power), file=sys.stderr)
+    note = teardown_note(job)
+    if note:
+        print(f"dgxq: note: {note}", file=sys.stderr)
+    bench = job.get("metrics", {}).get("bench")
+    if bench:
+        verdict = "valid" if bench.get("valid") else "INVALID: " + "; ".join(bench.get("invalid_reasons", []))
+        print(f"dgxq: bench {verdict} (isolation={job.get('isolation')})", file=sys.stderr)
+
+
+def follow(job_id: int, show_logs: bool, slice_s: float | None = None, offset: int = 0) -> int:
     announced = False
     delay = 0.25
     deadline = time.monotonic() + slice_s if slice_s else None
@@ -375,24 +427,7 @@ def follow(job_id: int, show_logs: bool, slice_s: float | None = None) -> int:
                 break
         if job["state"] in ("done", "failed", "cancelled", "lost"):
             job = api("GET", f"/v1/jobs/{job_id}")
-            summary = (f"dgxq: #{job_id} {job['state']} exit={job['exit_code']} "
-                       f"queue_wait={duration(job['queue_wait_s'])} run={duration(job['run_s'])}"
-                       f" isolation={job.get('isolation', 'shared')}")
-            if job.get("reason"):
-                summary += f" ({job['reason']})"
-            print(summary, file=sys.stderr)
-            for line in triage.lines(job):
-                print(f"dgxq: {line}", file=sys.stderr)
-            power = job.get("metrics", {}).get("power")
-            if power:
-                print("dgxq: power " + json.dumps(power), file=sys.stderr)
-            note = teardown_note(job)
-            if note:
-                print(f"dgxq: note: {note}", file=sys.stderr)
-            bench = job.get("metrics", {}).get("bench")
-            if bench:
-                verdict = "valid" if bench.get("valid") else "INVALID: " + "; ".join(bench.get("invalid_reasons", []))
-                print(f"dgxq: bench {verdict} (isolation={job.get('isolation')})", file=sys.stderr)
+            _print_job_summary(job)
             return exit_code_for(job)
         if deadline is not None and time.monotonic() >= deadline:
             print(f"dgxq: #{job_id} is {job['state']} after {slice_s:g}s; still running. Wait again with "
@@ -403,13 +438,84 @@ def follow(job_id: int, show_logs: bool, slice_s: float | None = None) -> int:
         time.sleep(sleep_s)
 
 
+def follow_many(job_ids: list[int], slice_s: float | None = None) -> int:
+    """Wait for multiple jobs concurrently; report each as it finishes and return non-zero if any failed."""
+    ordered = list(dict.fromkeys(job_ids))
+    pending = list(ordered)
+    finished: dict[int, dict] = {}
+    delay = 0.25
+    deadline = time.monotonic() + slice_s if slice_s else None
+    while pending:
+        still_pending: list[int] = []
+        any_done = False
+        for jid in pending:
+            job = api("GET", f"/v1/jobs/{jid}")
+            if job["state"] in ("done", "failed", "cancelled", "lost"):
+                finished[jid] = job
+                _print_job_summary(job)
+                any_done = True
+            else:
+                still_pending.append(jid)
+        pending = still_pending
+        if not pending:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            left = " ".join(str(i) for i in pending)
+            print(f"dgxq: still active after {slice_s:g}s: {', '.join(f'#{i}' for i in pending)}. "
+                  f"Wait again with `dgxq wait {left} --slice {slice_s:g}`", file=sys.stderr)
+            return EX_TEMPFAIL
+        delay = 0.25 if any_done else min(1.0, delay * 1.5)
+        sleep_s = delay if deadline is None else min(delay, max(0.02, deadline - time.monotonic()))
+        time.sleep(sleep_s)
+    for jid in ordered:
+        rc = exit_code_for(finished[jid])
+        if rc != 0:
+            return rc
+    return 0
+
+
 def cmd_wait(args) -> int:
-    """Wait for a job. With --slice, wait at most that long and exit 75 (still running) so a caller can poll again
-    without holding one long shell call open."""
-    return follow(args.id, show_logs=not args.quiet, slice_s=args.slice)
+    """Wait for one or more jobs. With --slice, wait at most that long and exit 75 (still running) so a caller can
+    poll again without holding one long shell call open."""
+    ids = args.id if isinstance(args.id, list) else [args.id]
+    if len(ids) == 1:
+        return follow(ids[0], show_logs=not args.quiet, slice_s=args.slice)
+    return follow_many(ids, slice_s=args.slice)
 
 
 def cmd_logs(args) -> int:
+    tail = getattr(args, "tail", None)
+    if tail is not None and tail < 0:
+        die("--tail must be 0 or more", EX_USAGE)
+    if tail is not None:
+        chunk = api("GET", f"/v1/jobs/{args.id}/logs?tail={tail}")
+        if chunk.get("tail_applied"):
+            if chunk["data"]:
+                sys.stdout.write(chunk["data"])
+                sys.stdout.flush()
+            if args.follow and not chunk.get("terminal"):
+                return follow(args.id, show_logs=True, offset=chunk["next"])
+            return 0
+        # Fallback for older daemons that ignore ?tail=N.
+        buf = [chunk["data"]] if chunk.get("data") else []
+        offset = chunk["next"]
+        cap = chunk.get("size") if isinstance(chunk.get("size"), int) else None
+        while cap is None or offset < cap:
+            more = api("GET", f"/v1/jobs/{args.id}/logs?offset={offset}")
+            if more["data"]:
+                buf.append(more["data"])
+            nxt = more["next"]
+            if nxt == offset:
+                break
+            offset = nxt
+        lines = "".join(buf).splitlines(keepends=True)
+        out = "".join(lines[-tail:]) if tail > 0 else ""
+        if out:
+            sys.stdout.write(out)
+            sys.stdout.flush()
+        if args.follow and not chunk.get("terminal"):
+            return follow(args.id, show_logs=True, offset=offset)
+        return 0
     if args.follow:
         return follow(args.id, show_logs=True)
     offset = 0
@@ -540,46 +646,128 @@ def cmd_stage(args) -> int:
     return 0
 
 
-def cmd_retry(args) -> int:
-    """Resubmit an earlier job. The queue keeps environment names but never their values, so each one must be given
-    again with -e; everything else (command, directory, checkout, stack, limits, notify) is copied from the record."""
-    require_capabilities({"retry": "dgxq retry"})
-    old = api("GET", f"/v1/jobs/{args.id}")
-    if old.get("session"):
-        die(f"#{args.id} was a workflow session; start a new one with `dgxq session start`")
-    given = {}
-    for item in args.env or []:
+def _parse_env_pairs(items: list[str] | None) -> dict[str, str]:
+    given: dict[str, str] = {}
+    for item in items or []:
         key, sep, value = item.partition("=")
         if not sep or not key:
             die(f"bad -e value {item!r}, expected KEY=VALUE")
         given[key] = value
-    # Only forward shell variables from this machine when talking to a local daemon; never send laptop PATH to Spark.
-    if is_local(base_url()):
-        for name in old.get("env_names") or []:
-            if name not in given and name in FORWARD_ENV and name in os.environ:
-                given[name] = os.environ[name]
-    missing = [name for name in old.get("env_names") or [] if name not in given]
-    if missing:
-        die(f"#{args.id} had environment variables {', '.join(missing)}. The queue never keeps their values, so pass "
-            "each one again: -e NAME=VALUE")
-    body = {
-        "argv": old["argv"], "cwd": old.get("cwd"), "env": given,
-        "label": args.label or old.get("label"), "project": old.get("project"),
-        "owner": default_owner(), "priority": old.get("priority") or 0,
-        "timeout": old.get("timeout"), "stall_timeout": old.get("stall_timeout"),
-        "timed": bool(old.get("timed")), "kind": old.get("kind") or "gpu",
-        "allow_noisy": bool(old.get("allow_noisy")), "bench_wait": old.get("bench_wait"),
-        "expect_count": old.get("expect_count"), "require_inputs": old.get("require_inputs") or [],
-        "require_manifest": old.get("require_manifest") or None,
-        "model": old.get("model"), "keep_warm": old.get("keep_warm") or None,
-        "ollama_url": old.get("ollama_url"), "checkout": old.get("checkout") or None,
-        "requirements": old.get("requirements"), "stack": old.get("stack") or None,
-        "collect": old.get("collect") or None, "notify": bool(old.get("notify")),
-        "resumable": bool(old.get("resumable")),
-        "max_attempts": old.get("max_attempts") if old.get("resumable") else None,
-        "check": True, "retry_of": args.id, "bench_fail_fast": bool(old.get("bench_fail_fast")),
-    }
-    job = api("POST", "/v1/jobs", body)
+    return given
+
+
+def cmd_retry(args) -> int:
+    """Resubmit an earlier job. Daemons with `retry-v2` clone every submitted flag and non-secret env var
+    server-side (still requiring -e or --unset-env for secret-named vars) and accept per-retry overrides."""
+    daemon = api("GET", "/v1/status")["daemon"]
+    caps = set(daemon.get("capabilities") or [])
+    if "retry" not in caps:
+        require_capabilities({"retry": "dgxq retry"})
+
+    given = _parse_env_pairs(args.env)
+    unset_env = list(getattr(args, "unset_env", None) or [])
+    after_ids = list(getattr(args, "after", None) or [])
+    after_any_ids = list(getattr(args, "after_any", None) or [])
+    needs_stack = getattr(args, "needs_stack", None)
+    stack_override = None
+    if needs_stack:
+        stack_override = {"compose": needs_stack}
+        if getattr(args, "stack_project", None):
+            stack_override["project"] = args.stack_project
+        if getattr(args, "stack_wait", None) is not None:
+            stack_override["wait_s"] = args.stack_wait
+        if getattr(args, "stack_env_file", None):
+            stack_override["env_file"] = args.stack_env_file
+    elif getattr(args, "stack_project", None) or getattr(args, "stack_wait", None) is not None or getattr(args, "stack_env_file", None):
+        die("--stack-project / --stack-wait / --stack-env-file require --needs-stack")
+
+    if "retry-v2" in caps:
+        overrides: dict = {"owner": default_owner()}
+        if args.label:
+            overrides["label"] = args.label
+        if given:
+            overrides["env"] = given
+        if unset_env:
+            overrides["unset_env"] = unset_env
+        if getattr(args, "timeout", None) is not None:
+            overrides["timeout"] = args.timeout
+        if getattr(args, "stall_timeout", None) is not None:
+            overrides["stall_timeout"] = args.stall_timeout
+        if getattr(args, "priority", None) is not None:
+            overrides["priority"] = args.priority
+        if after_ids:
+            overrides["after_ids"] = after_ids
+        if after_any_ids:
+            overrides["after_any_ids"] = after_any_ids
+        if stack_override is not None:
+            overrides["stack"] = stack_override
+        if getattr(args, "allow_noisy", None):
+            overrides["allow_noisy"] = True
+        if getattr(args, "bench_wait", None) is not None:
+            overrides["bench_wait"] = args.bench_wait
+        if getattr(args, "bench_cool_below", None) is not None:
+            overrides["bench_cool_below_c"] = args.bench_cool_below
+        if getattr(args, "bench_fail_fast", None):
+            overrides["bench_fail_fast"] = True
+        if getattr(args, "no_crash_loop_guard", False):
+            overrides["crash_loop_guard"] = False
+        if getattr(args, "no_check", False):
+            overrides["check"] = False
+        if getattr(args, "dry_run", False):
+            overrides["dry_run"] = True
+
+        result = api("POST", f"/v1/jobs/{args.id}/retry", overrides)
+        if overrides.get("dry_run"):
+            if args.json:
+                print(json.dumps(result))
+            elif result["ok"]:
+                print(f"dgxq: retry dry-run of #{args.id} ok (nothing was queued)", file=sys.stderr)
+                for note in result.get("notes") or []:
+                    print(f"dgxq: note: {note}", file=sys.stderr)
+            else:
+                print(f"dgxq: retry dry-run of #{args.id} found problems (nothing was queued):", file=sys.stderr)
+                for problem in result["problems"]:
+                    print(f"  - {problem}", file=sys.stderr)
+            return 0 if result["ok"] else EX_USAGE
+        job = result
+    else:
+        # Backward-compatible path for < 0.8.0 daemons.
+        old = api("GET", f"/v1/jobs/{args.id}")
+        if old.get("session"):
+            die(f"#{args.id} was a workflow session; start a new one with `dgxq session start`")
+        if is_local(base_url()):
+            for name in old.get("env_names") or []:
+                if name not in given and name not in unset_env and name in FORWARD_ENV and name in os.environ:
+                    given[name] = os.environ[name]
+        missing = [name for name in old.get("env_names") or [] if name not in given and name not in unset_env]
+        if missing:
+            die(f"#{args.id} had environment variables {', '.join(missing)}. The queue never keeps their values, so pass "
+                "each one again: -e NAME=VALUE")
+        body = {
+            "argv": old["argv"], "cwd": old.get("cwd"), "env": given,
+            "label": args.label or old.get("label"), "project": old.get("project"),
+            "owner": default_owner(),
+            "priority": args.priority if getattr(args, "priority", None) is not None else (old.get("priority") or 0),
+            "timeout": args.timeout if getattr(args, "timeout", None) is not None else old.get("timeout"),
+            "stall_timeout": args.stall_timeout if getattr(args, "stall_timeout", None) is not None else old.get("stall_timeout"),
+            "timed": bool(old.get("timed")), "kind": old.get("kind") or "gpu",
+            "allow_noisy": bool(getattr(args, "allow_noisy", None) or old.get("allow_noisy")),
+            "bench_wait": args.bench_wait if getattr(args, "bench_wait", None) is not None else old.get("bench_wait"),
+            "expect_count": old.get("expect_count"), "require_inputs": old.get("require_inputs") or [],
+            "require_manifest": old.get("require_manifest") or None,
+            "model": old.get("model"), "keep_warm": old.get("keep_warm") or None,
+            "ollama_url": old.get("ollama_url"), "checkout": old.get("checkout") or None,
+            "requirements": old.get("requirements"), "stack": stack_override or old.get("stack") or None,
+            "collect": old.get("collect") or None, "notify": bool(old.get("notify")),
+            "resumable": bool(old.get("resumable")),
+            "max_attempts": old.get("max_attempts") if old.get("resumable") else None,
+            "check": not getattr(args, "no_check", False), "retry_of": args.id,
+            "bench_fail_fast": bool(getattr(args, "bench_fail_fast", None) or old.get("bench_fail_fast")),
+        }
+        if after_ids:
+            body["after_ids"] = after_ids
+        job = api("POST", "/v1/jobs", body)
+
     print(f"dgxq: retry of #{args.id} queued as #{job['id']}", file=sys.stderr)
     print_notes(job)
     if args.wait:

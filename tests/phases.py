@@ -18,7 +18,7 @@ PHASES = [
      "silently.",
      ["test_resilience", "test_self_protection", "test_host_safety", "test_housekeeping", "test_upgrade",
       "test_chaos_faults", "test_hardening", "test_thermal_fixes", "test_security_storage",
-      "test_v07_reliability"]),
+      "test_v07_reliability", "test_v08_reliability"]),
     ("agents", "Agent safety and ergonomics",
      "One agent cannot starve or cancel another, retries are safe, and every refusal says what to do next. An "
      "older daemon is refused before anything is queued.",

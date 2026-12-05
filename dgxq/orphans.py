@@ -49,7 +49,11 @@ def process_age_s(pid: int) -> float | None:
 in_container = common.in_container
 
 
-def find(apps, exclude=None, endpoints=None, grace=None) -> list[dict]:
+def _canon_url(url: str) -> str:
+    return url.strip().rstrip("/").replace("://localhost:", "://127.0.0.1:")
+
+
+def find(apps, exclude=None, endpoints=None, grace=None, active_run_ids=None) -> list[dict]:
     """Orphaned Ollama runners among the GPU compute processes `apps` (from sysinfo.compute_apps()).
 
     `exclude(pid)` is true for a process that belongs to a queue job. Returns [{pid, name, mb, age_s, why}], empty when
@@ -57,29 +61,77 @@ def find(apps, exclude=None, endpoints=None, grace=None) -> list[dict]:
     """
     if not apps:
         return []
+    active_runs = set(active_run_ids) if active_run_ids else set()
+
+    def _excluded(pid: int) -> bool:
+        if exclude and exclude(pid):
+            return True
+        if active_runs:
+            rid = runtimes.run_id_of(pid)
+            if rid and rid in active_runs:
+                return True
+        ppid = runtimes.ppid_of(pid)
+        if ppid is not None:
+            if exclude and exclude(ppid):
+                return True
+            if active_runs:
+                prid = runtimes.run_id_of(ppid)
+                if prid and prid in active_runs:
+                    return True
+        return False
+
     runners = [(pid, name, mem) for pid, name, mem in apps
-               if runtimes.is_ollama_process(pid, name) and not (exclude and exclude(pid)) and not in_container(pid)]
+               if runtimes.is_ollama_process(pid, name) and not _excluded(pid) and not in_container(pid)]
     if not runners:
         return []
-    urls = ollama.configured_endpoints() if endpoints is None else endpoints
-    if not urls:
-        return []
-    for url in urls:
-        resident = ollama.resident(url)
-        if resident is None:
-            return []  # cannot ask Ollama: unknown, so nothing is blamed
-        if resident:
-            return []  # a model is loaded: a runner cannot be tied to it, so none is called an orphan
+    urls = ollama.configured_endpoints() if endpoints is None else list(endpoints)
+    canon_configured = {_canon_url(u) for u in urls}
+    resident_cache: dict[str, list | None] = {}
+
+    def _resident(url: str):
+        key = _canon_url(url)
+        if key not in resident_cache:
+            resident_cache[key] = ollama.resident(url)
+        return resident_cache[key]
+
+    default_empty: bool | None = None
+
+    def _defaults_all_empty() -> bool:
+        nonlocal default_empty
+        if default_empty is not None:
+            return default_empty
+        if not urls:
+            default_empty = False
+            return False
+        for url in urls:
+            res = _resident(url)
+            if res is None or res:
+                default_empty = False
+                return False
+        default_empty = True
+        return True
+
     limit = grace_s() if grace is None else grace
     found = []
     for pid, name, mem in runners:
+        custom_url = runtimes.ollama_host_of(pid)
+        if custom_url and _canon_url(custom_url) not in canon_configured:
+            res = _resident(custom_url)
+            if res is None or res:
+                continue  # custom Ollama endpoint is serving a model or cannot be queried
+        else:
+            if not _defaults_all_empty():
+                continue
         age = process_age_s(pid)
         if age is None or age < limit:
             continue
-        found.append({
+        item = {
             "pid": pid, "name": name, "mb": mem, "age_s": round(age, 1),
             "why": f"Ollama runner up {int(age // 60)} min with no model loaded",
-        })
+        }
+        if custom_url and _canon_url(custom_url) not in canon_configured:
+            item["endpoint"] = custom_url
+        found.append(item)
     return found
 
 

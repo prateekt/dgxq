@@ -233,6 +233,8 @@ def stop_job_processes(job, group=True) -> dict:
     """Everything this run started that is still alive: its process group, and anything carrying its run id."""
     run_id = (job.get("metrics") or {}).get("run_id")
     pid = job.get("pid")
+    # Brief settle so normal exiting subshells / short-lived children aren't falsely flagged as leftovers.
+    time.sleep(0.1)
     safe_group = group and bool(pid)
     if safe_group and job.get("pid_start"):
         current_start = common.proc_start(pid)
@@ -407,9 +409,13 @@ def reap(store, job, snap, now=None, group=True) -> dict:
     actions["processes_stopped"] = procs["pids"]
     actions["group_stopped"] = procs["group"]
     if procs["pids"] or procs["group"]:
-        store.add_event("warn", "processes_stopped",
-                        f"job {job['id']} left processes running; stopped "
-                        f"{len(procs['pids'])} by run id" + (" and its process group" if procs["group"] else ""),
+        if procs["pids"]:
+            msg = (f"job {job['id']} left processes running; stopped "
+                   f"{len(procs['pids'])} by run id"
+                   + (" and its process group" if procs["group"] else ""))
+        else:
+            msg = f"job {job['id']} left processes running; stopped leftover process group"
+        store.add_event("warn", "processes_stopped", msg,
                         {"job": job["id"], "pids": procs["pids"]})
     others = [j for j in store.running() if j["id"] != job["id"]]
     owned = [j["model"] for j in others if j["model"]]
@@ -464,8 +470,18 @@ class Janitor(threading.Thread):
         apps = sysinfo.compute_apps()
         if apps is None:
             return []
-        run_pids = {j["pid"] for j in self.store.running() if j.get("pid")}
-        found = orphans.find(apps, exclude=lambda pid: pid in run_pids)
+        running = self.store.running()
+        run_pids = {j["pid"] for j in running if j.get("pid")}
+        run_pgids = {common.pgrp_of(p) for p in run_pids} - {None}
+        active_run_ids = {(j.get("metrics") or {}).get("run_id") for j in running} - {None}
+
+        def _owned(pid: int) -> bool:
+            if pid in run_pids:
+                return True
+            pg = common.pgrp_of(pid)
+            return pg is not None and pg in run_pgids
+
+        found = orphans.find(apps, exclude=_owned, active_run_ids=active_run_ids)
         current = {o["pid"] for o in found}
         for orphan in found:
             if orphan["pid"] not in self.orphans_seen:

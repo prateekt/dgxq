@@ -289,7 +289,7 @@ class Phase2SecurityTest(HttpQueue):
 
 class Phase3And4PerfAndCliTest(HttpQueue):
     def test_schema_v10_indexes_and_housekeeping_rotation(self):
-        self.assertEqual(SCHEMA_VERSION, 14)
+        self.assertEqual(SCHEMA_VERSION, 15)
         names = {r[0] for r in self.store._db.execute(
             "SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
         for idx in ("jobs_started", "jobs_ended", "jobs_queued", "jobs_owner_idem",

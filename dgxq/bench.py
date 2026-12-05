@@ -33,9 +33,29 @@ BUSY_UTIL = 50
 INVALID_SWAP_GROWTH_MB = 512
 INVALID_SWAP_GROWTH_HARD_MB = 2048
 SWAP_PRESSURE_MEM_AVAIL_MB = 8192
+HW_THROTTLE_MASK = 0x08 | 0x40 | 0x80
+SW_THERMAL_MASK = 0x20
+SW_THERMAL_SUSTAIN_SAMPLES = 3
+SW_THERMAL_MAX_PCT = 1.0
+BENCH_COOL_TIMEOUT_S = 180.0
 
 _env_float = common.env_float
 pgrp_of = common.pgrp_of
+
+
+def _parse_mask(raw) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    try:
+        return int(str(raw).strip(), 0)
+    except ValueError:
+        return None
+
+
+def _is_sw_thermal_only(mask_int: int | None) -> bool:
+    return mask_int is not None and (mask_int & HW_THROTTLE_MASK) == 0 and (mask_int & SW_THERMAL_MASK) != 0
 
 
 def is_ollama(name: str, pid: int | None = None) -> bool:
@@ -116,7 +136,7 @@ def other_stacks(allow=()) -> list[str]:
     return found
 
 
-def quiet_check(own_pgid=None, max_load=None, allow_projects=()) -> list[str]:
+def quiet_check(own_pgid=None, max_load=None, allow_projects=(), own_run_id=None) -> list[str]:
     """Reasons the box is not quiet. An empty list means quiet."""
     limit = _env_float("DGXQ_BENCH_MAX_LOAD", MAX_LOAD_PER_CPU) if max_load is None else max_load
     offenders = []
@@ -127,7 +147,11 @@ def quiet_check(own_pgid=None, max_load=None, allow_projects=()) -> list[str]:
         from . import orphans  # local: orphans imports this module
         in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], allowed_projects(allow_projects))
         def own(pid):
-            return (own_pgid is not None and pgrp_of(pid) == own_pgid) or pid in in_stack
+            return (
+                (own_pgid is not None and pgrp_of(pid) == own_pgid)
+                or pid in in_stack
+                or (own_run_id is not None and runtimes.run_id_of(pid) == own_run_id)
+            )
         for pid, name, _mem in apps:
             if is_ollama(name, pid) or own(pid):
                 continue
@@ -146,7 +170,8 @@ def quiet_check(own_pgid=None, max_load=None, allow_projects=()) -> list[str]:
 def _new_acc():
     return {"samples": 0, "power_sum": 0.0, "power_n": 0, "power_max": None, "busy_sum": 0.0, "busy_n": 0,
             "util_max": None, "temp_max_c": None, "mem_min_mb": None, "swap_max_mb": None,
-            "throttled_any": False, "foreign_any": False}
+            "throttled_any": False, "throttled_samples": 0, "sw_thermal_samples": 0,
+            "hw_throttled_samples": 0, "throttle_masks": {}, "foreign_any": False}
 
 
 def _add(acc, sample):
@@ -165,7 +190,17 @@ def _add(acc, sample):
         value = sample.get(field)
         if value is not None:
             acc[key] = value if acc[key] is None else pick(acc[key], value)
-    acc["throttled_any"] = acc["throttled_any"] or bool(sample.get("throttled"))
+    if sample.get("throttled"):
+        acc["throttled_any"] = True
+        acc["throttled_samples"] += 1
+        raw_mask = sample.get("throttle_mask")
+        mask_key = str(raw_mask) if raw_mask is not None else "unknown"
+        acc["throttle_masks"][mask_key] = acc["throttle_masks"].get(mask_key, 0) + 1
+        mask_int = _parse_mask(raw_mask)
+        if _is_sw_thermal_only(mask_int):
+            acc["sw_thermal_samples"] += 1
+        else:
+            acc["hw_throttled_samples"] += 1
     acc["foreign_any"] = acc["foreign_any"] or bool(sample.get("foreign_apps"))
 
 
@@ -173,8 +208,10 @@ def _finish_acc(acc):
     def mean(total, n):
         return round(total / n, 2) if n else None
 
+    samples = acc["samples"]
+    throttled_n = acc["throttled_samples"]
     return {
-        "samples": acc["samples"],
+        "samples": samples,
         "avg_power_w": mean(acc["power_sum"], acc["power_n"]),
         "max_power_w": None if acc["power_max"] is None else round(acc["power_max"], 2),
         "busy_samples": acc["busy_n"],
@@ -185,6 +222,9 @@ def _finish_acc(acc):
         "mem_min_mb": None if acc["mem_min_mb"] is None else round(acc["mem_min_mb"], 1),
         "swap_max_mb": None if acc["swap_max_mb"] is None else round(acc["swap_max_mb"], 1),
         "throttled_any": acc["throttled_any"],
+        "throttled_samples": throttled_n,
+        "throttled_pct": round(100.0 * throttled_n / samples, 2) if samples else 0.0,
+        "throttle_masks": dict(acc["throttle_masks"]),
         "foreign_any": acc["foreign_any"],
     }
 
@@ -198,12 +238,15 @@ class Recorder(threading.Thread):
         self.interval = interval if interval is not None else _env_float("DGXQ_BENCH_SAMPLE_S", 1.0)
         self.phase = "preflight"
         self.job_pgid = None
+        self.job_run_id: str | None = None
         self.own_projects: set[str] = set()  # the compose projects of the stack under test
         self.acc: dict[str, dict] = {}
         self.contamination: list[dict] = []
         self.baseline_swap = None
         self.unreadable = 0
         self._flagged = set()
+        self._sw_thermal_streak: dict[str, int] = {}
+        self._pending_nodata_pids: set[int] = set()
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._file = open(self.path, "a", encoding="utf-8")
@@ -220,14 +263,24 @@ class Recorder(threading.Thread):
         with self._lock:
             own_projects = set(self.own_projects)
             job_pgid = self.job_pgid
+            job_run_id = self.job_run_id
+            prev_pending_nodata = set(self._pending_nodata_pids)
         foreign = []
+        next_pending_nodata: set[int] = set()
         if apps is None:
             self.unreadable += 1
         else:
             in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], own_projects)
             for pid, name, mem in apps:
-                if is_ollama(name, pid) or pid in in_stack or (job_pgid is not None and pgrp_of(pid) == job_pgid):
+                if (is_ollama(name, pid)
+                        or pid in in_stack
+                        or (job_pgid is not None and pgrp_of(pid) == job_pgid)
+                        or (job_run_id is not None and runtimes.run_id_of(pid) == job_run_id)):
                     continue
+                if name == "[No data]" and not (sysinfo.proc_root() / str(pid)).exists():
+                    if pid not in prev_pending_nodata:
+                        next_pending_nodata.add(pid)
+                        continue
                 foreign.append({"pid": pid, "name": name, "mem_mb": mem})
         sample = {
             "ts": round(time.time(), 3),
@@ -243,6 +296,7 @@ class Recorder(threading.Thread):
         if tel.get("throttle_mask") is not None:
             sample["throttle_mask"] = tel["throttle_mask"]
         with self._lock:
+            self._pending_nodata_pids = next_pending_nodata
             if self._file.closed:
                 return sample
             sample["phase"] = self.phase
@@ -268,8 +322,21 @@ class Recorder(threading.Thread):
             self._flag(("foreign", app["pid"]), "foreign_gpu_process",
                        f"foreign GPU process {app['name']} (pid {app['pid']}) during {self.phase}")
         if sample.get("throttled"):
-            mask_note = f" (mask {sample['throttle_mask']})" if sample.get("throttle_mask") else ""
-            self._flag(("throttle", self.phase), "gpu_throttled", f"GPU throttled during {self.phase}{mask_note}")
+            raw_mask = sample.get("throttle_mask")
+            mask_int = _parse_mask(raw_mask)
+            if _is_sw_thermal_only(mask_int):
+                streak = self._sw_thermal_streak.get(self.phase, 0) + 1
+                self._sw_thermal_streak[self.phase] = streak
+                sustain = max(1, int(_env_float("DGXQ_BENCH_SW_THERMAL_SUSTAIN_S", SW_THERMAL_SUSTAIN_SAMPLES)))
+                if streak >= sustain:
+                    self._flag(("throttle", self.phase), "gpu_throttled",
+                               f"GPU throttled during {self.phase} (mask {raw_mask}, sustained {streak} samples)")
+            else:
+                self._sw_thermal_streak[self.phase] = 0
+                mask_note = f" (mask {raw_mask})" if raw_mask else ""
+                self._flag(("throttle", self.phase), "gpu_throttled", f"GPU throttled during {self.phase}{mask_note}")
+        else:
+            self._sw_thermal_streak[self.phase] = 0
         if (self.phase != "postflight"
                 and self.baseline_swap is not None
                 and sample.get("swap_mb") is not None):
@@ -332,9 +399,10 @@ class BenchRun:
             self.recorder.own_projects = allowed_projects([(self.job.get("stack") or {}).get("project")])
         self.recorder.start()
 
-    def begin_run(self, pgid: int) -> None:
+    def begin_run(self, pgid: int, run_id: str | None = None) -> None:
         with self.recorder._lock:
             self.recorder.job_pgid = pgid
+            self.recorder.job_run_id = run_id
             self.recorder.own_projects = allowed_projects([(self.job.get("stack") or {}).get("project")])
         self.recorder.mark("run")
 
@@ -372,11 +440,47 @@ class BenchRun:
             self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
             return False, reason
         ok, reason = self.wait_quiet()
+        if not ok:
+            self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
+            return False, reason
+        ok, reason = self.wait_cool()
         self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
         if not ok:
             return False, reason
         if not self.run_baselines():
             return False, self.report.get("baseline_error") or "baseline failed"
+        return True, None
+
+    def wait_cool(self) -> tuple[bool, str | None]:
+        """Optional pre-bench cooldown wait (--bench-cool-below C or DGXQ_BENCH_START_TEMP_C)."""
+        target = self.job.get("bench_cool_below_c")
+        if target is None:
+            raw = os.environ.get("DGXQ_BENCH_START_TEMP_C")
+            if raw:
+                try:
+                    target = float(raw)
+                except ValueError:
+                    target = None
+        if target is None or float(target) <= 0:
+            return True, None
+        target = float(target)
+        timeout_s = max(0.0, _env_float("DGXQ_BENCH_COOL_TIMEOUT_S", BENCH_COOL_TIMEOUT_S))
+        started = time.monotonic()
+        deadline = started + timeout_s
+        first_temp = sysinfo.gpu_telemetry().get("temp_c")
+        last_temp = first_temp
+        while last_temp is not None and last_temp > target and time.monotonic() < deadline and not self.should_stop():
+            time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+            last_temp = sysinfo.gpu_telemetry().get("temp_c")
+        waited = round(time.monotonic() - started, 2)
+        reached = last_temp is None or last_temp <= target
+        self.report["timings"]["cooldown_s"] = waited
+        self.report["cooldown"] = {
+            "target_c": target, "start_temp_c": first_temp, "end_temp_c": last_temp,
+            "waited_s": waited, "reached": reached,
+        }
+        if self.should_stop():
+            return False, "stopped while waiting for GPU to cool"
         return True, None
 
     def unload_others(self) -> tuple[bool, str | None]:
@@ -507,6 +611,28 @@ class BenchRun:
         self.close()
         phases = self.recorder.summary()
         run = phases.get("run") or {}
+        max_pct = _env_float("DGXQ_BENCH_SW_THERMAL_MAX_PCT", SW_THERMAL_MAX_PCT)
+        with self.recorder._lock:
+            for phase, acc in self.recorder.acc.items():
+                if phase == "preflight":
+                    continue
+                samples = acc["samples"]
+                sw_n = acc["sw_thermal_samples"]
+                if samples > 0 and sw_n > 0:
+                    pct = 100.0 * sw_n / samples
+                    if pct >= max_pct and ("throttle", phase) not in self.recorder._flagged:
+                        self.recorder._flagged.add(("throttle", phase))
+                        self.recorder.contamination.append({
+                            "kind": "gpu_throttled", "phase": phase,
+                            "detail": f"GPU throttled during {phase} (mask 0x20, {sw_n}/{samples} samples, {pct:.1f}%)",
+                            "ts": round(time.time(), 3),
+                        })
+            for item in self.recorder.contamination:
+                if item.get("kind") == "gpu_throttled" and "samples," not in item.get("detail", ""):
+                    p_acc = phases.get(item.get("phase")) or {}
+                    n, total = p_acc.get("throttled_samples") or 0, p_acc.get("samples") or 0
+                    if total > 0 and n > 0:
+                        item["detail"] = f"{item['detail']} ({n}/{total} samples, {p_acc.get('throttled_pct', 0.0):.1f}%)"
         invalid = list(self.report.get("invalid_reasons") or [])
         if state != "done":
             invalid.append(f"job ended {state} (exit {exit_code})")
@@ -523,9 +649,10 @@ class BenchRun:
             allowed = " (allowed by --allow-noisy)" if self.job.get("allow_noisy") else ""
             invalid.append(f"box not quiet at start{allowed}: " + "; ".join(self.quiet_offenders))
         expect = self.job.get("expect_count")
-        observed = self._result_count()
+        observed, result_keys = self._result_count_info()
         if expect is not None and observed != expect:
-            invalid.append(f"expected count {expect}, job reported {observed}")
+            keys_note = f" (result.json keys: {result_keys})" if observed is None and result_keys is not None else ""
+            invalid.append(f"expected count {expect}, job reported {observed}{keys_note}")
         self.report.update({
             "valid": not invalid,
             "invalid_reasons": invalid,
@@ -539,12 +666,18 @@ class BenchRun:
         })
         return self.report
 
-    def _result_count(self):
+    def _result_count_info(self) -> tuple[object, list[str] | None]:
         path = self.job_dir / "result.json"
         try:
-            return json.loads(path.read_text()).get("count")
-        except (OSError, ValueError, AttributeError):
-            return None
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None, None
+        if not isinstance(data, dict):
+            return None, None
+        return data.get("count"), sorted(str(k) for k in data.keys())
+
+    def _result_count(self):
+        return self._result_count_info()[0]
 
     def power_view(self) -> dict:
         """The keys a timed job reports under metrics.power, taken from the run phase."""

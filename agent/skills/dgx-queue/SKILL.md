@@ -95,7 +95,7 @@ Check the box:
 | `dgxq why-busy [--json]` | names who holds the GPU: the process, the container (with its compose project) or directory it runs in, its parent, and how long it has run. Exit 0 none, 21 foreign use, 23 unreadable. Read it when a bench says `box not quiet`. It never signals anything |
 | `dgxq watch [--interval 5] [--once]` | a live status view for a terminal (`--once` prints one frame). Exits on Ctrl-C |
 | `dgxq login [--status] [--stdin] [--remove]` | store this machine's queue token in the macOS Keychain. The token is never printed. `--stdin` reads it from a pipe. `--status` says whether one is stored |
-| `dgxq retry <id> [-e KEY=VALUE]... [-l LABEL] [--json] [--wait]` | resubmit an earlier job with the same command, directory, checkout, stack and limits. The new job records `retry_of`. Variables forwarded from your shell (PATH, CONDA_PREFIX ...) are re-read; any other variable the job had must be given again with `-e`, because the queue keeps names, never values |
+| `dgxq retry <id> [-e KEY=VALUE]... [--unset-env NAME] [-l LABEL] [--timeout D] [--after ID] [--after-any ID] [--needs-stack FILE] [--bench-cool-below C] [--dry-run] [--json] [--wait]` | resubmit an earlier job. Daemons with `retry-v2` clone every submitted flag and non-secret env vars server-side; secret-named vars (`TOKEN`/`SECRET`/`KEY`/...) still need `-e` or `--unset-env`. The new job records `retry_of` |
 | `dgxq --version` | print the client version |
 
 Flags for `run` and `submit`:
@@ -117,18 +117,20 @@ Flags for `run` and `submit`:
 | `--bench`, `--no-gpu` | the class, above |
 | `--bench` clean tree | a bench must name its code. `--cwd` must be a git checkout with no changes and no untracked files, or use `--checkout`. Otherwise the daemon refuses it before queueing (422 `bench refused`). Commit first |
 | `--bench-wait S` | bench only: how long to wait for a quiet box (default 600) |
+| `--bench-cool-below C` | bench only: wait until GPU temp is at or below C before baselines (also `DGXQ_BENCH_START_TEMP_C`) |
 | `--allow-noisy` | bench only: run on a noisy box. The result is always `valid: false`. Never use it for a number you will report. Starts immediately without waiting for quiet |
 | `--require-input PATH[:SHA256]` | refuse the job (any lane) unless the file exists and matches the hash. The hash is recorded in the job's provenance. Repeatable |
 | `--require-manifest MANIFEST` | refuse the job unless every relative file the JSON manifest names exists under `--manifest-root` (default: the job directory). A bom-eval manifest uses `sets[].files[].path`; a set with `source=fixture` is skipped. A missing file is a 422 before the job queues |
 | `--manifest-root DIR` | with `--require-manifest`: the directory those relative paths are read from |
 | `--expect-count N` | bench only: `result.json` in `$DGXQ_JOB_DIR` must report N items, or the bench is invalid |
 | `--after ID[,ID]` | start only after these jobs finish successfully. It is cancelled if one fails |
+| `--after-any ID` | start after these jobs reach any terminal state (done/failed/cancelled); not cascade-cancelled on failure |
 | `--idem KEY` | a retried submit returns the same job instead of a duplicate |
 | `--lease S`, `--max-wait S` | cancel if nobody heartbeats for S seconds, or if still queued after S seconds |
 | `--notify` | send the webhook when this job ends, whatever the outcome (the daemon needs `DGXQ_WEBHOOK_URL`). It is on by default for every bench and for any job with a timeout over 10 minutes. `--no-notify` turns it off |
 | `--checkout REPO@REF`, `--requirements FILE` | run in a clean checkout of that commit instead of whatever is in a directory. REPO is a path or URL the Spark can read, REF a sha, branch or tag; `REPO#12` is pull request 12. `--cwd` is then a path inside the checkout. `--requirements` (a file in the checkout) builds a virtualenv once, shared by every job with the same file, first on `PATH`. The resolved sha is recorded. A failed checkout or install fails the job at once with `tag: setup_failure` and the reason. Use it for anything you will report, so the number names its code |
 | `--script FILE` | upload a local script into the job's staging directory (no `scp`, no `/tmp` copy on the Spark). With no command after `--`, a `.py` runs with `python3` and a `.sh` with `bash`. Use `{staged}/NAME` in your own command to reach it. `--script -` reads stdin and needs an explicit command. The file's sha256 is recorded on the job, and `dgxq retry` replays the same files |
-| `--stage LOCAL[:NAME]` | upload any other local file into the staging directory as NAME (default: its basename), repeatable. Names are plain (no slashes). 16 MB in all by default (`DGXQ_STAGE_MAX_MB` on the daemon). `{staged}` in the command is replaced with that directory when the job starts |
+| `--stage LOCAL[:NAME]` | upload any other local file into the staging directory as NAME (default: its basename), repeatable. Names are plain (no slashes). 64 MB in all by default (`DGXQ_STAGE_MAX_MB` on the daemon). `{staged}` in the command is replaced with that directory when the job starts (`$DGXQ_STAGED` / `$DGXQ_STAGED_DIR`) |
 | `--checkout-local [DIR]` | run on this machine's code, which need not be pushed: a git bundle of HEAD is uploaded and checked out on the Spark, and uncommitted changes travel as a patch. The record names the base sha and the patch digest. Untracked files are not uploaded (the client says how many). Use it to test local edits; use `--checkout` for committed code you will report |
 | `--allow-dirty` | with `--checkout-local`: run even with uncommitted changes. A bench is then marked invalid (`dirty_checkout`). Without it, a bench with uncommitted changes is refused before it queues |
 | `--stack-env-file PATH` | with `--needs-stack`: the env file docker compose reads for the stack's `${VARS}` (what a checkout's `.env` would give). With `--checkout` the path is inside the checkout |

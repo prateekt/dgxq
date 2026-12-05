@@ -53,8 +53,14 @@ def container_gpu_checks() -> list[dict]:
         if "ollama" not in row["image"]:
             continue
         ok, tail = docker.exec_in(row["id"], ["nvidia-smi", "-L"])
-        out.append(_advisory(f"container {row['name'] or row['id'][:12]} gpu", ok,
-                             "NVML sees the GPU" if ok else f"NVML unavailable in container: {tail}"))
+        if ok:
+            detail = "NVML sees the GPU"
+        else:
+            detail = f"NVML unavailable in container: {tail}"
+            low = (tail or "").lower()
+            if "nvml" in low or "driver" in low or "nvidia" in low or "libnvidia" in low:
+                detail += "; recreate container to refresh NVIDIA runtime mounts"
+        out.append(_advisory(f"container {row['name'] or row['id'][:12]} gpu", ok, detail))
     return out
 
 

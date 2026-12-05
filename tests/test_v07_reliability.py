@@ -491,7 +491,7 @@ class Track4PerfSqliteHttpCacheTest(unittest.TestCase):
     def test_store_v14_indexes_and_o1_deferred_job_ids(self):
         db = store_mod.Store(self.tmp / "q.db")
         self.addCleanup(db.close)
-        self.assertEqual(store_mod.SCHEMA_VERSION, 14)
+        self.assertEqual(store_mod.SCHEMA_VERSION, 15)
         idxs = {r[0] for r in db._db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
         self.assertIn("jobs_state_owner", idxs)
         self.assertIn("jobs_owner_queued", idxs)
@@ -608,7 +608,7 @@ class Track5SecurityDeployTest(unittest.TestCase):
         self.assertFalse(oom_check["ok"])
 
     def test_version_and_capabilities_070(self):
-        self.assertEqual(__version__, "0.7.0")
+        self.assertEqual(__version__, "0.8.0")
         self.assertIn("crash-loop-guard", CAPABILITIES)
 
     def test_activate_stale_lock_recovery_and_live_sha_verification(self):

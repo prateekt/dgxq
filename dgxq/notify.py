@@ -63,12 +63,15 @@ def stuck_job(store, now: float, quarantined: bool = False):
     if not queued:
         return None
     limit = stuck_after_s()
-    all_deps = sorted({dep for j in queued for dep in (j.get("after_ids") or [])})
+    all_deps = sorted({dep for j in queued for dep in (*(j.get("after_ids") or []), *(j.get("after_any_ids") or []))})
     dep_states = store.job_states(all_deps) if all_deps else {}
     for job in queued:
         if active_res and job.get("kind") != "light" and job.get("owner") != active_res.get("owner"):
             continue
         if job.get("after_ids") and not all(dep_states.get(dep) == "done" for dep in job["after_ids"]):
+            continue
+        if job.get("after_any_ids") and not all(
+                dep_states.get(dep) in (None, "done", "failed", "cancelled", "lost") for dep in job["after_any_ids"]):
             continue
         if now - job["queued_at"] > limit:
             return job

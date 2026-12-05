@@ -57,6 +57,42 @@ def _clamp_limit(raw, default: int, maximum: int = MAX_LIMIT) -> int:
 
 
 _SECRET_IN_REASON = re.compile(r"(?i)\b(bearer|token|passphrase|password|secret|api[_-]?key)(\s*[=:]\s*|\s+)\S+")
+_SECRET_ENV_KEY = re.compile(
+    r"(?i)(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|KEY|AUTH|COOKIE|CREDENTIAL|CREDS|PRIVATE|BEARER|PAT|DSN)(?:$|_)"
+)
+_URL_CREDS = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+
+# Canonical partition of every field returned by validate_submission(). A unit test asserts completeness so no
+# newly added submit flag can ever be silently dropped by `dgxq retry`.
+RETRYABLE_FIELDS = frozenset({
+    "argv", "cwd", "timeout", "priority", "timed", "kind", "crash_loop_guard", "allow_noisy",
+    "bench_wait", "bench_cool_below_c", "expect_count", "require_inputs", "require_manifest",
+    "stall_timeout", "lease_s", "max_wait", "keep_warm", "checkout", "requirements", "stack",
+    "bench_fail_fast", "collect", "notify", "resumable", "max_attempts", "project", "label",
+    "model", "ollama_url",
+})
+NON_RETRYABLE_FIELDS = frozenset({
+    "env", "owner", "idem_key", "check_only", "after_ids", "after_any_ids", "session",
+    "retry_of", "_files", "submit_spec",
+})
+
+
+def _is_secret_env(key: str, value: str) -> bool:
+    return bool(_SECRET_ENV_KEY.search(key or "") or _URL_CREDS.search(value or ""))
+
+
+def _build_submit_spec(clean: dict) -> dict:
+    """Persist all submitted flags (without raw env values) on the job record for inspection and lossless retry."""
+    spec = {k: clean[k] for k in sorted(RETRYABLE_FIELDS) if k in clean and clean[k] is not None}
+    if clean.get("after_ids"):
+        spec["after_ids"] = list(clean["after_ids"])
+    if clean.get("after_any_ids"):
+        spec["after_any_ids"] = list(clean["after_any_ids"])
+    env = clean.get("env") or {}
+    if env:
+        spec["env_names"] = sorted(env)
+        spec["secret_env_names"] = sorted(k for k, v in env.items() if _is_secret_env(k, v))
+    return spec
 
 
 def _audit_reason(payload) -> str | None:
@@ -78,6 +114,7 @@ def _redact_job(job: dict | None) -> dict | None:
     raw_env = out.get("env")
     if isinstance(raw_env, dict):
         out["env_names"] = sorted(raw_env)
+        out["secret_env_names"] = sorted(k for k, v in raw_env.items() if _is_secret_env(k, v))
         out["env"] = {k: "<redacted>" for k in raw_env}
     return out
 
@@ -332,6 +369,14 @@ def validate_submission(body: dict, admin: bool = True) -> dict:
         if not _is_finite_number(bench_wait) or float(bench_wait) < 0:
             raise ValueError("bench_wait must be a number of seconds, 0 or more")
     clean["bench_wait"] = bench_wait
+    bench_cool = body.get("bench_cool_below_c")
+    if bench_cool is not None:
+        if clean["kind"] != "bench":
+            raise ValueError("bench_cool_below_c only applies to bench jobs")
+        if not _is_finite_number(bench_cool) or not (20.0 <= float(bench_cool) <= 100.0):
+            raise ValueError("bench_cool_below_c must be a temperature in C between 20 and 100")
+        bench_cool = float(bench_cool)
+    clean["bench_cool_below_c"] = bench_cool
     expect_count = body.get("expect_count")
     if expect_count is not None and (isinstance(expect_count, bool) or not isinstance(expect_count, int)
                                      or expect_count < 0):
@@ -371,6 +416,11 @@ def validate_submission(body: dict, admin: bool = True) -> dict:
             isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in after)):
         raise ValueError("after_ids must be a list of up to 20 job ids")
     clean["after_ids"] = after or None
+    after_any = body.get("after_any_ids")
+    if after_any is not None and (not isinstance(after_any, list) or len(after_any) > 20 or not all(
+            isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in after_any)):
+        raise ValueError("after_any_ids must be a list of up to 20 job ids")
+    clean["after_any_ids"] = after_any or None
     keep = body.get("keep_warm")
     if keep is not None and (not _is_finite_number(keep) or not 0 <= float(keep) <= 86400):
         raise ValueError("keep_warm must be between 0 and 86400 seconds")
@@ -590,6 +640,7 @@ class Handler(BaseHTTPRequestHandler):
         quota = int(_env("DGXQ_MAX_QUEUED_PER_OWNER", 50))
         rate = int(_env("DGXQ_MAX_SUBMITS_PER_MIN", 60))
         files = body.pop("_files", None)
+        body["submit_spec"] = _build_submit_spec(body)
         try:
             staged = self._stage(store, home, body, files)
         except PermissionError as exc:
@@ -708,7 +759,8 @@ class Handler(BaseHTTPRequestHandler):
                     "thermal": self.ctx.worker.thermal.snapshot(),
                     "daemon": {"version": __version__, "sha": build_sha(), "capabilities": list(CAPABILITIES),
                                "host": socket.gethostname(),
-                               "bind": self.ctx.bind, "started_at": self.ctx.started_at},
+                               "bind": self.ctx.bind, "started_at": self.ctx.started_at,
+                               "stage_max_mb": staging.limit_bytes() // (1024 * 1024)},
                 })
             if method == "POST" and path == "/v1/jobs":
                 body = self.read_json(limit=staging.body_limit())
@@ -721,7 +773,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(422, {"error": "bench refused: " + refusal, "problems": [refusal]})
                 notes = preflight.advise(clean)
                 if body.get("check") or body.get("dry_run"):
-                    problems = preflight.check(clean)
+                    problems = preflight.check(clean, store=store)
                     if body.get("dry_run"):
                         return self.send_json(200, {"dry_run": True, "ok": not problems, "problems": problems,
                                                     "notes": notes})
@@ -932,12 +984,14 @@ class Handler(BaseHTTPRequestHandler):
                     rows = [j for j in rows if text in (j["label"] or "").lower()
                             or text in " ".join(j["argv"]).lower() or text in (j["project"] or "").lower()]
                 return self.send_json(200, {"jobs": [_redact_job(j) for j in rows[:limit]]})
-            match = re.fullmatch(r"/v1/jobs/(\d+)(/logs|/cancel|/heartbeat|/artifacts|/amend)?", path)
+            match = re.fullmatch(r"/v1/jobs/(\d+)(/logs|/cancel|/heartbeat|/artifacts|/amend|/retry)?", path)
             if match:
                 job_id = int(match.group(1))
                 job = store.get(job_id)
                 if job is None:
                     return self.send_json(404, {"error": f"no job {job_id}"})
+                if match.group(2) == "/retry" and method == "POST":
+                    return self._handle_retry(store, job)
                 if match.group(2) is None and method == "GET":
                     return self.send_json(200, _redact_job(job))
                 if match.group(2) == "/artifacts" and method == "GET":
@@ -967,7 +1021,11 @@ class Handler(BaseHTTPRequestHandler):
                         })
                     return self.send_json(200, {"artifacts": ergonomics.artifacts(job.get("job_dir"))})
                 if match.group(2) == "/logs" and method == "GET":
-                    return self.send_logs(job, int(query.get("offset", ["0"])[0]))
+                    raw_tail = query.get("tail", [None])[0]
+                    tail = int(raw_tail) if raw_tail is not None else None
+                    if tail is not None and tail < 0:
+                        raise ValueError("tail must be a non-negative integer")
+                    return self.send_logs(job, int(query.get("offset", ["0"])[0]), tail=tail)
                 name, admin = self.who()
                 if match.group(2) == "/cancel" and method == "POST":
                     try:
@@ -1088,6 +1146,109 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _handle_retry(self, store, old: dict) -> None:
+        """Clone a prior job server-side without losing flags or non-secret environment variables."""
+        name, admin = self.who()
+        job_id = old["id"]
+        if not admin and old.get("owner") != name:
+            return self.send_json(403, {"error": f"job {job_id} belongs to {old.get('owner') or 'admin'}"})
+        if old.get("session"):
+            return self.send_json(422, {"error": f"#{job_id} was a workflow session; start a new one with `dgxq session start`"})
+        ov = self.read_json() or {}
+        if not isinstance(ov, dict):
+            raise ValueError("retry overrides must be a JSON object")
+
+        # Start from the stored submit_spec (if present) layered with live job columns so `dgxq amend` changes
+        # (e.g. extended timeout) are preserved alongside every submitted flag.
+        raw: dict = {}
+        spec = old.get("submit_spec") if isinstance(old.get("submit_spec"), dict) else {}
+        positive_optional = {"lease_s", "max_wait", "stall_timeout", "timeout"}
+        empty_as_none = {"checkout", "stack", "collect", "require_manifest", "keep_warm",
+                         "allow_noisy", "bench_fail_fast"}
+        for field in RETRYABLE_FIELDS:
+            val = old.get(field)
+            if val is None and field in spec:
+                val = spec[field]
+            if field == "max_attempts" and not old.get("resumable"):
+                continue
+            if field == "crash_loop_guard":
+                raw[field] = True if val is None else bool(val)
+            elif field in positive_optional:
+                if val is not None and float(val) > 0:
+                    raw[field] = val
+            elif field in empty_as_none:
+                if val:
+                    raw[field] = val
+            elif val is not None:
+                raw[field] = val
+
+        # Smart env reuse: carry non-secret env vars automatically, require explicit re-supply or --unset-env for secrets.
+        old_env = old.get("env") if isinstance(old.get("env"), dict) else {}
+        unset_raw = ov.get("unset_env") or []
+        if not isinstance(unset_raw, list) or not all(isinstance(k, str) and k for k in unset_raw):
+            raise ValueError("unset_env must be a list of environment variable names")
+        unset_env = set(unset_raw)
+        ov_env = ov.get("env") or {}
+        if not isinstance(ov_env, dict):
+            raise ValueError("env must be an object of string key/value pairs")
+
+        missing_secrets = sorted(
+            k for k, v in old_env.items()
+            if _is_secret_env(k, str(v)) and k not in ov_env and k not in unset_env
+        )
+        if missing_secrets:
+            return self.send_json(422, {
+                "error": (f"#{job_id} had secret environment variables {', '.join(missing_secrets)}. "
+                          "Pass each one again with -e NAME=VALUE (or --unset-env NAME to drop it)"),
+                "missing_env": missing_secrets,
+            })
+
+        merged_env = {
+            k: v for k, v in old_env.items()
+            if not _is_secret_env(k, str(v)) and k not in unset_env
+        }
+        for k, v in ov_env.items():
+            merged_env[k] = v
+        raw["env"] = merged_env
+
+        # Apply explicit caller overrides.
+        override_keys = (
+            "label", "timeout", "stall_timeout", "priority", "allow_noisy", "bench_wait",
+            "bench_cool_below_c", "bench_fail_fast", "crash_loop_guard", "after_ids",
+            "after_any_ids", "stack", "notify", "max_wait", "lease_s", "cwd", "argv",
+            "project", "model", "ollama_url", "keep_warm", "resumable", "max_attempts",
+        )
+        for key in override_keys:
+            if key in ov and ov[key] is not None:
+                raw[key] = ov[key]
+        if ov.get("unset_stack"):
+            raw.pop("stack", None)
+
+        raw["retry_of"] = job_id
+        raw["owner"] = (ov.get("owner") or old.get("owner") or name) if admin else name
+        clean = validate_submission(raw, admin=admin)
+        refusal = preflight.bench_gate(clean)
+        if refusal:
+            return self.send_json(422, {"error": "bench refused: " + refusal, "problems": [refusal]})
+        notes = preflight.advise(clean)
+        do_check = True if "check" not in ov else bool(ov.get("check"))
+        dry_run = bool(ov.get("dry_run"))
+        if do_check or dry_run:
+            problems = preflight.check(clean, store=store)
+            if dry_run:
+                return self.send_json(200, {
+                    "dry_run": True,
+                    "ok": not problems,
+                    "problems": problems,
+                    "notes": notes,
+                    "retry_of": job_id,
+                    "spec": _build_submit_spec(clean),
+                })
+            if problems:
+                return self.send_json(422, {"error": "preflight failed: " + "; ".join(problems),
+                                            "problems": problems})
+        return self.submit_job(clean, notes=notes)
+
     def _handle_session(self, method: str, match, query: dict) -> None:
         store = self.ctx.store
         job_id = int(match.group(1))
@@ -1145,21 +1306,42 @@ class Handler(BaseHTTPRequestHandler):
             "terminal": step["state"] in TERMINAL,
         })
 
-    def send_logs(self, job: dict, offset: int) -> None:
+    def send_logs(self, job: dict, offset: int, tail: int | None = None) -> None:
         path = self.ctx.worker.log_path(job["id"])
         data = b""
         size = 0
+        next_off = max(offset, 0)
         try:
             with open(path, "rb") as handle:
                 size = os.fstat(handle.fileno()).st_size
-                handle.seek(max(offset, 0))
-                data = handle.read(MAX_LOG_CHUNK)
+                if tail is not None:
+                    # Read from the end of the file in growing windows until we have `tail` lines or reach BOF.
+                    if tail == 0:
+                        data = b""
+                    else:
+                        window = min(size, max(65536, min(MAX_LOG_CHUNK * 4, tail * 512)))
+                        start = max(0, size - window)
+                        handle.seek(start)
+                        buf = handle.read(size - start)
+                        while start > 0 and buf.count(b"\n") <= tail and len(buf) < MAX_LOG_CHUNK * 4:
+                            step = min(start, MAX_LOG_CHUNK)
+                            start -= step
+                            handle.seek(start)
+                            buf = handle.read(step) + buf
+                        lines = buf.splitlines(keepends=True)
+                        data = b"".join(lines[-tail:])
+                    next_off = size
+                else:
+                    handle.seek(max(offset, 0))
+                    data = handle.read(MAX_LOG_CHUNK)
+                    next_off = max(offset, 0) + len(data)
         except OSError:
             data = b""
         self.send_json(200, {
             "data": data.decode("utf-8", errors="replace"),
-            "next": max(offset, 0) + len(data),
+            "next": next_off,
             "size": size,
+            "tail_applied": tail is not None,
             "state": job["state"],
             "terminal": job["state"] in TERMINAL,
         })

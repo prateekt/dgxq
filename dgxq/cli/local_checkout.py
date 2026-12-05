@@ -62,13 +62,13 @@ def _shallow_snapshot_bundle(top: str, sha: str, workdir: str, bundle_path: str)
         return handle.read(), snap_sha
 
 
-def build(repo_dir: str | None, allow_dirty: bool) -> tuple[dict, list[dict], dict]:
+def build(repo_dir: str | None, allow_dirty: bool, max_bytes: int | None = None) -> tuple[dict, list[dict], dict]:
     """(checkout record for the submit, files to upload, a summary for the person who ran it)."""
     start = os.path.abspath(os.path.expanduser(repo_dir or "."))
     top = _git(start, "rev-parse", "--show-toplevel")
     sha = _git(top, "rev-parse", "--verify", "HEAD^{commit}")
     name = NAME_CLEAN.sub("-", os.path.basename(top)).strip("-.")[:64] or "repo"
-    limit = staging.limit_bytes()
+    limit = staging.limit_bytes() if max_bytes is None else max_bytes
     shallow = False
     bundle_ref = sha
     workdir = tempfile.mkdtemp(prefix="dgxq-local-")

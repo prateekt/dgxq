@@ -36,9 +36,9 @@ class StageError(ValueError):
 
 def limit_bytes() -> int:
     try:
-        mb = float(os.environ.get("DGXQ_STAGE_MAX_MB", 16))
+        mb = float(os.environ.get("DGXQ_STAGE_MAX_MB", 64))
     except ValueError:
-        mb = 16.0
+        mb = 64.0
     return int(max(1.0, mb) * 1024 * 1024)
 
 

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.0
+
+Reliability and Efficiency (spark-a75c overnight hardening)
+
+Added
+
+- **Debounced software thermal validity.** Isolated `SwThermalSlowdown` (`0x20`) blips no longer invalidate a bench; HW throttle bits (`0x08|0x40|0x80`) still invalidate on the first sample. Throttle counts and masks are recorded per phase.
+- **`--bench-cool-below C`.** Optional pre-bench GPU cooldown gate (`DGXQ_BENCH_START_TEMP_C`, timeout `DGXQ_BENCH_COOL_TIMEOUT_S`).
+- **`--after-any ID`.** Soft ordering: wait until a prior job reaches any terminal state without cascade-cancelling on failure.
+- **Lossless `POST /v1/jobs/<id>/retry` (`retry-v2`).** Clones every submitted flag plus non-secret env vars server-side; secret-named vars still require `-e` or `--unset-env`. Override flags and `--dry-run` on `dgxq retry`.
+- **`dgxq logs ID --tail N` / `-n N`**, multi-ID `dgxq wait ID [ID ...]`, and `daemon.stage_max_mb` in `/v1/status`.
+- **Disk caps:** `DGXQ_JOBS_MAX_MB` (default 1024) and `DGXQ_STAGING_MAX_MB` (default 256) with retry grace; separate thermal/audit JSONL rotation caps.
+- **`DGXQ_STAGED`** alias alongside `DGXQ_STAGED_DIR`; default `DGXQ_STAGE_MAX_MB` raised from 16 to 64.
+
+Fixed
+
+- Foreign-PID false positives: match GPU PIDs by `DGXQ_RUN_ID`, and require two samples for vanished `[No data]` PIDs.
+- Custom-port Ollama orphan runners: query the runner's own `OLLAMA_HOST` instead of blaming against default `11434`.
+- Daemon worktree umask `0022` so checked-out scripts stay readable by non-root containers.
+- Preflight sees through `bash -lc` (cd, script/tar existence, local imports/symbols, static argparse, staged-path footguns) and refuses unmanaged stacks for quiet benches.
+- Partial compose stacks surface exited services via `stack_partial` events; `--expect-count` reports `result.json` keys when `count` is missing.
+- Cleaner `processes_stopped` messages, NVML recreate hint in `dgxq doctor`, adaptive idle worker backoff, and non-empty `error` on every HTTP 422.
+
 ## 0.7.0
 
 Reliability, Anti-Loop Guardrails, Performance, and Security Overhaul

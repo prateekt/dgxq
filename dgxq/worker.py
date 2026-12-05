@@ -381,7 +381,7 @@ class Worker(threading.Thread):
             for job in self.store.queued():
                 kind = job["kind"]
                 held = kind == "light" and sessions.is_hold(job)
-                if job["after_ids"]:
+                if job["after_ids"] or job.get("after_any_ids"):
                     state, why = ergonomics.dependency_state(self.store, job)
                     if state == "blocked":
                         self.store.finish(job["id"], "cancelled", None, why, ended_at=self.store.clock())
@@ -493,7 +493,13 @@ class Worker(threading.Thread):
             except Exception as exc:  # the scheduler must survive a bad row or a store hiccup
                 log(f"scheduler error: {exc!r}")
                 self.store.add_event("alert", "scheduler_error", f"scheduler error: {exc!r}")
-            self.wake.wait(self.poll_s)
+            # Keep the normal poll when work is active or queued; back off when the box is completely idle.
+            # self.wake.set() still wakes immediately on every submit, cancel, or control change.
+            if self.store.running() or self.store.queued():
+                wait_s = self.poll_s
+            else:
+                wait_s = min(5.0, self.poll_s * 10)
+            self.wake.wait(wait_s)
         self.drain()
         self.boot.mark_clean_stop()
 
@@ -693,6 +699,7 @@ class Worker(threading.Thread):
         env["DGXQ_JOB_DIR"] = str(job_dir)
         if staged_dir is not None:
             env["DGXQ_STAGED_DIR"] = str(staged_dir)
+            env["DGXQ_STAGED"] = str(staged_dir)
         env["DGXQ_STAGE_FILE"] = str(job_dir / "stages.jsonl")
         env["DGXQ_PROGRESS"] = str(job_dir / "progress.json")
         env["DGXQ_ATTEMPT"] = str(job["attempts"] + 1)
@@ -761,7 +768,7 @@ class Worker(threading.Thread):
                         self.store.set_pid(job_id, proc.pid, proc_start(proc.pid))
                         self.store.update(job_id, run_started_at=self.store.clock())
                         if bench is not None:
-                            bench.begin_run(proc.pid)
+                            bench.begin_run(proc.pid, run_id=run_id)
                         log(f"job {job_id} started pid {proc.pid}: {job['label']}")
                         exit_code, state, reason = self.wait_for(job, proc, run_info, snap=snap, run_id=run_id)
                         rec = read_exit(exit_path)
@@ -874,6 +881,14 @@ class Worker(threading.Thread):
             log(f"job {job_id} {reason}")
             return None
         phases["stack_s"] = info["up_s"]
+        if info.get("partial"):
+            down = info.get("partial_down") or []
+            detail = f" ({', '.join(down[:6])})" if down else ""
+            self.store.add_event(
+                "warn", "stack_partial",
+                f"job {job_id}: stack {info['project']} is partly running; reusing existing containers{detail}",
+                {"job": job_id, "project": info["project"], "partial_down": down},
+            )
         if self.store.is_cancel_requested(job_id):
             stacks.release(self.home, self.store, info["project"], exclude_job=job_id)
             self.store.finish(job_id, "cancelled", None, self.store.cancel_reason(job_id),

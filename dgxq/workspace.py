@@ -222,7 +222,7 @@ def _scrub(text: str) -> str:
     return re.sub(r"(https?://)(?:[^/\s:@]+:[^/\s@]+@)", r"\1", text or "")
 
 
-def _git(args, cwd=None, timeout=300.0, use_askpass: bool | None = None):
+def _git(args, cwd=None, timeout=300.0, use_askpass: bool | None = None, umask: int | None = None):
     env = {**clean_env(), "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file:https:ssh:git", "LC_ALL": "C"}
     if use_askpass is None:
         use_askpass = any(isinstance(a, str) and a.startswith("https://github.com/") for a in args)
@@ -232,8 +232,9 @@ def _git(args, cwd=None, timeout=300.0, use_askpass: bool | None = None):
     else:
         env["GIT_ASKPASS"] = str(helper)
         env["DGXQ_GITHUB_TOKEN_FILE"] = str(github_token_file())
+    kw = {"umask": umask} if (umask is not None and os.name == "posix") else {}
     try:
-        out = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, **kw)
     except subprocess.TimeoutExpired:
         raise WorkspaceError(f"git {args[0]} timed out after {timeout:.0f}s") from None
     except OSError as exc:
@@ -241,8 +242,8 @@ def _git(args, cwd=None, timeout=300.0, use_askpass: bool | None = None):
     return out.returncode, _scrub(out.stdout).strip(), _scrub(out.stderr).strip()
 
 
-def _must(args, cwd=None, timeout=300.0, what=None, use_askpass: bool = False):
-    rc, out, err = _git(args, cwd, timeout, use_askpass=use_askpass)
+def _must(args, cwd=None, timeout=300.0, what=None, use_askpass: bool = False, umask: int | None = None):
+    rc, out, err = _git(args, cwd, timeout, use_askpass=use_askpass, umask=umask)
     if rc != 0:
         raise WorkspaceError(f"{what or 'git ' + args[0]} failed: {_scrub(err or out)[-400:]}")
     return out
@@ -418,14 +419,18 @@ def prepare(home, job_id: int, checkout: dict, requirements: str | None = None, 
     work.parent.mkdir(parents=True, exist_ok=True)
     with _lock(mirror):  # worktree registration writes the mirror's metadata
         _git(["worktree", "prune"], cwd=mirror, timeout=30.0)
-        _must(["worktree", "add", "--detach", "--", str(work), sha], cwd=mirror, what="checking out")
+        _must(["worktree", "add", "--detach", "--", str(work), sha], cwd=mirror, what="checking out", umask=0o022)
+    try:
+        os.chmod(work, 0o755)
+    except OSError:
+        pass
     resolved_work = work.resolve()
     patched = False
     if local is not None and local.get("patch_sha256"):
         patch = Path(home) / staging_dir(local) / staging.CHECKOUT_PATCH
         if not patch.is_file():
             raise WorkspaceError("the uncommitted changes for this job are missing from the daemon")
-        rc, _out, err = _git(["apply", "--whitespace=nowarn", str(patch)], cwd=resolved_work, timeout=120.0)
+        rc, _out, err = _git(["apply", "--whitespace=nowarn", str(patch)], cwd=resolved_work, timeout=120.0, umask=0o022)
         if rc != 0:
             raise WorkspaceError(f"the uncommitted changes do not apply to {sha[:10]}: {err[-300:]}")
         patched = True
