@@ -525,15 +525,15 @@ def remove_work(home, job_id: int) -> bool:
 
 
 def sweep(home, store, now: float | None = None) -> dict:
-    """Delete worktrees of jobs that ended more than DGXQ_WORKTREE_TTL_S ago (default 7 days), worktrees whose job no
+    """Delete worktrees of jobs that ended more than DGXQ_WORKTREE_TTL_S ago (default 2 days), worktrees whose job no
     longer exists, and venvs unused for DGXQ_VENV_TTL_S (default 30 days). A running job's worktree is never touched."""
     now = time.time() if now is None else now
     home = Path(home)
-    ttl = _float_env("DGXQ_WORKTREE_TTL_S", 7 * 86400)
+    ttl = _float_env("DGXQ_WORKTREE_TTL_S", 2 * 86400)
     venv_ttl = _float_env("DGXQ_VENV_TTL_S", 30 * 86400)
     report = {"worktrees_removed": 0, "venvs_removed": 0}
     report["staging_removed"] = staging.sweep(home, store, ttl, now)
-    report["local_refs_removed"] = prune_local_refs(home, store, now, _float_env("DGXQ_LOCAL_MIRROR_TTL_S", 7 * 86400))
+    report["local_refs_removed"] = prune_local_refs(home, store, now, _float_env("DGXQ_LOCAL_MIRROR_TTL_S", 2 * 86400))
     work_root = home / "work"
     if work_root.is_dir():
         for path in work_root.iterdir():

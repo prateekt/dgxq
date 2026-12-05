@@ -386,6 +386,7 @@ def cmd_heartbeat(args) -> int:
 
 
 def _print_job_summary(job: dict) -> None:
+    from .. import disk as disk_mod
     job_id = job["id"]
     summary = (f"dgxq: #{job_id} {job['state']} exit={job['exit_code']} "
                f"queue_wait={duration(job['queue_wait_s'])} run={duration(job['run_s'])}"
@@ -405,6 +406,8 @@ def _print_job_summary(job: dict) -> None:
     if bench:
         verdict = "valid" if bench.get("valid") else "INVALID: " + "; ".join(bench.get("invalid_reasons", []))
         print(f"dgxq: bench {verdict} (isolation={job.get('isolation')})", file=sys.stderr)
+    for line in disk_mod.footer_lines(job):
+        print(line, file=sys.stderr)
 
 
 def follow(job_id: int, show_logs: bool, slice_s: float | None = None, offset: int = 0) -> int:
@@ -535,6 +538,52 @@ def cmd_logs(args) -> int:
         if nxt == offset or (cap is not None and nxt >= cap):
             return 0
         offset = nxt
+
+
+def cmd_forget(args) -> int:
+    """Remove bulky on-disk data for finished jobs; keep the slim DB row unless --purge-row."""
+    require_capabilities({"forget": "dgxq forget"})
+    ids = list(args.id or [])
+    mine = bool(getattr(args, "mine", False))
+    if mine and ids:
+        die("give job ids, or --mine (not both)", EX_USAGE)
+    if not mine and not ids:
+        die("give one or more finished job ids, or --mine --older-than DURATION", EX_USAGE)
+    body: dict = {
+        "purge_row": bool(getattr(args, "purge_row", False)),
+        "force": bool(getattr(args, "force", False)),
+        "dry_run": bool(getattr(args, "dry_run", False)),
+    }
+    if mine:
+        body["mine"] = True
+        if getattr(args, "older_than", None) is not None:
+            body["older_than_s"] = args.older_than
+        if getattr(args, "match", None):
+            body["match"] = args.match
+    else:
+        body["ids"] = ids
+    result = api("POST", "/v1/jobs/forget", body)
+    rows = result.get("forgotten") or []
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        if not rows:
+            print("no matching finished jobs")
+        for row in rows:
+            if row.get("error"):
+                print(f"#{row['id']}: error: {row['error']}")
+                continue
+            action = row.get("action") or "?"
+            mb = row.get("bytes_mb")
+            extra = f" ({mb} MB)" if mb is not None else ""
+            label = f" {row['label']}" if row.get("label") else ""
+            print(f"#{row['id']}{label}: {action}{extra}")
+        if result.get("bytes_freed_mb") and not body.get("dry_run"):
+            print(f"freed {result['bytes_freed_mb']} MB")
+        elif body.get("dry_run"):
+            would = sum(r.get("bytes") or 0 for r in rows if not r.get("error"))
+            print(f"dry-run: would free ~{round(would / (1024 * 1024), 3)} MB across {result.get('count', 0)} job(s)")
+    return 0 if all(not r.get("error") for r in rows) else 1
 
 
 def cmd_cancel(args) -> int:

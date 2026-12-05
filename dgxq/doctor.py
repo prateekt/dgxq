@@ -10,7 +10,7 @@ import os
 import time
 from pathlib import Path
 
-from . import guardrails, ollama, orphans, reaper, runtimes, sysinfo, workspace
+from . import disk as disk_mod, guardrails, ollama, orphans, reaper, runtimes, sysinfo, workspace
 
 MIN_FREE_DISK_MB = 1024
 
@@ -193,10 +193,20 @@ def report(store, home, worker=None, janitor=None) -> dict:
         checks.append(_advisory("github_token", True,
                                 "not set; a private https://github.com checkout needs a mode-600 token file"))
 
-    disk = sysinfo.free_disk_mb(Path(home))
-    checks.append(_check("disk", disk is not None and disk >= MIN_FREE_DISK_MB,
-                         "unreadable" if disk is None else f"{disk:.0f} MB free",
-                         free_mb=disk))
+    free_disk = sysinfo.free_disk_mb(Path(home))
+    checks.append(_check("disk", free_disk is not None and free_disk >= MIN_FREE_DISK_MB,
+                         "unreadable" if free_disk is None else f"{free_disk:.0f} MB free",
+                         free_mb=free_disk))
+    disk_usage = disk_mod.usage_report(home, store)
+    jobs_mb = disk_usage["parts_mb"].get("jobs_mb", 0)
+    jobs_cap = disk_usage["caps"].get("jobs_max_mb", 512)
+    checks.append(_advisory(
+        "disk_jobs",
+        jobs_mb < jobs_cap * 0.9,
+        f"jobs/ {jobs_mb} MB (cap {jobs_cap} MB); retention "
+        f"{disk_usage['caps'].get('log_retention_days')}d grace "
+        f"{disk_usage['caps'].get('artifact_grace_h')}h — pull then `dgxq forget`",
+        jobs_mb=jobs_mb, jobs_max_mb=jobs_cap))
 
     resident = {}
     for url in ollama.endpoints():
@@ -234,6 +244,7 @@ def report(store, home, worker=None, janitor=None) -> dict:
         "resident": resident,
         "pins": [{"url": u, "model": m} for u, m in reaper.pins(store)],
         "holds": active_holds,
+        "disk": disk_usage,
         "recommendations": guardrails.recommendations(_host_state(checks)),
         "generated_at": store.clock(),
     }

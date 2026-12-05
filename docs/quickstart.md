@@ -50,11 +50,15 @@ dgxq submit --dry-run -l check --cwd ~/plato -- python3 missing_script.py
 ```bash
 dgxq show 42          # full JSON record
 dgxq logs 42 --tail 50
-dgxq artifacts 42     # files left in $DGXQ_JOB_DIR
+dgxq artifacts 42 --pull ./out   # copy files down while they still exist
+dgxq forget 42        # free Spark disk; slim metrics stay for show/report
 dgxq last             # what happened to my last finished job
+dgxq disk             # how much state is on the Spark
 ```
 
 If it failed, look for `triage` in `show --json`: `{kind, summary, hint}`.
+
+Spark job dirs are ephemeral: pull or return what you need, then `forget` your finished jobs.
 
 ## Common first mistakes
 
@@ -64,5 +68,6 @@ If it failed, look for `triage` in `show --json`: `{kind, summary, hint}`.
 | Quoted a speed number from a normal GPU job | Use `--bench` and check `valid` |
 | Ran `ollama` over SSH | Wrap it in `dgxq run` instead |
 | Forgot `-l` | Always set a label |
+| Left overnight job dirs for the janitor | `dgxq artifacts --pull`, then `dgxq forget --mine --older-than 6h` |
 
 Next: [lifecycle.md](lifecycle.md).

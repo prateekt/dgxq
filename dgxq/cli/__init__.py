@@ -54,6 +54,7 @@ from .inspect import (
     cmd_containers,
     cmd_compare,
     cmd_digest,
+    cmd_disk,
     cmd_doctor,
     cmd_events,
     cmd_fit,
@@ -90,6 +91,7 @@ from .submit import (
     _needs,
     cmd_cancel,
     cmd_extend,
+    cmd_forget,
     cmd_heartbeat,
     cmd_logs,
     cmd_priority,
@@ -282,6 +284,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_cancel)
 
+    p = sub.add_parser("forget", help="delete bulky job dirs/logs for finished jobs (keeps slim metrics by default)")
+    p.add_argument("id", nargs="*", type=int, help="finished job id(s) to forget")
+    p.add_argument("--mine", action="store_true",
+                   help="forget my finished jobs (optionally filter with --older-than / --match)")
+    p.add_argument("--older-than", type=parse_duration, dest="older_than", metavar="DURATION",
+                   help="with --mine: only jobs that finished at least this long ago (e.g. 6h, 2d)")
+    p.add_argument("--match", help="with --mine: only labels/commands containing this text")
+    p.add_argument("--purge-row", action="store_true",
+                   help="also delete the DB row (history gone); default keeps slim metrics for show/report")
+    p.add_argument("--force", action="store_true",
+                   help="forget even if a queued --after waiter still depends on this job")
+    p.add_argument("--dry-run", action="store_true", help="list bytes that would be freed without deleting")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_forget)
+
     p = sub.add_parser("extend", help="ask for more time for a job that is queued or running (default: this job)")
     p.add_argument("id", nargs="?", type=int,
                    help="the job (default: the job this command runs inside, $DGXQ_JOB_ID)")
@@ -384,6 +401,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("doctor", help="check the box: GPU, memory, Ollama residency, queue lanes, pins")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("disk", help="Spark disk usage for dgxq state dirs and largest finished job trees")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_disk)
 
     p = sub.add_parser("events", help="recent daemon events: unloads, alerts, adoption, retention")
     p.add_argument("--limit", type=int, default=30)
