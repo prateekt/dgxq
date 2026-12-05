@@ -7,16 +7,42 @@ description: Required for any work on the DGX Spark (host spark-a75c, GB10 GPU, 
 
 `dgxq` is the shared job queue for the DGX Spark. It is the standard, and the only, way Cursor agents use the DGX. One GPU job runs at a time, so agents do not corrupt each other's speed, memory, or power numbers, and the queue cleans up after every job.
 
+Plain-language guides (for humans): `docs/` in the dgxq repo (`README.md`, `concepts.md`, `quickstart.md`, …). This skill stays the command-complete reference.
+
 ## Hard rules
 
 1. Every command that uses the GPU, loads a model, or measures performance on the Spark is submitted with `dgxq run` or `dgxq submit`. Never run it directly, and never over a bare `ssh`.
 2. Never call `ollama run`, `ollama pull`, `docker run`, `docker compose up`, `nvidia-smi -pl`, or a GPU `python` script on the Spark yourself. Wrap it in `dgxq run`.
 3. A number you will report (power, runtime, RAM, tokens per second) comes from a `--bench` job. Nothing else counts as a benchmark.
-4. Cancel only your own jobs. Do not `dgxq stop-all`, `pause`, `drain`, or `ack-boot` unless the user asked for it.
+4. Cancel only your own jobs. Do not `dgxq stop-all`, `pause`, `drain`, `resume`, or `ack-boot` unless the user asked for it. Do not use `dgxq owner` or `dgxq serve` unless you are operating the daemon.
 5. Do not restart the Docker daemon. Leave unrelated containers running.
 6. If `dgxq` is missing, the daemon is unreachable, or the daemon is older than your flags (exit 78), stop and tell the user. Never fall back to running the work directly, and never switch a `--bench` to `--timed` without the user's say-so.
 7. Never print, paste, or commit credentials (see Credentials).
 8. Never run verification, destructive, or kill tests on the Spark unless the user says it is time, and never while a benchmark is running.
+
+## Picture first
+
+```mermaid
+flowchart LR
+  you[You or agent] -->|dgxq run / submit| q[Queue on Spark]
+  q -->|one GPU job| gpu[GPU]
+  q -->|optional| light[Light lane]
+  q -->|alone| bench[Bench lane]
+  gpu --> clean[Cleanup then artifacts]
+  light --> clean
+  bench --> clean
+```
+
+```mermaid
+flowchart TD
+  start[status --brief] --> submit[submit or run]
+  submit --> wait[wait id id --slice S]
+  wait -->|exit 75| wait
+  wait --> show[show / report / artifacts]
+  show -->|NVML or partial stack| recreate[stacks recreate PROJECT --file COMPOSE]
+  recreate --> submit
+  show -->|abort backlog| cancel[cancel --mine --queued]
+```
 
 ## Quick start
 
@@ -43,7 +69,7 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 
 ## Command reference
 
-Run and watch:
+### Run / watch / fix a job
 
 | Command | What it does |
 |---|---|
@@ -67,7 +93,7 @@ Run and watch:
 | `dgxq containers [--project NAME] [--logs SERVICE] [--tail N] [--json]` | read-only: the Spark's containers (name, state, health, project), or with `--project` and `--logs SERVICE` the recent logs of one compose service. Use this instead of `ssh` with `docker ps` or `docker logs`. Nothing is changed |
 | `dgxq heartbeat <id>` | renew a lease (see Reliability) |
 
-Check the box:
+### Box / tools / stacks
 
 | Command | What it does |
 |---|---|
@@ -99,9 +125,13 @@ Check the box:
 | `dgxq watch [--interval 5] [--once]` | a live status view for a terminal (`--once` prints one frame). Exits on Ctrl-C |
 | `dgxq login [--status] [--stdin] [--remove]` | store this machine's queue token in the macOS Keychain. The token is never printed. `--stdin` reads it from a pipe. `--status` says whether one is stored |
 | `dgxq retry <id> [-e KEY=VALUE]... [--unset-env NAME] [-l LABEL] [--timeout D] [--after ID] [--after-any ID] [--needs-stack FILE] [--bench-cool-below C] [--dry-run] [--json] [--wait]` | resubmit an earlier job. Daemons with `retry-v2` clone every submitted flag and non-secret env vars server-side; secret-named vars (`TOKEN`/`SECRET`/`KEY`/...) still need `-e` or `--unset-env`. The new job records `retry_of` |
+| `dgxq hold --for DURATION --reason TEXT` / `dgxq hold --release` | person takes the box (admin). Do not use unless the user asked |
+| `dgxq pause` / `dgxq resume` / `dgxq drain --wait` / `dgxq stop-all` / `dgxq ack-boot` | operator queue controls. Do not use unless the user asked |
+| `dgxq owner add\|list\|revoke` | admin owner tokens. Do not use unless operating the daemon |
+| `dgxq serve` | systemd entry point for the daemon. Never run this as an agent workflow step |
 | `dgxq --version` | print the client version |
 
-Flags for `run` and `submit`:
+### Flags for `run` and `submit`
 
 | Flag | Meaning |
 |---|---|
@@ -280,7 +310,7 @@ dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml
 
 - Mac: `~/.local/bin/dgxq`, configured for `http://spark-a75c.tailac2de5.ts.net:7878` over the tailnet.
 - Spark (`ssh dgx-spark`): `~/.local/bin/dgxq`, using the loopback address. Use the full path, because `PATH` may not include it over ssh.
-- Source: `~/Desktop/cursor_proj/dgxq` on the Mac, `~/dgxq` on the Spark. Service: `systemctl --user status dgxq` on the Spark. Full documentation: that repo's `README.md`.
+- Source: `~/Desktop/cursor_proj/dgxq` on the Mac, `~/dgxq` on the Spark. Service: `systemctl --user status dgxq` on the Spark. Human docs: that repo's `README.md` and `docs/`. This skill is the agent command reference.
 - The first line of `dgxq status` shows the daemon version. Features need daemon 0.2 or newer, and the client checks this for you (exit 78).
 
 ## Credentials

@@ -1,0 +1,62 @@
+# Operators
+
+**So what:** how to check the box, pause the queue, deploy safely, and handle credentials without leaking them.
+
+## Health
+
+```bash
+dgxq doctor          # exit 1 if the box is not ready
+dgxq why-busy        # who holds the GPU?
+dgxq models          # what is loaded, what is orphaned
+dgxq events          # alerts and notable events
+dgxq digest --since 8h --mine
+```
+
+## Hold and reserve
+
+```bash
+# Person takes the box (stops new starts; running jobs continue)
+dgxq hold --for 2h --reason "demo"
+dgxq hold --release
+
+# Soft booking: others' GPU/bench jobs wait; yours run
+dgxq reserve --for 2h --reason "decoder tuning"
+dgxq reserve --release <id>
+```
+
+Do not `pause`, `drain`, `stop-all`, or `ack-boot` unless a person asked you to.
+
+## Deploy
+
+From a **clean** Mac checkout of this repo:
+
+```bash
+deploy/push.sh --dry-run
+deploy/push.sh --activate --when-idle
+```
+
+`--when-idle` waits until nothing is running, then swaps the tree, restarts the daemon, verifies the new version, and rolls back on failure.
+
+## Credentials (never print these)
+
+| What | Where |
+|------|--------|
+| Queue token | `~/.config/dgxq/token` or Keychain via `dgxq login` |
+| Queue URL | `~/.config/dgxq/url` |
+| Per-machine targets | `dgxq targets` (stores token **path**, not the token) |
+
+Rules:
+
+- Never paste tokens into chat, commits, or docs
+- Never `cat` a credentials file “just to check the format”
+- Prefer `dgxq login --status` to see if a token exists
+
+## Overnight hygiene
+
+```bash
+dgxq cancel --mine --queued --match night   # drop your backlog
+dgxq stacks down plato-privacy              # if you started a stack and are done
+dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml
+```
+
+Next: [architecture.md](architecture.md).
