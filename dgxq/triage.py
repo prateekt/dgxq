@@ -47,12 +47,24 @@ TAIL_RULES = [
 ]
 
 REASON_RULES = [
+    ("staged_path_footgun", re.compile(r"DGXQ_JOB_DIR/staged|\$DGXQ_JOB_DIR/staged|wrong staged", re.I),
+     "the command pointed at $DGXQ_JOB_DIR/staged instead of the staging directory",
+     "use `{staged}/NAME` or `$DGXQ_STAGED` / `$DGXQ_STAGED_DIR`, not `$DGXQ_JOB_DIR/staged`"),
+    ("stack_partial", re.compile(r"stack:.*partly running|only partly running", re.I),
+     "the compose stack was only partly up",
+     "run `dgxq stacks recreate PROJECT --file COMPOSE` or submit with `--stack-recreate` (default refuses partial stacks)"),
+    ("nvml_container", re.compile(r"NVML unavailable|size_vram=0|models on CPU only", re.I),
+     "the stack's Ollama cannot see the GPU (NVML / CPU fallback)",
+     "run `dgxq stacks recreate PROJECT --file COMPOSE` to refresh NVIDIA runtime mounts, then retry"),
+    ("retry_missing_secret_env", re.compile(r"secret environment variables", re.I),
+     "retry needs secret env vars re-supplied",
+     "pass each named variable again with `-e NAME=VALUE`, or drop it with `--unset-env NAME`"),
     ("preflight", re.compile(r"^preflight check: "), "something it needs was not there when it reached the front of the queue",
      "the reason names it; `--dry-run` before queueing reports the same"),
     ("workspace", re.compile(r"^workspace: "), "the checkout could not be made",
      "see the reason for which ref, repository or requirements failed"),
     ("stack", re.compile(r"^stack: "), "the compose stack could not be brought up",
-     "see the reason; `docker compose -f FILE config` on the file shows mistakes in it"),
+     "see the reason; `dgxq stacks recreate PROJECT --file COMPOSE` or `docker compose -f FILE config` on the file shows mistakes"),
     ("refused_memory", re.compile(r"^memory admission|^model .* needs \d+ MB"), "not enough memory to start",
      "`dgxq models` shows what holds memory; `dgxq fit MODEL` says what fits"),
     ("refused_disk", re.compile(r"^disk admission"), "not enough disk space to start", "`dgxq doctor` shows free disk"),
@@ -124,11 +136,41 @@ def classify(job: dict) -> dict | None:
     return None
 
 
-def lines(job: dict) -> list[str]:
-    """Two short lines for a result: why, and what to try."""
-    found = job.get("triage") or classify(job)
+def items(job: dict) -> list[dict]:
+    """Zero or one structured triage object as a list (stable for JSON consumers / agents)."""
+    found = classify(job)
     if not found:
         return []
-    why = found["summary"] + (" (a setup failure: it died within seconds)" if found["fast"] and found["kind"] != "setup"
+    return [{"kind": found["kind"], "summary": found["summary"], "hint": found["hint"]}]
+
+
+def primary(job: dict) -> dict | None:
+    """First triage entry whether the job carries a list (0.9+) or a legacy single object."""
+    found = job.get("triage")
+    if isinstance(found, list):
+        return found[0] if found else None
+    if isinstance(found, dict):
+        return found
+    return classify(job)
+
+
+def attach(job: dict) -> dict:
+    """Return a shallow copy of job with triage attached when the job failed."""
+    out = dict(job)
+    found = items(job)
+    if found:
+        out["triage"] = found
+    return out
+
+
+def lines(job: dict) -> list[str]:
+    """Two short lines for a result: why, and what to try."""
+    found = primary(job)
+    if not found:
+        return []
+    fast = found.get("fast")
+    if fast is None:
+        fast = job.get("tag") == "setup_failure"
+    why = found["summary"] + (" (a setup failure: it died within seconds)" if fast and found["kind"] != "setup"
                               else "")
     return [f"why: {why}", f"try: {found['hint']}"]

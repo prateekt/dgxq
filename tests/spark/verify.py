@@ -108,7 +108,7 @@ def check_timed_light_job():
 
 def check_triage():
     job = finish(submit("triage", ["python3", "-c", "import definitely_not_installed_pkg"], "--no-gpu"))
-    triage = job.get("triage") or {}
+    triage = (job.get("triage") or [{}])[0] if isinstance(job.get("triage"), list) else (job.get("triage") or {})
     record("a failed job is explained", job["state"] == "failed" and triage.get("kind") == "missing_package",
            triage.get("summary", ""))
 

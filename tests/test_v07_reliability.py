@@ -608,7 +608,7 @@ class Track5SecurityDeployTest(unittest.TestCase):
         self.assertFalse(oom_check["ok"])
 
     def test_version_and_capabilities_070(self):
-        self.assertEqual(__version__, "0.8.0")
+        self.assertEqual(__version__, "0.9.0")
         self.assertIn("crash-loop-guard", CAPABILITIES)
 
     def test_activate_stale_lock_recovery_and_live_sha_verification(self):

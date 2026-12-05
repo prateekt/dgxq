@@ -138,6 +138,14 @@ def check(job: dict, store=None) -> list[str]:
                 problems.append(f"the stack env file {stack['env_file']} does not exist")
 
     problems += _bench_stack_problems(job, store=store)
+    stack = job.get("stack")
+    if stack and stack.get("project") and job.get("kind") in ("gpu", "bench") and not stack.get("recreate"):
+        try:
+            from . import stacks as stacks_mod
+            for problem in stacks_mod.ollama_gpu_problems(stack["project"], job.get("ollama_url")):
+                problems.append(problem)
+        except Exception:
+            pass
     return problems
 
 

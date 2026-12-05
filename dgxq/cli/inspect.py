@@ -579,18 +579,46 @@ def cmd_usage(args) -> int:
 
 def cmd_stacks(args) -> int:
     require_capabilities({"stack": "dgxq stacks"})
-    rows = api("GET", "/v1/stacks")["stacks"]
+    action = getattr(args, "action", None) or "list"
+    if action == "list":
+        rows = api("GET", "/v1/stacks")["stacks"]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        if not rows:
+            print("no stacks started by dgxq")
+            return 0
+        for row in rows:
+            who = ", ".join(f"#{h['id']} ({h['state']})" for h in row["holders"]) or "nobody"
+            owned = "started by dgxq" if row.get("started_by_dgxq") else "was already running"
+            print(f"{row['project']}: {owned}, needed by {who}")
+        return 0
+    if not args.project:
+        die(f"dgxq stacks {action} needs a PROJECT name")
+    require_capabilities({"stack-lifecycle": f"dgxq stacks {action}"})
+    if action == "down":
+        body = {"project": args.project, "force": bool(args.force)}
+        if args.file:
+            body["file"] = args.file
+        if args.env_file:
+            body["env_file"] = args.env_file
+        result = api("POST", "/v1/stacks/down", body)
+    else:  # recreate
+        if not args.file:
+            die("dgxq stacks recreate needs --file COMPOSE_PATH on the Spark")
+        require_capabilities({"stack-recreate": "dgxq stacks recreate"})
+        body = {"project": args.project, "file": args.file, "wait": args.wait, "force": bool(args.force)}
+        if args.env_file:
+            body["env_file"] = args.env_file
+        result = api("POST", "/v1/stacks/recreate", body)
     if args.json:
-        print(json.dumps(rows, indent=2))
-        return 0
-    if not rows:
-        print("no stacks started by dgxq")
-        return 0
-    for row in rows:
-        who = ", ".join(f"#{h['id']} ({h['state']})" for h in row["holders"]) or "nobody"
-        owned = "started by dgxq" if row.get("started_by_dgxq") else "was already running"
-        print(f"{row['project']}: {owned}, needed by {who}")
-    return 0
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"{result.get('project')}: {result.get('action')}"
+              + (f" in {result.get('up_s')}s" if result.get("up_s") is not None else ""))
+        if result.get("why"):
+            print(f"  {result['why']}")
+    return 0 if result.get("action") not in ("failed",) else 1
 
 
 def _finished_job(job_id: int) -> dict:

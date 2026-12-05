@@ -46,7 +46,10 @@ def validate(stack: dict, has_checkout: bool) -> dict:
     wait = stack.get("wait", WAIT_DEFAULT_S)
     if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 5 <= wait <= 3600:
         raise ValueError("needs-stack: --stack-wait must be between 5 and 3600 seconds")
-    out = {"file": file, "project": project, "wait": float(wait)}
+    recreate = bool(stack.get("recreate"))
+    allow_partial = bool(stack.get("allow_partial"))
+    out = {"file": file, "project": project, "wait": float(wait),
+           "recreate": recreate, "allow_partial": allow_partial}
     env_file = stack.get("env_file")
     if env_file is not None:
         if not isinstance(env_file, str) or not env_file or "\0" in env_file or "\n" in env_file \
@@ -201,6 +204,55 @@ def _partial_down_services(project: str, file: str, env_file: str | None = None)
     return down
 
 
+def _tear_down_project(home, project: str, compose_file: str | None = None, env_file: str | None = None) -> dict:
+    """Bring the compose project fully down and clear dgxq state. Used by force_down / recreate."""
+    from . import ollama
+    state = read_state(home, project) or {}
+    file = compose_file or state.get("file") or ""
+    env = env_file if env_file is not None else state.get("env_file")
+    err = None
+    if file and Path(file).is_file():
+        rc, _, err = docker.compose_full(project, file, "down", ["--remove-orphans"], timeout=300, env_file=env)
+        if rc == 0:
+            _state_path(home, project).unlink(missing_ok=True)
+            Path(str(_state_path(home, project)) + ".lock").unlink(missing_ok=True)
+            ollama.invalidate_discovery()
+            return {"project": project, "action": "stopped"}
+    rows = docker.project_containers(project)
+    if rows:
+        running = [r["id"] for r in rows if r["running"]]
+        if running:
+            docker.stop(running)
+        if not docker.remove([r["id"] for r in rows]):
+            return {"project": project, "action": "failed",
+                    "why": (err or "container removal failed").strip()[-300:]}
+    _state_path(home, project).unlink(missing_ok=True)
+    Path(str(_state_path(home, project)) + ".lock").unlink(missing_ok=True)
+    ollama.invalidate_discovery()
+    return {"project": project, "action": "stopped"}
+
+
+def force_down(home, store, project: str, *, force: bool = False, compose_file: str | None = None,
+               env_file: str | None = None, exclude_job=None) -> dict:
+    """Tear down a compose project for agents. Refuses while another job holds it unless force=True."""
+    if not isinstance(project, str) or not PROJECT_OK.match(project):
+        raise StackError("project must be a compose project name")
+    with _lock(_state_path(home, project)):
+        holders = store.stack_holders(project, exclude=exclude_job)
+        running_holders = [h for h in holders if h["state"] == "running"]
+        if running_holders and not force:
+            raise StackError(
+                f"stack {project} is held by running job {running_holders[0]['id']}; "
+                "wait for it, or pass --force to tear it down anyway")
+        if holders and not force and not running_holders:
+            # Queued holders: tearing down is fine (they will bring it back up), but warn in the result.
+            pass
+        result = _tear_down_project(home, project, compose_file=compose_file, env_file=env_file)
+        if holders and not force:
+            result["queued_holders"] = [h["id"] for h in holders]
+        return result
+
+
 def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wanted=None) -> dict:
     """Make sure the stack is up and healthy. Returns what was done. Raises StackError."""
     from . import ollama
@@ -225,14 +277,29 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wante
         if not Path(env_file).is_file():
             raise StackError(f"env file not found: {stack['env_file']}")
     digest = hashlib.sha256(file.read_bytes()).hexdigest()
+    recreate = bool(stack.get("recreate"))
+    allow_partial = bool(stack.get("allow_partial"))
     with _lock(_state_path(home, project)):
+        if recreate:
+            holders = store.stack_holders(project, exclude=job_id)
+            running_holders = [h for h in holders if h["state"] == "running"]
+            if running_holders:
+                raise StackError(
+                    f"cannot --stack-recreate {project}: held by running job {running_holders[0]['id']}")
+            _tear_down_project(home, project, compose_file=str(file), env_file=env_file)
         state = read_state(home, project)
         up, any_running, known = _is_up(project, str(file), env_file)
         holders = store.stack_holders(project, exclude=job_id)
-        # A stack with any container running is used as it is, even when some of its containers are
-        # not healthy yet (a leftover init or an exited service). `up -d` over it could fail for
-        # reasons that have nothing to do with this job, for example a checkout with no .env.
-        if up or any_running:
+        partial = bool(any_running and not up)
+        if partial and not allow_partial and not recreate:
+            down = _partial_down_services(project, str(file), env_file)
+            detail = f" ({', '.join(down[:6])})" if down else ""
+            raise StackError(
+                f"stack {project} is only partly running{detail}; refuse reuse so overnight jobs do not "
+                f"inherit a half-up stack. Run `dgxq stacks recreate {project}` or submit with "
+                f"--stack-recreate (or --allow-partial-stack to keep the old warn-only behavior)")
+        # A fully-up stack, or an explicitly allowed partial stack, is used as it is.
+        if up or (any_running and allow_partial):
             if state and any(h["state"] == "running" for h in holders):
                 running_id = [h["id"] for h in holders if h["state"] == "running"][0]
                 if state.get("compose_sha256") != digest:
@@ -245,42 +312,43 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wante
                         f"{running_id}); wait for that job to finish")
             started_now = False
             ours = bool(state and state.get("started_by_dgxq"))
-        else:
-            wait = float(stack.get("wait") or WAIT_DEFAULT_S)
-            deadline = time.monotonic() + wait
-            rc, out, err = docker.compose_full(
-                project, str(file), "up", ["-d", "--wait"], timeout=wait + 60, env_file=env_file,
-                stop_wanted=stop_wanted, on_poll=lambda: _detect_crash_loop(project),
-            )
-            if rc != 0 and ("exited (0)" in (err or out or "") or _has_clean_init_exit(project, str(file), env_file)):
-                ok, why_wait = _wait_after_init_exit(project, str(file), deadline, env_file, stop_wanted=stop_wanted)
-                if ok:
-                    rc = 0
-                elif why_wait:
-                    err = why_wait
-            if rc != 0:
-                detail = (err or out or "no output").strip().splitlines()
-                # Never tear down a stack that was already partly running (or whose state was unreadable).
-                if known and not any_running:
-                    docker.compose_full(project, str(file), "down", ["--remove-orphans"], timeout=300,
-                                        env_file=env_file)
-                    ollama.invalidate_discovery()
-                why = "no response" if rc is None else f"exit {rc}"
-                raise StackError(f"bringing up stack {project} failed ({why}): " + " | ".join(detail[-4:])[-500:])
-            started_now = True
-            ours = known and not any_running  # a partly running or unreadable stack belongs to somebody
-            _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
-                                         "env_file": env_file, "started_by_dgxq": ours, "started_at": time.time(),
-                                         "started_by_job": job_id})
-            ollama.invalidate_discovery()
-        if (up or any_running) and not state:
-            _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
-                                         "env_file": env_file, "started_by_dgxq": False, "started_at": None,
-                                         "started_by_job": None})
-        partial = bool(any_running and not up)
-        partial_down = _partial_down_services(project, str(file), env_file) if partial else []
+            if (up or any_running) and not state:
+                _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
+                                             "env_file": env_file, "started_by_dgxq": False, "started_at": None,
+                                             "started_by_job": None})
+            partial_down = _partial_down_services(project, str(file), env_file) if partial else []
+            return {"project": project, "file": str(file), "started_now": started_now, "owned": ours,
+                    "partial": partial, "partial_down": partial_down, "recreated": recreate,
+                    "up_s": round(time.monotonic() - t0, 2)}
+        # Nothing usable is up: bring it up (also the path after --stack-recreate).
+        wait = float(stack.get("wait") or WAIT_DEFAULT_S)
+        deadline = time.monotonic() + wait
+        rc, out, err = docker.compose_full(
+            project, str(file), "up", ["-d", "--wait"], timeout=wait + 60, env_file=env_file,
+            stop_wanted=stop_wanted, on_poll=lambda: _detect_crash_loop(project),
+        )
+        if rc != 0 and ("exited (0)" in (err or out or "") or _has_clean_init_exit(project, str(file), env_file)):
+            ok, why_wait = _wait_after_init_exit(project, str(file), deadline, env_file, stop_wanted=stop_wanted)
+            if ok:
+                rc = 0
+            elif why_wait:
+                err = why_wait
+        if rc != 0:
+            detail = (err or out or "no output").strip().splitlines()
+            if known and not any_running:
+                docker.compose_full(project, str(file), "down", ["--remove-orphans"], timeout=300,
+                                    env_file=env_file)
+                ollama.invalidate_discovery()
+            why = "no response" if rc is None else f"exit {rc}"
+            raise StackError(f"bringing up stack {project} failed ({why}): " + " | ".join(detail[-4:])[-500:])
+        started_now = True
+        ours = True
+        _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
+                                     "env_file": env_file, "started_by_dgxq": ours, "started_at": time.time(),
+                                     "started_by_job": job_id})
+        ollama.invalidate_discovery()
     return {"project": project, "file": str(file), "started_now": started_now, "owned": ours,
-            "partial": partial, "partial_down": partial_down,
+            "partial": False, "partial_down": [], "recreated": recreate,
             "up_s": round(time.monotonic() - t0, 2)}
 
 
@@ -335,6 +403,44 @@ def sweep_orphans(home, store) -> list[dict]:
         if result["action"] in ("stopped", "failed", "left"):
             out.append(result)
     return out
+
+
+def ollama_gpu_problems(project: str, ollama_url: str | None = None) -> list[str]:
+    """Problems that mean this project's Ollama would silently run on CPU. Empty when healthy or no Ollama."""
+    from . import ollama as ollama_mod
+    problems = []
+    project_ips: set[str] = set()
+    for row in docker.project_containers(project):
+        if not row.get("running"):
+            continue
+        image = (row.get("image") or "").lower()
+        name = (row.get("name") or row.get("service") or "").lower()
+        if "ollama" not in image and "ollama" not in name:
+            continue
+        if row.get("ip"):
+            project_ips.add(row["ip"])
+        ok, tail = docker.exec_in(row["id"], ["nvidia-smi", "-L"])
+        if not ok:
+            detail = (tail or "nvidia-smi failed").strip()[:200]
+            problems.append(
+                f"NVML unavailable in {row.get('name') or row['id'][:12]}: {detail}; "
+                f"recreate with `dgxq stacks recreate {project}` to refresh NVIDIA runtime mounts")
+    urls: list[str] = []
+    if ollama_url:
+        urls.append(ollama_url.rstrip("/"))
+    for url in docker.ollama_urls_from_containers():
+        # Only endpoints whose IP belongs to an ollama container in this project.
+        host = url.split("://", 1)[-1].split(":")[0]
+        if host in project_ips and url not in urls:
+            urls.append(url)
+    for url in urls:
+        fallen = ollama_mod.cpu_fallback(url)
+        if fallen:
+            problems.append(
+                f"Ollama at {url} has models on CPU only ({', '.join(fallen[:4])}, size_vram=0); "
+                f"recreate the stack (`dgxq stacks recreate {project}`) before trusting GPU numbers")
+            break
+    return problems
 
 
 def listing(home, store) -> list[dict]:

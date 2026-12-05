@@ -925,6 +925,93 @@ class Handler(BaseHTTPRequestHandler):
                 return self.submit_job(validate_submission(job))
             if method == "GET" and path == "/v1/stacks":
                 return self.send_json(200, {"stacks": stacks.listing(self.ctx.home or home_dir(), store)})
+            if method == "POST" and path == "/v1/stacks/down":
+                body = self.read_json()
+                project = str(body.get("project") or "")
+                if not stacks.PROJECT_OK.match(project):
+                    raise ValueError("project must be a compose project name")
+                try:
+                    result = stacks.force_down(
+                        self.ctx.home or home_dir(), store, project,
+                        force=bool(body.get("force")),
+                        compose_file=body.get("file"),
+                        env_file=body.get("env_file"),
+                    )
+                except stacks.StackError as exc:
+                    return self.send_json(409, {"error": str(exc)})
+                store.add_event("info", "stack_down", f"stack {project}: {result.get('action')}",
+                                {"project": project, **{k: result[k] for k in result if k != "project"}})
+                return self.send_json(200, result)
+            if method == "POST" and path == "/v1/stacks/recreate":
+                body = self.read_json()
+                project = str(body.get("project") or "")
+                if not stacks.PROJECT_OK.match(project):
+                    raise ValueError("project must be a compose project name")
+                file = body.get("file")
+                if not isinstance(file, str) or not file:
+                    raise ValueError("recreate needs file (compose path on the Spark)")
+                try:
+                    stacks.force_down(
+                        self.ctx.home or home_dir(), store, project,
+                        force=bool(body.get("force")),
+                        compose_file=file,
+                        env_file=body.get("env_file"),
+                    )
+                except stacks.StackError as exc:
+                    return self.send_json(409, {"error": str(exc)})
+                # Bring it back up as a managed stack (no job holder yet).
+                wait = float(body.get("wait") or stacks.WAIT_DEFAULT_S)
+                stack_spec = {"file": file, "project": project, "wait": wait,
+                              "recreate": False, "allow_partial": False}
+                if body.get("env_file"):
+                    stack_spec["env_file"] = body["env_file"]
+                # Use a synthetic job id of 0 so holders exclude nothing meaningful; acquire needs an id.
+                try:
+                    info = stacks.acquire(self.ctx.home or home_dir(), store, 0, stack_spec, None)
+                except stacks.StackError as exc:
+                    return self.send_json(422, {"error": f"stack recreate failed: {exc}"})
+                store.add_event("info", "stack_recreate", f"stack {project} recreated",
+                                {"project": project, "up_s": info.get("up_s")})
+                return self.send_json(200, {"project": project, "action": "recreated", **info})
+            if method == "POST" and path == "/v1/jobs/cancel":
+                # Bulk cancel: {ids: [...]} or {mine_queued: true, match: "label"}
+                name, admin = self.who()
+                body = self.read_json() or {}
+                ids = body.get("ids")
+                results = []
+                if body.get("mine_queued"):
+                    match = (body.get("match") or "").lower()
+                    for job in store.queued():
+                        if not admin and job.get("owner") != name:
+                            continue
+                        if match and match not in (job.get("label") or "").lower() \
+                                and match not in " ".join(job.get("argv") or []).lower():
+                            continue
+                        try:
+                            state = store.request_cancel(job["id"], owner=None if admin else name)
+                        except PermissionError as exc:
+                            results.append({"id": job["id"], "error": str(exc)})
+                            continue
+                        results.append({"id": job["id"], "state": state})
+                    self.ctx.worker.wake.set()
+                    return self.send_json(200, {"cancelled": results})
+                if not isinstance(ids, list) or not ids or not all(
+                        isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids):
+                    raise ValueError("ids must be a non-empty list of job ids (or set mine_queued)")
+                for job_id in ids:
+                    job = store.get(job_id)
+                    if job is None:
+                        results.append({"id": job_id, "error": f"no job {job_id}"})
+                        continue
+                    try:
+                        state = store.request_cancel(job_id, owner=None if admin else name)
+                    except PermissionError as exc:
+                        results.append({"id": job_id, "error": str(exc)})
+                        continue
+                    results.append({"id": job_id, "state": state})
+                    self.ctx.worker.wake_session(job_id)
+                self.ctx.worker.wake.set()
+                return self.send_json(200, {"cancelled": results})
             if method == "GET" and path == "/v1/digest":
                 who_name, who_admin = self.who()
                 text = query.get("since", [""])[0]

@@ -307,7 +307,7 @@ class Store:
                 if job["progress_eta_s"] is not None:
                     job["timeout_at_risk"] = job["progress_eta_s"] > left
         elif job["state"] in ("failed", "lost"):
-            job["triage"] = triage.classify(job)
+            job["triage"] = triage.items(job)
         return job
 
     # -- jobs: writes -------------------------------------------------

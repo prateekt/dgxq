@@ -21,7 +21,8 @@ def stack(project="p", file="compose.yaml", wait=30):
 class ValidateTest(unittest.TestCase):
     def test_a_stack_request_is_checked_whatever_the_client_sent(self):
         self.assertEqual(stacks.validate({"file": "c.yaml", "project": "plato-privacy"}, False),
-                         {"file": "c.yaml", "project": "plato-privacy", "wait": 300.0})
+                         {"file": "c.yaml", "project": "plato-privacy", "wait": 300.0,
+                          "recreate": False, "allow_partial": False})
         for bad in ({"file": "", "project": "p"}, {"file": "-f", "project": "p"}, {"file": "c", "project": "Bad Name"},
                     {"file": "c", "project": "-x"}, {"file": "c", "project": "p", "wait": 1},
                     {"file": "c", "project": "p", "wait": 99999}, {"file": "c", "project": None}):
@@ -110,15 +111,23 @@ class StackJobTest(StackBase):
         self.assertFalse(job["metrics"]["stack"]["owned"])
         self.assertEqual(job["metrics"]["reaper"]["stack"]["action"], "left")
 
-    def test_a_partly_running_stack_is_used_and_never_brought_up_over(self):
-        # One service runs; a leftover init container is not healthy. `up` over it would fail (for example
-        # a checkout with no .env), so the job must use the stack as it is.
+    def test_a_partly_running_stack_is_refused_by_default(self):
+        # One service runs; a leftover init container is not healthy. Overnight jobs must not inherit that.
         self.box.docker_state["containers"][-1]["running"] = True
         self.box.add_container("p-init", image="app:1", running=False, project="p")
         self.box.save_docker()
         job = self.run_job(stack=stack())
+        self.assertEqual((job["state"], job["tag"]), ("failed", "setup_failure"))
+        self.assertIn("only partly running", job["reason"])
+        self.assertEqual(self.calls(), [], "refused before any compose up/down")
+
+    def test_allow_partial_reuses_a_partly_running_stack(self):
+        self.box.docker_state["containers"][-1]["running"] = True
+        self.box.add_container("p-init", image="app:1", running=False, project="p")
+        self.box.save_docker()
+        job = self.run_job(stack={**stack(), "allow_partial": True})
         self.assertEqual(job["state"], "done", job.get("reason"))
-        self.assertEqual(self.calls(), [], "no up and no down over a partly running stack")
+        self.assertEqual(self.calls(), [], "no up and no down over an explicitly allowed partial stack")
         self.assertTrue(job["metrics"]["stack"]["partial"])
         self.assertFalse(job["metrics"]["stack"]["owned"])
 

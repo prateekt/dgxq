@@ -889,6 +889,19 @@ class Worker(threading.Thread):
                 f"job {job_id}: stack {info['project']} is partly running; reusing existing containers{detail}",
                 {"job": job_id, "project": info["project"], "partial_down": down},
             )
+        # Refuse silent CPU fallback inside the stack's Ollama before the job burns GPU-queue time.
+        # --stack-recreate already tore the stack down and brought it up during acquire; if NVML is
+        # still dead after that, fail fast with the recreate hint rather than running on CPU for hours.
+        gpu_problems = stacks.ollama_gpu_problems(info["project"], job.get("ollama_url"))
+        if gpu_problems and (job.get("kind") in ("gpu", "bench") or job.get("model")):
+            reason = "stack: " + "; ".join(gpu_problems)
+            stacks.release(self.home, self.store, info["project"], exclude_job=job_id)
+            self.store.update(job_id, tag="setup_failure")
+            self.store.finish(job_id, "failed", None, reason, reason_tail=reason[-2000:],
+                              ended_at=self.store.clock())
+            self.store.add_event("warn", "stack_nvml", f"job {job_id}: {reason}"[:300], {"job": job_id})
+            log(f"job {job_id} {reason}")
+            return None
         if self.store.is_cancel_requested(job_id):
             stacks.release(self.home, self.store, info["project"], exclude_job=job_id)
             self.store.finish(job_id, "cancelled", None, self.store.cancel_reason(job_id),

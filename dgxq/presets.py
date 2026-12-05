@@ -11,8 +11,10 @@ PRESETS = {
         "needs_stack": "docker-compose.privacy.yaml",
         "stack_project": "plato-privacy",
         "stack_wait": 900.0,
-        "summary": "the Akube privacy stack: docker-compose.privacy.yaml as project plato-privacy, up and healthy "
-                   "before the job, taken down after if dgxq started it, container logs saved",
+        "summary": "the Akube privacy stack: docker-compose.privacy.yaml as project plato-privacy, wait up to 900s "
+                   "for healthy, taken down after if dgxq started it, container logs saved. A partial stack is "
+                   "refused by default; recover with `dgxq stacks recreate plato-privacy` or submit with "
+                   "`--stack-recreate` (NVML/CPU-fallback refusal means the same recreate path)",
     },
 }
 

@@ -212,8 +212,8 @@ class TriageEndToEndTest(QueueBase):
         self.start()
         job = self.done(self.submit([sys.executable, "-c", "import definitely_not_installed_pkg"]))
         self.assertEqual(job["state"], "failed")
-        self.assertEqual(job["triage"]["kind"], "missing_package")
-        self.assertIn("definitely_not_installed_pkg", job["triage"]["summary"])
+        self.assertEqual(job["triage"][0]["kind"], "missing_package")
+        self.assertIn("definitely_not_installed_pkg", job["triage"][0]["summary"])
 
     def test_a_successful_job_has_no_triage(self):
         self.start()

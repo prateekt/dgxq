@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0
+
+Agent Stack Lifecycle and Overnight Batch Ergonomics
+
+Added
+
+- **`dgxq stacks down PROJECT [--force]`** and **`dgxq stacks recreate PROJECT --file COMPOSE`**: first-class teardown/recreate for agents (clears `~/.local/state/dgxq/stacks/` the same way release does). Refuses while a running holder exists unless `--force`.
+- **`--stack-recreate`** on submit: tear down the named project before acquire, then `up -d --wait`.
+- **Partial-stack refusal (default):** `--needs-stack` jobs refuse a partly-up stack (`any_running and not up`) unless **`--allow-partial-stack`** (keeps the old warn-only path).
+- **NVML / CPU-fallback gate:** after stack acquire (and in preflight when the stack is already up), GPU/bench/`--model` jobs fail fast as `setup_failure` when the project's Ollama fails `nvidia-smi -L` or `/api/ps` shows `size_vram=0`.
+- **Bulk cancel:** `dgxq cancel ID [ID ...]`, `dgxq cancel --mine --queued [--match LABEL]`, and `POST /v1/jobs/cancel`.
+- **Triage rules** `stack_partial`, `nvml_container`, `retry_missing_secret_env`, `staged_path_footgun`; failed jobs expose `triage: [{kind, summary, hint}]` on show/last/wait summaries.
+- Capabilities: `stack-lifecycle`, `stack-recreate`, `bulk-cancel`.
+
 ## 0.8.0
 
 Reliability and Efficiency (spark-a75c overnight hardening)

@@ -66,6 +66,10 @@ def _needs(args, kind: str) -> dict:
         needs["checkout"] = "--checkout"
     if args.needs_stack:
         needs["stack"] = "--needs-stack"
+    if getattr(args, "stack_recreate", False):
+        needs["stack-recreate"] = "--stack-recreate"
+    if getattr(args, "allow_partial_stack", False):
+        needs["stack-lifecycle"] = "--allow-partial-stack"
     if getattr(args, "collect", None):
         needs["collect"] = "--collect"
     if args.check or args.dry_run:
@@ -534,12 +538,48 @@ def cmd_logs(args) -> int:
 
 
 def cmd_cancel(args) -> int:
-    result = api("POST", f"/v1/jobs/{args.id}/cancel")
+    ids = list(args.id or [])
+    if getattr(args, "mine", False) or getattr(args, "queued", False):
+        if not args.mine or not args.queued:
+            die("--mine and --queued go together (cancel my queued backlog)", EX_USAGE)
+        require_capabilities({"bulk-cancel": "dgxq cancel --mine --queued"})
+        body = {"mine_queued": True}
+        if getattr(args, "match", None):
+            body["match"] = args.match
+        result = api("POST", "/v1/jobs/cancel", body)
+        rows = result.get("cancelled") or []
+        if args.json:
+            print(json.dumps(result))
+        else:
+            if not rows:
+                print("no matching queued jobs")
+            for row in rows:
+                if row.get("error"):
+                    print(f"#{row['id']}: error: {row['error']}")
+                else:
+                    print(f"#{row['id']}: {row['state']}")
+        return 0 if all(not r.get("error") for r in rows) else 1
+    if not ids:
+        die("give one or more job ids, or --mine --queued", EX_USAGE)
+    if len(ids) == 1:
+        result = api("POST", f"/v1/jobs/{ids[0]}/cancel")
+        if args.json:
+            print(json.dumps(result))
+        else:
+            print(f"#{result['id']}: {result['state']}")
+        return 0
+    require_capabilities({"bulk-cancel": "dgxq cancel ID [ID ...]"})
+    result = api("POST", "/v1/jobs/cancel", {"ids": ids})
+    rows = result.get("cancelled") or []
     if args.json:
         print(json.dumps(result))
     else:
-        print(f"#{result['id']}: {result['state']}")
-    return 0
+        for row in rows:
+            if row.get("error"):
+                print(f"#{row['id']}: error: {row['error']}")
+            else:
+                print(f"#{row['id']}: {row['state']}")
+    return 0 if all(not r.get("error") for r in rows) else 1
 
 
 def _job_id_or_current(args) -> int:

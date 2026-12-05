@@ -49,16 +49,17 @@ Run and watch:
 |---|---|
 | `dgxq run [flags] -- <cmd>` | queue, stream output, exit with the job's code |
 | `dgxq submit [flags] -- <cmd>` | queue and print the id (same flags as `run`; add `--json` for the record) |
-| `dgxq wait <id> [-q] [--slice S]` | stream a queued job's output and exit with its code. With `--slice S` it waits at most S seconds and exits 75 if the job is still running: run it again to keep waiting, so no single shell call runs for hours |
-| `dgxq logs <id> [-f]` | print a job's output, `-f` to follow |
-| `dgxq show <id> [--json]` | full record as JSON: state, reason, metrics, power, bench verdict (job `env` values are redacted to `env_names`) |
+| `dgxq wait <id> [id ...] [-q] [--slice S]` | wait for one or more jobs; stream output for a single id, summarize each as it finishes for many. With `--slice S` it waits at most S seconds and exits 75 if any job is still running: run it again to keep waiting |
+| `dgxq logs <id> [-f] [--tail N]` | print a job's output; `-n`/`--tail N` shows only the last N lines; `-f` to follow |
+| `dgxq show <id> [--json]` | full record as JSON: state, reason, metrics, power, bench verdict, and on failure `triage: [{kind, summary, hint}]` (job `env` values are redacted to `env_names`) |
 | `dgxq artifacts <id> [--cat PATH] [--out FILE] [--pull LOCAL_DIR] [--json]` | list files the job left in `$DGXQ_JOB_DIR` (including captured `containers/*.log` and `collected/`), read one with `--cat PATH`, or `--pull LOCAL_DIR` to copy all of them down, binary-safe (xlsx, images). Use `--pull` instead of `scp` for anything that is not text |
 | `dgxq session start [flags] [--idle 3m] [--ttl 20m] [--wait]` | queue a multi-step workflow session on the GPU lane (keeps `--needs-stack` and containers alive across turns; auto-closes on idle or TTL). Use this instead of detached `sleep` jobs |
 | `dgxq session start --hold --reason TEXT [--ttl 4h] [--timed] [--wait]` | a HELD session: no GPU, no idle close, stays until you run `session end` (or the `--ttl`, default 4 h, at most 12 h). The queue keeps running around it, and every step is timed |
 | `dgxq session exec <id> [--cwd DIR] [--timeout S] [--shell] -- <cmd>` | run one command inside your open session and stream its output (a failed step leaves the session open for debugging) |
 | `dgxq session end <id> [--no-wait]` | close your session, save container logs/collected files, and tear down its stack immediately |
 | `dgxq session list [-n N] [--json]` / `dgxq session show <id> [--json]` | inspect open or recent sessions and their steps |
-| `dgxq cancel <id>` | cancel your queued or running job |
+| `dgxq cancel <id> [id ...]` | cancel one or more queued or running jobs |
+| `dgxq cancel --mine --queued [--match LABEL]` | cancel your queued backlog (optional label/command substring match); does not touch running jobs |
 | `dgxq extend [<id>] --by DURATION \| --to DURATION [--max-wait DURATION] [--reason TEXT] [--json]` | ask for more time for a queued or running job. `--by 2h` adds, `--to 10h` sets the total (safe to repeat). Without an id it uses `$DGXQ_JOB_ID`, so a job can ask for its own time. A running job's limit can only grow; the worker reads it within a second |
 | `dgxq priority <id> <N> \| --by N [--reason TEXT] [--json]` | change the priority of a job that is still queued. `--by 2` moves it up from where it is. Prints the new queue position |
 | `dgxq list [--state S] [--match TEXT] [-n N] [--json]` | recent and current jobs |
@@ -90,7 +91,9 @@ Check the box:
 | `dgxq usage [--since 7d] [--by project\|owner\|label\|kind\|model] [--rate PRICE] [--json] [--csv]` | GPU-hours, energy and energy above idle by project, owner and so on. It states how much of the GPU time had power measured (only `--timed` and `--bench` jobs do), so say that coverage when you quote an energy figure |
 | `dgxq progress PERCENT [-m TEXT]`, `dgxq progress --done N --total M` | inside a job: report how far along it is. `dgxq status` shows it and the queue uses it for the ETA. Outside a job it does nothing, so a script can call it unconditionally. Without the client, write `{"percent": 42, "message": "decoding"}` to `$DGXQ_PROGRESS` |
 | `dgxq reserve --for 2h [--in 30m] --reason TEXT`, `dgxq reserve`, `dgxq reserve --release ID` | book the GPU for a window: other owners' gpu and bench jobs wait, yours run, light jobs are unaffected, and a running job is never stopped. A job whose history says it cannot finish before a window opens waits for it. `dgxq free` then exits 24. Owners get at most 12 h and 3 windows. Release it when you are done |
-| `dgxq stacks [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
+| `dgxq stacks [list] [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
+| `dgxq stacks down PROJECT [--force] [--file COMPOSE]` | tear down a compose project and clear dgxq stack state. Refuses while a running job holds it unless `--force` |
+| `dgxq stacks recreate PROJECT --file COMPOSE [--wait S] [--force]` | `down` then `up -d --wait` for a broken/partial stack (refresh NVIDIA mounts after NVML failure) |
 | `dgxq pins` / `pin <model>` / `unpin <model>` | list pinned models (`pin`/`unpin` require the admin token) |
 | `dgxq why-busy [--json]` | names who holds the GPU: the process, the container (with its compose project) or directory it runs in, its parent, and how long it has run. Exit 0 none, 21 foreign use, 23 unreadable. Read it when a bench says `box not quiet`. It never signals anything |
 | `dgxq watch [--interval 5] [--once]` | a live status view for a terminal (`--once` prints one frame). Exits on Ctrl-C |
@@ -135,13 +138,15 @@ Flags for `run` and `submit`:
 | `--allow-dirty` | with `--checkout-local`: run even with uncommitted changes. A bench is then marked invalid (`dirty_checkout`). Without it, a bench with uncommitted changes is refused before it queues |
 | `--stack-env-file PATH` | with `--needs-stack`: the env file docker compose reads for the stack's `${VARS}` (what a checkout's `.env` would give). With `--checkout` the path is inside the checkout |
 | `--bench-fail-fast` | bench only: fail at once if the box is not quiet, rather than waiting for it. Without `--bench-wait`, a bench already fails at once when nothing dgxq runs or holds could free the box (an unmanaged stack or process is the cause); say `--bench-wait S` to wait for it instead |
-| `--needs-stack COMPOSE_FILE`, `--stack-project NAME`, `--stack-wait S` | the job needs this compose stack up. dgxq runs `docker compose up -d --wait` first (waiting up to S seconds, default 300), runs your job, saves container logs (`containers/*.log`) into `$DGXQ_JOB_DIR`, and takes the stack down afterward only if dgxq started it and no other queued or running job needs it. A stack that was already running is used and never stopped. With `--checkout` the file is a path inside it. A bench is not made noisy by its own stack. A stack that will not start fails the job at once with `tag: setup_failure`. Do not run `docker compose up` yourself for a job; `dgxq stacks` lists what dgxq started and who needs it |
+| `--needs-stack COMPOSE_FILE`, `--stack-project NAME`, `--stack-wait S` | the job needs this compose stack up. dgxq runs `docker compose up -d --wait` first (waiting up to S seconds, default 300), runs your job, saves container logs (`containers/*.log`) into `$DGXQ_JOB_DIR`, and takes the stack down afterward only if dgxq started it and no other queued or running job needs it. A fully-up stack that was already running is used and never stopped. A **partly-up** stack is **refused** by default (`setup_failure`) so overnight jobs do not inherit a half-up `rerank`/`ollama`. With `--checkout` the file is a path inside it. A bench is not made noisy by its own stack. Do not run `docker compose up` yourself for a job |
+| `--stack-recreate` | with `--needs-stack`: tear the project down first, then bring it up fresh (clears partial stacks and refreshes NVIDIA runtime mounts). Prefer this over hand-rolled `compose down` light jobs |
+| `--allow-partial-stack` | with `--needs-stack`: keep the old warn-only reuse of a partly-up stack. Do not use for overnight benches |
+| `--preset privacy` | fills `--needs-stack docker-compose.privacy.yaml`, `--stack-project plato-privacy`, `--stack-wait 900`. Recovery path for NVML/partial: `dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml` or submit with `--stack-recreate` |
 | `--collect CONTAINER:PATH` | copy this file out of a container or compose service into `$DGXQ_JOB_DIR/collected/` before teardown (repeatable). Read it afterwards with `dgxq artifacts <id> --cat PATH` |
 | `--resumable`, `--max-attempts N` | requeue at the front if lost to a daemon restart or host reset (default 3 attempts) |
 | `--no-check` | skip the preflight. By default a submit checks that the program exists, a shell script parses, a Python script parses and its top-level imports can be found, the `--cwd` exists on the Spark, and a laptop-only path (`/Users/...`) is not used. A job that fails the check is never queued: exit 2, or a 422 with the problems. `--check` is still accepted and is the default. Use `--no-check` only when you know the check is wrong |
 | `--no-crash-loop-guard` | disable the container crash-loop watchdog for this job. By default, if a container created or restarted during a job hits 3 restarts dgxq raises a `container_crash_loop` alert, and at 8 restarts (`DGXQ_CRASH_LOOP_RESTARTS`) it auto-fails the job and tears down the crash-looping container |
 | `--no-notify` | do not send the webhook even when the default would (benches, long jobs) |
-| `--preset privacy` | fills `--needs-stack docker-compose.privacy.yaml`, `--stack-project plato-privacy` and `--stack-wait 900` for the privacy stack, unless you pass those flags yourself |
 | `--json` | print the job record as JSON |
 | `--wait` | on `submit`, stream and exit like `run` |
 
@@ -168,7 +173,7 @@ Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a
 
 - Exit code of `run`, `wait`: 0 done. A failed job returns the job's own exit code (or 1). 124 timed out, 125 lost (host reset, or a `--bench` run that a daemon restart interrupted; other jobs survive a daemon restart), 130 cancelled.
 - Client codes: 2 usage, 66 no such job, 69 daemon unreachable, 70 daemon error, 75 rate limited or over quota, 77 token missing or not allowed, 78 daemon older than this client.
-- A failed job prints `why:` and `try:` lines when the log makes the cause plain (a missing package, a missing file, out of memory, a port in use, a full disk, a service that is down, a setup that died within seconds). It is in `show --json` as `triage`, and in `dgxq digest` and `dgxq last`. Fix that cause. Do not just resubmit.
+- A failed job prints `why:` and `try:` lines when the log makes the cause plain (a missing package, a missing file, out of memory, a port in use, a full disk, a service that is down, a partial stack, NVML/CPU fallback, a setup that died within seconds). It is in `show --json` / `last --json` as `triage: [{kind, summary, hint}]`, and in `dgxq digest`. Fix that cause. Do not just resubmit.
 - `dgxq show <id>`: read `state`, `reason`, and `metrics`. For a bench, read `valid` and the reasons before reporting. Power fields: `avg_power_w`, `max_power_w`, `avg_busy_power_w`.
 - Report, with every local benchmark: tokens per second, busy watts, and tokens per second per watt. Keep queue wait separate from run time. For a 122B model, record stack up unloaded, model resident idle, and the decode.
 - For a benchmark, pass `--require-input` for every dataset and `--expect-count` for the size of the full set. Never report a subset as the result.
@@ -254,7 +259,22 @@ dgxq session end <id>                        # release it; then read dgxq report
 | `box not quiet`, with no queued or running job and no hold to free it | an unmanaged stack or process holds the box. Find it with `dgxq why-busy`; wait for it with `--bench-wait S` if it will end |
 | `exit 75` from `dgxq wait --slice` | the job is still running. Not a failure: run the same wait again |
 | `THERMAL` hold or `[THERMALLY PAUSED]` in `dgxq status` | run `dgxq doctor` to see separate `gpu=` (high 85 C) vs `acpi=` (high 98 C) readings and `mode`. Default `DGXQ_THERMAL_MODE=gate` holds new GPU/bench starts only and never pauses running or `--no-gpu` jobs; opt-in `pause` auto-releases if pausing fails to cool the tripped sensor |
-| `dgxq doctor` flags container Ollama `vram` (`size_vram=0`) or NVML failure | an Ollama container lost GPU access and is running models on CPU (heating `acpi` while the GPU stays cool). Let active jobs finish, then recreate that Ollama container |
+| `dgxq doctor` flags container Ollama `vram` (`size_vram=0`) or NVML failure | an Ollama container lost GPU access and is running models on CPU. Jobs with `--needs-stack` fail fast as `setup_failure` with triage `nvml_container`. Recreate: `dgxq stacks recreate PROJECT --file COMPOSE` (or submit with `--stack-recreate`). Do not invent a light `compose down` job |
+| `setup_failure` / triage `stack_partial` | a partly-up compose stack was refused. Recreate it, or pass `--stack-recreate` on the next submit. `--allow-partial-stack` is the escape hatch only |
+
+## Overnight batch recipe
+
+```bash
+# submit a chain (soft order: later jobs start after earlier ones finish any way)
+id1=$(dgxq submit --bench -l night-a --preset privacy --cwd ~/plato --after-any ... -- python3 ...)
+id2=$(dgxq submit --bench -l night-b --preset privacy --cwd ~/plato --after-any $id1 -- python3 ...)
+dgxq wait $id1 $id2 --slice 600          # poll in slices; exit 75 means still running
+dgxq logs $id1 --tail 80                 # last lines without streaming the whole log
+dgxq cancel --mine --queued --match night  # abort the rest of your backlog
+# when doctor / triage says NVML or partial stack:
+dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml
+# or on the next submit: ... --preset privacy --stack-recreate ...
+```
 
 ## Where dgxq is
 

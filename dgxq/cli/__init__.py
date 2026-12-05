@@ -166,6 +166,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--stack-project", metavar="NAME", help="the compose project name for --needs-stack")
         p.add_argument("--stack-wait", type=float, default=None, metavar="S",
                        help="seconds to wait for the stack to be healthy (default 300; a preset may set it)")
+        p.add_argument("--stack-recreate", action="store_true", default=False,
+                       help="tear the compose project down and bring it up fresh before the job "
+                            "(clears partial/broken stacks and refreshes NVIDIA mounts)")
+        p.add_argument("--allow-partial-stack", action="store_true", default=False,
+                       help="allow reusing a partly-up stack (default: refuse so overnight jobs do not inherit "
+                            "exited services)")
         p.add_argument("--preset", choices=sorted(presets.PRESETS), metavar="NAME",
                        help="fill the stack options for a known job kind: " + "; ".join(
                            f"{name}: {spec['summary']}" for name, spec in sorted(presets.PRESETS.items())))
@@ -268,8 +274,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="output JSON (default)")
     p.set_defaults(func=cmd_show)
 
-    p = sub.add_parser("cancel", help="cancel a queued or running job")
-    p.add_argument("id", type=int)
+    p = sub.add_parser("cancel", help="cancel queued or running job(s)")
+    p.add_argument("id", nargs="*", type=int, help="job id(s) to cancel")
+    p.add_argument("--mine", action="store_true", help="with --queued: cancel my queued jobs")
+    p.add_argument("--queued", action="store_true", help="with --mine: cancel queued jobs (not running)")
+    p.add_argument("--match", help="with --mine --queued: only labels/commands containing this text")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_cancel)
 
@@ -462,7 +471,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_reserve)
 
-    p = sub.add_parser("stacks", help="compose stacks dgxq brought up for jobs, and who still needs them")
+    p = sub.add_parser("stacks", help="compose stacks: list, tear down, or recreate")
+    p.add_argument("action", nargs="?", choices=("list", "down", "recreate"), default="list",
+                   help="list (default), down PROJECT, or recreate PROJECT")
+    p.add_argument("project", nargs="?", help="compose project name for down/recreate")
+    p.add_argument("--file", help="compose file on the Spark (required for recreate; optional for down)")
+    p.add_argument("--env-file", dest="env_file", help="compose --env-file")
+    p.add_argument("--wait", type=float, default=300.0, help="recreate: seconds to wait for healthy (default 300)")
+    p.add_argument("--force", action="store_true", help="tear down even if a running job holds the stack")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_stacks)
 

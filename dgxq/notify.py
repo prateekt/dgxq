@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import time
 
-from . import common
+from . import common, triage
 from .store import TERMINAL, run_seconds
 
 # Events that describe routine traffic, not something to look at. The digest counts them; `dgxq events` hides them
@@ -112,7 +112,7 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
             failures.append({"id": job["id"], "label": job.get("label"), "owner": job["owner"], "state": state,
                              "exit_code": job.get("exit_code"), "reason": job.get("reason"),
                              "last_line": _last_line(job.get("reason_tail")),
-                             "why": (job.get("triage") or {}).get("summary")})
+                             "why": (triage.primary(job) or {}).get("summary")})
         metrics = job.get("metrics") or {}
         bench = metrics.get("bench")
         if bench:

@@ -363,5 +363,6 @@ class ReaperDoctorWorkerPolishTest(unittest.TestCase):
 
 class CapabilitiesAdvertisedTest(unittest.TestCase):
     def test_new_capabilities_present(self):
-        for name in ("bench-cool", "after-any", "retry-v2"):
+        for name in ("bench-cool", "after-any", "retry-v2",
+                     "stack-lifecycle", "stack-recreate", "bulk-cancel"):
             self.assertIn(name, CAPABILITIES)
