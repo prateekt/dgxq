@@ -51,16 +51,29 @@ class Phase1CorrectnessTest(QueueBase):
         expected = (Path(self.box.proc) / "sys/kernel/random/boot_id").read_text().strip()
         self.assertEqual(bid, expected)
 
-    def test_gpu_throttled_ignores_gpu_idle_and_catches_real_throttle(self):
+    def test_gpu_throttled_ignores_gpu_idle_and_sw_power_cap_and_catches_real_throttle(self):
         self.box.smi_state["throttle"] = "0x0000000000000001"  # GpuIdle
         self.box.save_smi()
         self.assertIs(sysinfo.gpu_throttled(), False)
-        self.box.smi_state["throttle"] = "0x0000000000000004"  # SwPowerCap
+        self.box.smi_state["throttle"] = "0x0000000000000004"  # SwPowerCap (normal TDP boost / GB10 idle pulse)
+        self.box.save_smi()
+        self.assertIs(sysinfo.gpu_throttled(), False)
+        self.box.smi_state["throttle"] = "0x0000000000000008"  # HwSlowdown
         self.box.save_smi()
         self.assertIs(sysinfo.gpu_throttled(), True)
         self.box.smi_state["throttle"] = "0x0000000000000020"  # SwThermalSlowdown
         self.box.save_smi()
         self.assertIs(sysinfo.gpu_throttled(), True)
+        self.box.smi_state["throttle"] = "0x0000000000000040"  # HwThermalSlowdown
+        self.box.save_smi()
+        self.assertIs(sysinfo.gpu_throttled(), True)
+        self.box.smi_state["throttle"] = "0x0000000000000080"  # HwPowerBrake
+        self.box.save_smi()
+        self.assertIs(sysinfo.gpu_throttled(), True)
+
+    def test_common_proc_start_matches_worker_proc_start(self):
+        from dgxq import common, worker
+        self.assertEqual(common.proc_start(os.getpid()), worker.proc_start(os.getpid()))
 
     def test_gpu_temp_skips_na_lines(self):
         with mock.patch.object(sysinfo, "_smi", return_value=(0, "[N/A]\n57\n")):

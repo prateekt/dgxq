@@ -31,6 +31,8 @@ from . import common, docker, ollama, runtimes, stacks, sysinfo
 MAX_LOAD_PER_CPU = 0.5
 BUSY_UTIL = 50
 INVALID_SWAP_GROWTH_MB = 512
+INVALID_SWAP_GROWTH_HARD_MB = 2048
+SWAP_PRESSURE_MEM_AVAIL_MB = 8192
 
 _env_float = common.env_float
 pgrp_of = common.pgrp_of
@@ -238,6 +240,8 @@ class Recorder(threading.Thread):
             "load_per_cpu": sysinfo.load_per_cpu(),
             "foreign_apps": foreign,
         }
+        if tel.get("throttle_mask") is not None:
+            sample["throttle_mask"] = tel["throttle_mask"]
         with self._lock:
             if self._file.closed:
                 return sample
@@ -264,12 +268,20 @@ class Recorder(threading.Thread):
             self._flag(("foreign", app["pid"]), "foreign_gpu_process",
                        f"foreign GPU process {app['name']} (pid {app['pid']}) during {self.phase}")
         if sample.get("throttled"):
-            self._flag(("throttle", self.phase), "gpu_throttled", f"GPU throttled during {self.phase}")
-        if (self.baseline_swap is not None and sample.get("swap_mb") is not None
-                and sample["swap_mb"] - self.baseline_swap > _env_float("DGXQ_BENCH_SWAP_GROWTH_MB",
-                                                                        INVALID_SWAP_GROWTH_MB)):
-            self._flag(("swap", self.phase), "swap_growth",
-                       f"swap grew {sample['swap_mb'] - self.baseline_swap:.0f} MB during {self.phase}")
+            mask_note = f" (mask {sample['throttle_mask']})" if sample.get("throttle_mask") else ""
+            self._flag(("throttle", self.phase), "gpu_throttled", f"GPU throttled during {self.phase}{mask_note}")
+        if (self.phase != "postflight"
+                and self.baseline_swap is not None
+                and sample.get("swap_mb") is not None):
+            delta = sample["swap_mb"] - self.baseline_swap
+            soft_limit = _env_float("DGXQ_BENCH_SWAP_GROWTH_MB", INVALID_SWAP_GROWTH_MB)
+            hard_limit = _env_float("DGXQ_BENCH_SWAP_HARD_MB", max(INVALID_SWAP_GROWTH_HARD_MB, soft_limit))
+            mem_pressure_mb = _env_float("DGXQ_BENCH_SWAP_MEM_AVAIL_MB", SWAP_PRESSURE_MEM_AVAIL_MB)
+            mem_avail = sample.get("mem_avail_mb")
+            under_pressure = mem_avail is None or mem_avail < mem_pressure_mb
+            if delta > hard_limit or (delta > soft_limit and under_pressure):
+                self._flag(("swap", self.phase), "swap_growth",
+                           f"swap grew {delta:.0f} MB during {self.phase}")
 
     def _flag(self, key, kind, detail) -> None:
         if key in self._flagged:

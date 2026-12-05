@@ -400,7 +400,6 @@ esac
                "model": None, "ollama_url": None, "require_inputs": [], "expect_count": None}
         bdir = self.tmp / "b"
         bdir.mkdir()
-        run = bench.BenchRun(db, job, bdir, lambda: False)
         with mock.patch.dict(os.environ, {"DGXQ_BENCH_BASELINE_S": "0"}), \
              mock.patch("dgxq.bench.ollama.endpoints", return_value=[]), \
              mock.patch("dgxq.bench.other_stacks", return_value=[]), \
@@ -410,9 +409,10 @@ esac
              mock.patch("dgxq.bench.sysinfo.gpu_telemetry", return_value={
                  "power_w": 25.0, "util": 0.0, "temp_c": 40.0, "throttled": False,
              }), \
-             mock.patch.object(run, "run_baselines", return_value=True), \
              mock.patch("dgxq.bench.time.sleep") as mock_sleep:
-            ok, reason = run.preflight()
+            run = bench.BenchRun(db, job, bdir, lambda: False)
+            with mock.patch.object(run, "run_baselines", return_value=True):
+                ok, reason = run.preflight()
             self.addCleanup(run.close)
         self.assertTrue(ok, reason)
         mock_sleep.assert_not_called()

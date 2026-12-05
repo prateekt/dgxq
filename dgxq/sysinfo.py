@@ -123,13 +123,16 @@ def gpu_power_util():
     return power, util
 
 
-# NVML active throttle bits that indicate real performance throttling:
-# 0x04 SwPowerCap | 0x08 HwSlowdown | 0x20 SwThermal | 0x40 HwThermal | 0x80 HwPowerBrake.
-# Excludes 0x01 GpuIdle, 0x02 ApplicationsClocksSetting, 0x10 SyncBoost, 0x100 DisplayClockSetting.
-THROTTLE_MASK = 0x04 | 0x08 | 0x20 | 0x40 | 0x80
+# NVML active throttle bits that indicate real abnormal throttling:
+# 0x08 HwSlowdown | 0x20 SwThermal | 0x40 HwThermal | 0x80 HwPowerBrake.
+# Excludes 0x01 GpuIdle, 0x02 ApplicationsClocksSetting, 0x04 SwPowerCap
+# (normal factory TDP boost cap on GB10, which also pulses intermittently at idle 4.5 W / 42 C),
+# 0x10 SyncBoost, 0x100 DisplayClockSetting.
+THROTTLE_MASK = 0x08 | 0x20 | 0x40 | 0x80
 
 
-def _parse_throttle_mask(text: str) -> bool | None:
+def _raw_throttle_mask(text: str) -> int | None:
+    combined = 0
     seen = False
     for line in (text or "").splitlines():
         token = line.strip()
@@ -140,9 +143,15 @@ def _parse_throttle_mask(text: str) -> bool | None:
         except ValueError:
             continue
         seen = True
-        if mask & THROTTLE_MASK:
-            return True
-    return False if seen else None
+        combined |= mask
+    return combined if seen else None
+
+
+def _parse_throttle_mask(text: str) -> bool | None:
+    mask = _raw_throttle_mask(text)
+    if mask is None:
+        return None
+    return bool(mask & THROTTLE_MASK)
 
 
 def gpu_temp_c() -> float | None:
@@ -217,13 +226,17 @@ def gpu_telemetry() -> dict:
             pass
         if len(parts) >= 4:
             throttle_lines.append(parts[3])
-    throttled = _parse_throttle_mask("\n".join(throttle_lines)) if throttle_lines else None
+    raw_mask = _raw_throttle_mask("\n".join(throttle_lines)) if throttle_lines else None
+    throttled = None if raw_mask is None else bool(raw_mask & THROTTLE_MASK)
     if throttled is None and field == "clocks_throttle_reasons.active":
         # Only query the alternate field once rather than re-querying clocks_throttle_reasons.active.
         throttled = gpu_throttled(fields=("clocks_event_reasons.active",))
         if throttled is not None:
             _THROTTLE_CACHE[exe] = "clocks_event_reasons.active"
-    return {"power_w": power, "util": util, "temp_c": temp, "throttled": throttled}
+    out_tel = {"power_w": power, "util": util, "temp_c": temp, "throttled": throttled}
+    if raw_mask is not None:
+        out_tel["throttle_mask"] = hex(raw_mask)
+    return out_tel
 
 
 def compute_apps():

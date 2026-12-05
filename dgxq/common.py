@@ -99,6 +99,12 @@ def proc_stat_fields(pid: int) -> list[str] | None:
         return None
 
 
+def proc_start(pid: int) -> str | None:
+    """Process start time from /proc, used to tell a live job from a recycled PID."""
+    fields = proc_stat_fields(pid)
+    return fields[19] if fields and len(fields) > 19 else None
+
+
 def pgrp_of(pid: int) -> int | None:
     """Process group id of `pid` from /proc, or None when gone."""
     fields = proc_stat_fields(pid)

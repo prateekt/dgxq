@@ -61,8 +61,7 @@ def _proc_stat_fields(pid: int) -> list[str] | None:
 
 def proc_start(pid: int) -> str | None:
     """Process start time from /proc, used to tell a live job from a recycled PID."""
-    fields = _proc_stat_fields(pid)
-    return fields[19] if fields and len(fields) > 19 else None
+    return common.proc_start(pid)
 
 
 def proc_state(pid: int) -> str | None:

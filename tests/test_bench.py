@@ -156,13 +156,54 @@ class BenchTest(BenchBase):
         self.assertTrue(any("stray-trainer" in r for r in bench["invalid_reasons"]))
 
     def test_throttling_marks_contaminated(self):
-        self.box.smi_state["throttle"] = "0x0000000000000004"
+        self.box.smi_state["throttle"] = "0x0000000000000020"  # SwThermalSlowdown
         self.box.save_smi()
         self.start()
         job = self.done(self.bench(["sleep", "0.4"]))
         bench = job["metrics"]["bench"]
         self.assertFalse(bench["valid"])
         self.assertIn("gpu_throttled", [c["kind"] for c in bench["contamination"]])
+
+    def test_sw_power_cap_does_not_invalidate_bench(self):
+        self.box.smi_state["throttle"] = "0x0000000000000004"  # SwPowerCap
+        self.box.save_smi()
+        self.start()
+        job = self.done(self.bench(["sleep", "0.4"]))
+        bench = job["metrics"]["bench"]
+        self.assertTrue(bench["valid"], bench["invalid_reasons"])
+        self.assertNotIn("gpu_throttled", [c["kind"] for c in bench["contamination"]])
+
+    def test_swap_growth_requires_pressure_or_hard_limit_and_skips_postflight(self):
+        from dgxq.bench import Recorder
+        rec = Recorder(Path(self.box.root) / "swap_test.jsonl")
+        try:
+            rec.phase = "baseline_unloaded"
+            rec._check({"swap_mb": 3000.0, "mem_avail_mb": 100000.0, "throttled": False, "foreign_apps": []})
+            # Mild cold-page reclaim with 20 GB free RAM should not contaminate.
+            rec.phase = "run"
+            rec._check({"swap_mb": 3600.0, "mem_avail_mb": 20000.0, "throttled": False, "foreign_apps": []})
+            self.assertEqual(rec.contamination, [])
+            # Postflight inherits end-of-run swap watermark and must not flag swap_growth.
+            rec.phase = "postflight"
+            rec._check({"swap_mb": 6000.0, "mem_avail_mb": 2000.0, "throttled": False, "foreign_apps": []})
+            self.assertEqual(rec.contamination, [])
+            # Swap growth under low available RAM (< 8 GB) flags swap_growth.
+            rec.phase = "run"
+            rec._check({"swap_mb": 3600.0, "mem_avail_mb": 4000.0, "throttled": False, "foreign_apps": []})
+            self.assertEqual([c["kind"] for c in rec.contamination], ["swap_growth"])
+        finally:
+            rec.stop()
+
+        rec2 = Recorder(Path(self.box.root) / "swap_hard_test.jsonl")
+        try:
+            rec2.phase = "baseline_unloaded"
+            rec2._check({"swap_mb": 3000.0, "mem_avail_mb": 100000.0, "throttled": False, "foreign_apps": []})
+            # Swap growth above hard limit (> 2048 MB) flags even when mem_avail recovered.
+            rec2.phase = "run"
+            rec2._check({"swap_mb": 5500.0, "mem_avail_mb": 30000.0, "throttled": False, "foreign_apps": []})
+            self.assertEqual([c["kind"] for c in rec2.contamination], ["swap_growth"])
+        finally:
+            rec2.stop()
 
     def test_expect_count_matches_result_file(self):
         code = ("import json,os; json.dump({'count': 5}, open(os.path.join(os.environ['DGXQ_JOB_DIR'],"
