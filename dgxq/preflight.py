@@ -72,10 +72,16 @@ def check(job: dict) -> list[str]:
 
     stack = job.get("stack")
     if stack and not checkout:
+        base = Path(os.path.expanduser(cwd or "."))
         file = Path(os.path.expanduser(stack["file"]))
-        file = file if file.is_absolute() else Path(os.path.expanduser(cwd or ".")) / file
+        file = file if file.is_absolute() else base / file
         if not file.is_file():
             problems.append(f"the compose file {stack['file']} does not exist")
+        if stack.get("env_file"):
+            ef = Path(os.path.expanduser(stack["env_file"]))
+            ef = ef if ef.is_absolute() else base / ef
+            if not ef.is_file():
+                problems.append(f"the stack env file {stack['env_file']} does not exist")
     return problems
 
 
@@ -168,10 +174,10 @@ def _command(argv, env, cwd, checkout, has_requirements) -> list[str]:
                    if env.get("PATH") else "")]
     if checkout:
         return []  # the job's own files are not on this machine until the checkout is made
-    return _contents(argv, cwd, path, has_requirements)
+    return _contents(argv, cwd, path, env, has_requirements)
 
 
-def _contents(argv, cwd, path, has_requirements) -> list[str]:
+def _contents(argv, cwd, path, env, has_requirements) -> list[str]:
     """Checks on what the command will read: a shell string, a shell script, or a Python script."""
     name = os.path.basename(argv[0])
     base_dir = Path(os.path.expanduser(cwd or "."))
@@ -184,11 +190,11 @@ def _contents(argv, cwd, path, has_requirements) -> list[str]:
         done = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, timeout=30)
         return [] if done.returncode == 0 else [f"{argv[1]} has a shell syntax error: {done.stderr.strip()[-300:]}"]
     if _PYTHON.match(name) and len(argv) >= 2 and argv[1].endswith(".py"):
-        return _python_script(argv, base_dir, path, has_requirements)
+        return _python_script(argv, base_dir, path, env, has_requirements)
     return []
 
 
-def _python_script(argv, base_dir, path, has_requirements) -> list[str]:
+def _python_script(argv, base_dir, path, job_env, has_requirements) -> list[str]:
     script = _resolve(argv[1], base_dir)
     if not script.is_file():
         return [f"the script {argv[1]} does not exist in {base_dir}"]
@@ -209,7 +215,9 @@ def _python_script(argv, base_dir, path, has_requirements) -> list[str]:
     interpreter = argv[0] if "/" in argv[0] else shutil.which(argv[0], path=path)
     if not names or not interpreter:
         return []
-    env = dict(os.environ, PATH=path)
+    env = dict(os.environ)
+    env.update(job_env or {})
+    env["PATH"] = path
     try:
         probe = subprocess.run([interpreter, "-c", _IMPORT_PROBE, str(script.parent), *sorted(names)],
                                capture_output=True, text=True, timeout=30, env=env)
@@ -222,6 +230,11 @@ def _python_script(argv, base_dir, path, has_requirements) -> list[str]:
             "Spark, or submit with --checkout --requirements)"]
 
 
+_MODIFIES_PATH = re.compile(
+    r"(?:^|[;&\n]\s*)(?:export\s+)?PATH=|(?:^|[;&\n]\s*)(?:source|\.)\s+\S*activate\b|\bconda\s+activate\b"
+)
+
+
 def _shell_string(script, path, has_requirements) -> list[str]:
     if _is_empty_script(script):
         return ["the shell command is empty: it would run nothing (give it a command, or do not pass -c)"]
@@ -231,8 +244,8 @@ def _shell_string(script, path, has_requirements) -> list[str]:
         return []
     if syntax.returncode != 0:
         return [f"the shell command has a syntax error: {syntax.stderr.strip()[-300:]}"]
-    if has_requirements:
-        return []
+    if has_requirements or _MODIFIES_PATH.search(script):
+        return []  # script modifies PATH or activates a virtualenv at runtime
     known = _builtins()
     commands, defined = shell_commands(script)
     problems, seen = [], set()
@@ -262,23 +275,49 @@ _NOT_A_COMMAND = frozenset({"for", "select", "case", "esac", "[[", "[", "(("})
 
 
 def _paren_end(text: str, start: int) -> int:
-    """Index just past the parenthesis that closes the one at text[start]. The text end when it never closes."""
+    """Index just past the parenthesis that closes the one at text[start], honoring quotes and escapes."""
     depth = 0
-    for j in range(start, len(text)):
-        if text[j] == "(":
+    mode = "n"
+    j, n = start, len(text)
+    while j < n:
+        ch = text[j]
+        if mode == "s":
+            if ch == "'":
+                mode = "n"
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if mode == "d":
+            if ch == '"':
+                mode = "n"
+            j += 1
+            continue
+        if ch == "'":
+            mode = "s"
+        elif ch == '"':
+            mode = "d"
+        elif ch == "(":
             depth += 1
-        elif text[j] == ")":
+        elif ch == ")":
             depth -= 1
             if depth == 0:
                 return j + 1
-    return len(text)
+        j += 1
+    return n
+
+
+_HEREDOC_START = re.compile(r"<<(-?)\s*(['\"\\]?)([A-Za-z0-9_.-]+)\2")
 
 
 def _substitutions(script: str) -> tuple[str, list[str]]:
     """Pull $(...) and `...` out of the script. Returns the script with each replaced by a dynamic word, and the bodies,
-    so each body is read as a script of its own. Single quotes keep them literal."""
+    so each body is read as a script of its own. Single quotes, `#` comments, and heredoc bodies are left untouched."""
     out, bodies = [], []
     i, n, mode = 0, len(script), "n"
+    pending_heredocs: list[tuple[str, bool]] = []
+    at_word_start = True
     while i < n:
         ch = script[i]
         if mode == "s":
@@ -290,16 +329,52 @@ def _substitutions(script: str) -> tuple[str, list[str]]:
         if ch == "\\" and i + 1 < n:
             out.append(script[i:i + 2])
             i += 2
+            at_word_start = False
             continue
+        if mode == "n" and ch == "#" and at_word_start:
+            end = script.find("\n", i)
+            if end == -1:
+                out.append(script[i:])
+                break
+            out.append(script[i:end])
+            i = end
+            continue
+        if ch == "\n":
+            out.append(ch)
+            i += 1
+            at_word_start = True
+            if pending_heredocs:
+                for delim, strip_tabs in pending_heredocs:
+                    while i < n:
+                        end = script.find("\n", i)
+                        line = script[i:end if end != -1 else n]
+                        nxt = end + 1 if end != -1 else n
+                        out.append(script[i:nxt])
+                        i = nxt
+                        if (line.lstrip("\t") if strip_tabs else line) == delim:
+                            break
+                pending_heredocs = []
+            continue
+        if mode == "n" and ch == "<" and script.startswith("<<", i) and not script.startswith("<<<", i):
+            m = _HEREDOC_START.match(script, i)
+            if m:
+                pending_heredocs.append((m.group(3), m.group(1) == "-"))
+                out.append(m.group(0))
+                i = m.end()
+                at_word_start = False
+                continue
         if ch == "'" and mode == "n":
             mode = "s"
+            at_word_start = False
         elif ch == '"':
             mode = "d" if mode == "n" else "n"
+            at_word_start = False
         elif ch == "$" and script.startswith("$(", i) and not script.startswith("$((", i):
             end = _paren_end(script, i + 1)
             bodies.append(script[i + 2:end - 1] if end <= n and script[end - 1] == ")" else script[i + 2:])
             out.append("$SUBST")
             i = end
+            at_word_start = False
             continue
         elif ch == "`":
             close = script.find("`", i + 1)
@@ -307,7 +382,10 @@ def _substitutions(script: str) -> tuple[str, list[str]]:
                 bodies.append(script[i + 1:close])
                 out.append("$SUBST")
                 i = close + 1
+                at_word_start = False
                 continue
+        else:
+            at_word_start = ch in " \t\r;&|()"
         out.append(ch)
         i += 1
     return "".join(out), bodies
@@ -327,7 +405,7 @@ class _ShellScan:
         self.heredocs: list[tuple[str, bool]] = []
         self.commands: list[str] = []
         self.functions: set[str] = set()
-        self.in_case = False  # inside case ... esac: `pattern)` is not a command
+        self.case_depth = 0  # nesting depth of case ... esac: `pattern)` is not a command
         self.open_parens = 0  # subshell parentheses opened inside a case clause
 
     def _add(self, ch: str, dynamic: bool = False) -> None:
@@ -345,8 +423,11 @@ class _ShellScan:
             if kind in ("<<", "<<-"):
                 self.heredocs.append((text, kind == "<<-"))
             return
-        if text in ("case", "esac") and not self.segment:
-            self.in_case = text == "case"
+        if not self.segment:
+            if text == "case":
+                self.case_depth += 1
+            elif text == "esac":
+                self.case_depth = max(0, self.case_depth - 1)
         self.segment.append((text, dynamic))
 
     def _discard_segment(self) -> None:
@@ -476,7 +557,7 @@ class _ShellScan:
             if ch == "&" and s.startswith("&>", self.i):
                 self.i += 1  # &> is a redirection; the > is handled above
                 continue
-            if self.in_case:
+            if self.case_depth > 0:
                 if ch == ")" and self.open_parens == 0:
                     self._discard_segment()
                     self.i += 1

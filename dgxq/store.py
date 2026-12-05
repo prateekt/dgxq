@@ -16,7 +16,7 @@ from . import fairness, progress, triage
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -75,6 +75,8 @@ JOB_COLUMNS = {
     "bench_fail_fast": "INTEGER NOT NULL DEFAULT 0",
     # version 13: --require-manifest {manifest, root}. The preflight refuses the job when a named file is missing.
     "require_manifest": "TEXT",
+    # version 14: container crash-loop watchdog opt-out (1 = enabled, 0 = disabled via --no-crash-loop-guard)
+    "crash_loop_guard": "INTEGER NOT NULL DEFAULT 1",
 }
 
 EVENTS_SQL = """
@@ -115,6 +117,9 @@ CREATE TABLE IF NOT EXISTS session_steps (
     log_path TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, priority, id);
+CREATE INDEX IF NOT EXISTS jobs_state_owner ON jobs (state, owner);
+CREATE INDEX IF NOT EXISTS jobs_owner_queued ON jobs (owner, queued_at);
+CREATE INDEX IF NOT EXISTS jobs_state_id ON jobs (state, id);
 CREATE INDEX IF NOT EXISTS jobs_started ON jobs (started_at);
 CREATE INDEX IF NOT EXISTS jobs_ended ON jobs (ended_at);
 CREATE INDEX IF NOT EXISTS jobs_queued ON jobs (queued_at);
@@ -278,6 +283,7 @@ class Store:
         job["check_only"] = bool(job["check_only"])
         job["allow_noisy"] = bool(job["allow_noisy"])
         job["notify"] = bool(job.get("notify"))
+        job["crash_loop_guard"] = True if job.get("crash_loop_guard") is None else bool(job["crash_loop_guard"])
         # strict: nothing else ran on the box while this job ran. shared: other lanes may have run alongside.
         job["isolation"] = "strict" if job["kind"] == "bench" else "shared"
         now = self.clock()
@@ -323,7 +329,8 @@ class Store:
         for key, value in fields.items():
             if key in JSON_FIELDS:
                 value = json.dumps(value)
-            elif key in ("timed", "resumable", "lease", "check_only", "allow_noisy", "notify"):
+            elif key in ("timed", "resumable", "lease", "check_only", "allow_noisy", "notify",
+                         "bench_fail_fast", "crash_loop_guard"):
                 value = 1 if value else 0
             row[key] = value
         row.setdefault("env", json.dumps({}))
@@ -334,10 +341,11 @@ class Store:
             return int(cur.lastrowid)
 
     def submit_checked(self, *, argv, idem_window_s: float = 86400.0, max_queued: int | None = None,
-                       rate_limit: int | None = None, rate_window_s: float = 60.0, **fields) -> tuple[int, dict | None, str | None]:
-        """Atomically check idempotency, owner queue quota, and rate limit before inserting.
+                       rate_limit: int | None = None, rate_window_s: float = 60.0,
+                       max_held_sessions: int | None = None, **fields) -> tuple[int, dict | None, str | None]:
+        """Atomically check idempotency, owner queue quota, rate limit, and held-session cap before inserting.
 
-        Returns (job_id, existing_job, error_kind) where error_kind is None, 'quota', or 'rate'."""
+        Returns (job_id, existing_job, error_kind) where error_kind is None, 'quota', 'rate', or 'hold_limit'."""
         owner = fields.get("owner")
         idem_key = fields.get("idem_key")
         with self._lock:
@@ -368,11 +376,20 @@ class Store:
                     if recent_n >= rate_limit:
                         self._db.execute("ROLLBACK")
                         return 0, None, "rate"
+                if max_held_sessions is not None and max_held_sessions >= 0:
+                    held_n = self._db.execute(
+                        "SELECT COUNT(*) FROM jobs WHERE owner IS ? AND state IN ('queued','running') "
+                        "AND json_extract(session, '$.hold') = 1", (owner,)
+                    ).fetchone()[0]
+                    if held_n >= max_held_sessions:
+                        self._db.execute("ROLLBACK")
+                        return 0, None, "hold_limit"
                 job_id = self.submit(argv=argv, **fields)
                 self._db.execute("COMMIT")
                 return job_id, None, None
             except Exception:
-                self._db.execute("ROLLBACK")
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
                 raise
 
     def open_held_sessions(self, owner) -> int:
@@ -380,7 +397,7 @@ class Store:
         with self._lock:
             return self._db.execute(
                 "SELECT COUNT(*) FROM jobs WHERE owner IS ? AND state IN ('queued','running') "
-                "AND session LIKE '%\"hold\": true%'", (owner,)).fetchone()[0]
+                "AND json_extract(session, '$.hold') = 1", (owner,)).fetchone()[0]
 
     def update(self, job_id, **fields):
         if not fields:
@@ -391,27 +408,36 @@ class Store:
         for key, value in list(fields.items()):
             if key in JSON_FIELDS:
                 fields[key] = json.dumps(value)
-            elif key in ("timed", "resumable", "lease", "check_only", "cancel_requested", "allow_noisy", "notify"):
+            elif key in ("timed", "resumable", "lease", "check_only", "cancel_requested", "allow_noisy", "notify",
+                         "bench_fail_fast", "crash_loop_guard"):
                 fields[key] = 1 if value else 0
         sets = ",".join(f"{key}=?" for key in fields)
         with self._lock:
             self._db.execute(f"UPDATE jobs SET {sets} WHERE id=?", [*fields.values(), job_id])
 
     def amend(self, job_id, decide):
-        """Read a job, let `decide(job)` return (fields, metrics) to write, and write them, all under one lock.
+        """Read a job, let `decide(job)` return (fields, metrics) to write, and write them atomically.
 
         Returns the job as it was before the change, or None when there is no such job. Whatever `decide` raises
         propagates and nothing is written."""
         with self._lock:
-            job = self.get(job_id)
-            if job is None:
-                return None
-            fields, metrics = decide(job)
-            if fields:
-                self.update(job_id, **fields)
-            if metrics:
-                self.merge_metrics(job_id, **metrics)
-            return job
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                job = self.get(job_id)
+                if job is None:
+                    self._db.execute("ROLLBACK")
+                    return None
+                fields, metrics = decide(job)
+                if fields:
+                    self.update(job_id, **fields)
+                if metrics:
+                    self.merge_metrics(job_id, **metrics)
+                self._db.execute("COMMIT")
+                return job
+            except Exception:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
 
     def timeout_of(self, job_id):
         """The job's own timeout column (None when it has none), without parsing the whole record. The worker polls
@@ -453,6 +479,20 @@ class Store:
                 else:
                     metrics[key] = value
             self.update(job_id, metrics=metrics)
+            # Keep kv['deferred_job_ids'] in sync for O(1) Janitor.sweep_deferred_containers().
+            if "reaper" in parts and isinstance(metrics.get("reaper"), dict) and "deferred_containers" in metrics["reaper"]:
+                has_deferred = bool(metrics["reaper"].get("deferred_containers"))
+                raw = self.kv_get("deferred_job_ids")
+                try:
+                    ids = json.loads(raw) if raw is not None else []
+                except ValueError:
+                    ids = []
+                if has_deferred and job_id not in ids:
+                    ids.append(job_id)
+                    self.kv_set("deferred_job_ids", json.dumps(ids))
+                elif not has_deferred and job_id in ids:
+                    ids = [i for i in ids if i != job_id]
+                    self.kv_set("deferred_job_ids", json.dumps(ids))
 
     def finish(self, job_id, state, exit_code, reason=None, reason_tail=None, ended_at=None):
         marks = ",".join("?" for _ in TERMINAL)
@@ -508,6 +548,7 @@ class Store:
 
     def request_cancel(self, job_id, owner=None, force=False):
         """Return the resulting state. Raises PermissionError when another owner's job is cancelled without force."""
+        cancelled_now = False
         with self._lock:
             row = self._db.execute("SELECT state, owner FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row is None:
@@ -515,14 +556,25 @@ class Store:
             if owner is not None and not force and row["owner"] != owner:
                 raise PermissionError(f"job {job_id} belongs to {row['owner'] or 'admin'}; use --force to cancel it")
             if row["state"] == "queued":
-                self._db.execute(
+                cur = self._db.execute(
                     "UPDATE jobs SET state='cancelled', reason=COALESCE(reason,'cancelled while queued'),"
                     " ended_at=? WHERE id=? AND state='queued'", (self.clock(), job_id))
-                return "cancelled"
-            if row["state"] == "running":
+                if cur.rowcount == 1:
+                    cancelled_now = True
+                else:
+                    row = self._db.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                    if row and row["state"] == "running":
+                        self._db.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
+                        return "cancelling"
+                    return row["state"] if row else None
+            elif row["state"] == "running":
                 self._db.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
                 return "cancelling"
-            return row["state"]
+            else:
+                return row["state"]
+        if cancelled_now:
+            self._announce_finish(job_id)
+        return "cancelled"
 
     def is_cancel_requested(self, job_id) -> bool:
         with self._lock:
@@ -562,6 +614,8 @@ class Store:
                                  "reason": f"lease expired: no heartbeat for {row['lease_s']:g}s"})
         for item in done:
             self.add_event("warn", "lease_expired", f"job {item['id']}: {item['reason']}", item)
+            if item["state"] == "cancelled":
+                self._announce_finish(item["id"])
         return done
 
     # -- jobs: reads --------------------------------------------------
@@ -718,7 +772,8 @@ class Store:
                         pass
                 self._db.execute("COMMIT")
             except Exception:
-                self._db.execute("ROLLBACK")
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
                 raise
         return {"jobs": jobs, "steps": steps, "events": events, "holds": holds, "kv": kv_removed}
 
@@ -834,6 +889,21 @@ class Store:
                 "SELECT * FROM session_steps WHERE job_id=? ORDER BY seq", (job_id,)).fetchall()
             return [self._step_view(r) for r in rows]
 
+    def session_steps_batch(self, job_ids) -> dict[int, list[dict]]:
+        """Fetch all steps for multiple sessions in a single query (eliminates N+1 in GET /v1/sessions)."""
+        ids = [int(i) for i in job_ids]
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        out: dict[int, list[dict]] = {i: [] for i in ids}
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM session_steps WHERE job_id IN ({marks}) ORDER BY job_id, seq", ids
+            ).fetchall()
+            for r in rows:
+                out.setdefault(int(r["job_id"]), []).append(self._step_view(r))
+        return out
+
     def next_session_step(self, job_id: int):
         with self._lock:
             row = self._db.execute(
@@ -883,7 +953,10 @@ class Store:
                     self._db.execute("ROLLBACK")
                     return None, f"session {job_id} is still queued (wait for it to start)", 409
                 end_row = self._db.execute("SELECT value FROM kv WHERE key=?", (f"session_end:{job_id}",)).fetchone()
-                if job["state"] != "running" or (end_row and end_row["value"] == "1"):
+                if end_row and end_row["value"] == "1":
+                    self._db.execute("ROLLBACK")
+                    return None, f"session {job_id} is closing and cannot accept new steps", 409
+                if job["state"] != "running":
                     self._db.execute("ROLLBACK")
                     return None, f"session {job_id} is {job['state']} and cannot accept steps", 409
                 if not ((job.get("metrics") or {}).get("session") or {}).get("ready"):
@@ -901,8 +974,21 @@ class Store:
                 self._db.execute("COMMIT")
                 return step, None, 201
             except Exception:
-                self._db.execute("ROLLBACK")
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
                 raise
+
+    def reconcile_session_steps(self) -> int:
+        """Mark any queued/running steps whose parent session job is already terminal as lost on daemon restart."""
+        marks = ",".join("?" for _ in TERMINAL)
+        with self._lock:
+            cur = self._db.execute(
+                f"UPDATE session_steps SET state='lost', reason='daemon restarted', ended_at=? "
+                f"WHERE state IN ('queued','running') AND job_id IN "
+                f"(SELECT id FROM jobs WHERE state IN ({marks}))",
+                (self.clock(), *TERMINAL),
+            )
+            return cur.rowcount
 
     def session_step_counts(self, job_ids) -> dict[int, int]:
         """Batch step count per session job_id (avoids N+1 queries in GET /v1/sessions)."""
@@ -917,7 +1003,7 @@ class Store:
             return {int(r["job_id"]): int(r["n"]) for r in rows}
 
     def request_session_end(self, job_id: int, owner=None, force: bool = False) -> str:
-        cancel_queued = False
+        cancelled_now = False
         with self._lock:
             job = self.get(job_id)
             if job is None:
@@ -929,13 +1015,23 @@ class Store:
             if job["state"] in TERMINAL:
                 return job["state"]
             if job["state"] == "queued":
-                cancel_queued = True
+                # Perform the queued-cancel transition inside self._lock so a concurrent claim() cannot race.
+                cur = self._db.execute(
+                    "UPDATE jobs SET state='cancelled', reason='session closed before starting', ended_at=? "
+                    "WHERE id=? AND state='queued'", (self.clock(), job_id))
+                if cur.rowcount == 1:
+                    cancelled_now = True
+                else:
+                    fresh = self.get(job_id)
+                    if fresh and fresh["state"] in TERMINAL:
+                        return fresh["state"]
+                    self.kv_set(f"session_end:{job_id}", "1")
+                    return "closing"
             else:
                 self.kv_set(f"session_end:{job_id}", "1")
                 return "closing"
-        if cancel_queued:
-            # Call finish() outside self._lock so on_event webhooks never run while holding the store lock.
-            self.finish(job_id, "cancelled", None, "session closed before starting")
+        if cancelled_now:
+            self._announce_finish(job_id)
             return "cancelled"
         return "closing"
 

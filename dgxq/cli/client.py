@@ -90,8 +90,8 @@ def is_local(url: str) -> bool:
 
 
 def token() -> str:
-    """Where the token comes from, first match wins: DGXQ_TOKEN, a target's own token file or variable, an explicit
-    DGXQ_TOKEN_FILE, the Keychain (`dgxq login`), then the default token file. The secret is never printed."""
+    """Where the token comes from, first match wins: a named target's own token file/var or Keychain entry, then
+    DGXQ_TOKEN, the default Keychain entry (`dgxq login`), then DGXQ_TOKEN_FILE / default token file. Never printed."""
     from .. import keychain
     entry = _target_entry()
     if entry:
@@ -101,10 +101,12 @@ def token() -> str:
                 return targets.token_for(entry)
             except targets.TargetError as exc:
                 die(f"target {_active_target()}: {exc}", EX_NOPERM)
+        if os.environ.get("DGXQ_TOKEN"):
+            return os.environ["DGXQ_TOKEN"].strip()
         stored = keychain.get(_active_target() or "default")
         if stored:
             return stored
-        die(f"target {_active_target()}: no token. Run `dgxq login --target {_active_target()}` or give the target "
+        die(f"target {_active_target()}: no token. Run `dgxq --target {_active_target()} login` or give the target "
             "a token file", EX_NOPERM)
     if os.environ.get("DGXQ_TOKEN"):
         return os.environ["DGXQ_TOKEN"].strip()
@@ -181,7 +183,8 @@ def _http_exchange(url_base: str, method: str, path: str, body: dict | None, tok
         except (http.client.RemoteDisconnected, http.client.BadStatusLine, http.client.IncompleteRead,
                 ConnectionResetError, BrokenPipeError) as exc:
             _close_pooled(key)
-            if reused and attempt == 0:
+            # Only retry a broken pooled keep-alive socket when re-sending is safe (GET/idempotent).
+            if reused and attempt == 0 and repeat_is_harmless(method, path, body):
                 continue
             raise _Transient(f"cannot reach {url_base}: {exc}") from None
         except (http.client.HTTPException, OSError) as exc:
@@ -234,16 +237,27 @@ def repeat_is_harmless(method: str, path: str, body: dict | None) -> bool:
 
 
 def api_raw(path: str, timeout: float = 120.0) -> bytes:
-    """A GET whose answer is the file itself, not JSON (artifact pulls). Dies with the daemon's reason on failure."""
-    status, raw = _http_exchange(call_base_url(), "GET", path, None, call_token(), timeout)
-    if 200 <= status < 300:
-        return raw
-    try:
-        detail = json.loads(raw.decode("utf-8", errors="replace")).get("error", "")
-    except Exception:
-        detail = ""
-    code = {401: EX_NOPERM, 403: EX_NOPERM, 404: EX_NOINPUT, 413: EX_USAGE}.get(status, EX_UNAVAILABLE)
-    die(f"GET {path}: HTTP {status} {detail}".strip(), code)
+    """A GET whose answer is the file itself, not JSON (artifact pulls). Retries transient network/502-504 errors."""
+    retries = max(0, int(os.environ.get("DGXQ_RETRIES", "3")))
+    attempt = 0
+    while True:
+        try:
+            status, raw = _http_exchange(call_base_url(), "GET", path, None, call_token(), timeout)
+            if 200 <= status < 300:
+                return raw
+            try:
+                detail = json.loads(raw.decode("utf-8", errors="replace")).get("error", "")
+            except Exception:
+                detail = ""
+            if status in (502, 503, 504):
+                raise _Transient(f"GET {path}: HTTP {status} {detail}".strip())
+            code = {401: EX_NOPERM, 403: EX_NOPERM, 404: EX_NOINPUT, 413: EX_USAGE}.get(status, EX_UNAVAILABLE)
+            die(f"GET {path}: HTTP {status} {detail}".strip(), code)
+        except _Transient as exc:
+            if attempt >= retries:
+                die(str(exc), EX_UNAVAILABLE)
+            time.sleep(0.5 * (2 ** attempt))
+            attempt += 1
 
 
 def api(method: str, path: str, body: dict | None = None, timeout: float = 60.0) -> dict:

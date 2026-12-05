@@ -8,14 +8,25 @@ import os
 import threading
 from pathlib import Path
 
-_append_lock = threading.Lock()
+_locks_guard = threading.Lock()
+_path_locks: dict[str, threading.Lock] = {}
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _locks_guard:
+        lock = _path_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _path_locks[key] = lock
+        return lock
 
 
 def append_jsonl(path, record: dict, sync: bool = True) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, sort_keys=True) + "\n"
-    with _append_lock:
+    with _lock_for(path):
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(line)
             handle.flush()

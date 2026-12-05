@@ -75,10 +75,10 @@ def oom_and_floor_checks() -> list[dict]:
     if daemon is None:
         out.append(_advisory("daemon_oom_score", True, "unreadable from /proc: not checked", score=None))
     else:
-        out.append(_advisory("daemon_oom_score", daemon <= 0,
+        out.append(_advisory("daemon_oom_score", daemon < 0,
                              f"daemon oom_score_adj {daemon}" + (
-                                 "" if daemon <= 0 else
-                                 "; above 0 the kernel OOM killer picks the daemon first. Set OOMScoreAdjust=-900 "
+                                 "" if daemon < 0 else
+                                 "; at or above 0 the kernel OOM killer can pick the daemon. Set OOMScoreAdjust=-900 "
                                  "in the unit (deploy/dgxq.service)"), score=daemon))
     early = earlyoom_running()
     out.append(_advisory("earlyoom", early, "earlyoom running" if early else
@@ -167,7 +167,10 @@ def report(store, home, worker=None, janitor=None) -> dict:
                          else ("throttled" if throttled else "unreadable")))
 
     avail, swap = sysinfo.mem_and_swap_mb()
-    floor = float(os.environ.get("DGXQ_MEM_FLOOR_MB", "0") or 0)
+    try:
+        floor = float(os.environ.get("DGXQ_MEM_FLOOR_MB", "0") or 0)
+    except ValueError:
+        floor = 0.0
     checks.append(_check("memory", avail is not None and avail >= floor,
                          "unreadable" if avail is None else f"{avail:.0f} MB available, floor {floor:.0f} MB",
                          available_mb=avail, floor_mb=floor))

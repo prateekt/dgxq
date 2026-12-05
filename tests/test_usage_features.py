@@ -362,6 +362,7 @@ class DeployWhenIdleTest(unittest.TestCase):
                     if [ "$n" -le "${{FAKE_BUSY_CALLS:-0}}" ]; then echo "RUNNING  #7 'x' (me)"; else echo "RUNNING  none (box is empty)"; fi
                     exit 0 ;;
                   *"test -f"*) exit 1 ;;
+                  *"mktemp"*) echo "/home/user/.local/state/dgxq/activate.fake.sh"; exit 0 ;;
                 esac
                 cat > /dev/null
                 exit 0
@@ -392,13 +393,15 @@ class DeployWhenIdleTest(unittest.TestCase):
         self.assertIn("queue on dgx-spark is empty; deploying", proc.stdout)
         status_calls = [line for line in self.log.read_text().splitlines() if "dgxq status" in line]
         self.assertEqual(len(status_calls), 3)  # busy, busy, idle
-        self.assertTrue(any("bash /tmp/dgxq-activate-" in line for line in self.log.read_text().splitlines()))
+        self.assertTrue(any(".local/state/dgxq/activate." in line and "bash " in line
+                            for line in self.log.read_text().splitlines()))
 
     def test_when_idle_gives_up_after_the_timeout_and_changes_nothing(self):
         proc = self.run_push("--activate", "--when-idle", busy_calls=10_000)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("still busy", proc.stderr)
-        self.assertFalse(any("bash /tmp/dgxq-activate-" in line for line in self.log.read_text().splitlines()))
+        self.assertFalse(any(".local/state/dgxq/activate." in line
+                             for line in self.log.read_text().splitlines()))
 
 
 if __name__ == "__main__":

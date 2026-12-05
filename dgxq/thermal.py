@@ -118,7 +118,7 @@ class ThermalGuard:
         if self.cpu_low >= self.cpu_high:
             raise ValueError("DGXQ_CPU_THERMAL_LOW_C must be below DGXQ_CPU_THERMAL_HIGH_C")
 
-        self.interval = _env("DGXQ_THERMAL_INTERVAL_S", 2.0) if interval is None else float(interval)
+        self.interval = max(0.1, _env("DGXQ_THERMAL_INTERVAL_S", 2.0)) if interval is None else max(0.0, float(interval))
         self.sustain_s = max(0.0, _env("DGXQ_THERMAL_SUSTAIN_S", 15.0) if sustain_s is None else float(sustain_s))
         self.ineffective_s = max(0.0, _env("DGXQ_THERMAL_INEFFECTIVE_S", 60.0) if ineffective_s is None
                                  else float(ineffective_s))
@@ -170,9 +170,25 @@ class ThermalGuard:
             }
 
     def probe(self) -> dict:
-        """Fresh sensor reading for doctor, without waiting for the sampling interval or mutating gate state."""
+        """Fresh sensor reading for doctor. Also clears a stale gate_closed if all sensors are now cool."""
         split, temp = self._read_sensors()
         with self._lock:
+            if temp is not None and (self.gate_closed or self.hot_sources) and self.mode != "off":
+                gpu_c = split.get("gpu_c") if split else None
+                acpi_c = split.get("acpi_c") if split else None
+                still_hot = False
+                if split:
+                    if "gpu" in self.hot_sources and gpu_c is not None and gpu_c > self.gpu_low:
+                        still_hot = True
+                    if "acpi" in self.hot_sources and acpi_c is not None and acpi_c > self.cpu_low:
+                        still_hot = True
+                elif "sensor" in self.hot_sources and temp > self.low:
+                    still_hot = True
+                if not still_hot:
+                    self.hot_sources.clear()
+                    self._over_since.clear()
+                    self.gate_closed = False
+                    self._hot_alerted = False
             return {
                 "mode": self.mode,
                 "temp_c": temp,
@@ -241,6 +257,9 @@ class ThermalGuard:
 
     def _update_source_locked(self, source: str, value: float | None, now: float) -> None:
         if value is None:
+            # A sensor that vanished must not wedge hot_sources or the start gate closed forever.
+            self.hot_sources.discard(source)
+            self._over_since.pop(source, None)
             return
         high, low = self._source_bounds(source)
         if source not in self.hot_sources:
@@ -341,6 +360,8 @@ class ThermalGuard:
                             emit_cool = self._reading_summary_locked()
             paused_snapshot = sorted(self.paused)
             hot_snapshot = sorted(self.hot_sources)
+            gpu_snap = self.last_gpu_c
+            acpi_snap = self.last_acpi_c
 
         append_jsonl(self.telemetry, {
             "ts": time.time(), "job": job_id, "temp_c": temp, "mode": self.mode,
@@ -356,11 +377,11 @@ class ThermalGuard:
         if emit_hot is not None:
             detail, sources = emit_hot
             self.store.add_event("warn", "thermal_hot", f"box hot ({detail})",
-                                 {"temp_c": temp, "gpu_c": self.last_gpu_c, "acpi_c": self.last_acpi_c,
+                                 {"temp_c": temp, "gpu_c": gpu_snap, "acpi_c": acpi_snap,
                                   "sources": sources, "mode": self.mode})
         if emit_cool is not None:
             self.store.add_event("info", "thermal_cool", f"box cooled ({emit_cool})",
-                                 {"temp_c": temp, "gpu_c": self.last_gpu_c, "acpi_c": self.last_acpi_c,
+                                 {"temp_c": temp, "gpu_c": gpu_snap, "acpi_c": acpi_snap,
                                   "mode": self.mode})
         return temp
 
@@ -380,6 +401,9 @@ class ThermalGuard:
         resume_reason = None
 
         with self._lock:
+            gpu_snap = self.last_gpu_c
+            acpi_snap = self.last_acpi_c
+            hot_snap = sorted(self.hot_sources)
             in_paused = job_id in self.paused
             if in_paused:
                 if self.mode != "pause" or not self.hot_sources:
@@ -388,13 +412,22 @@ class ThermalGuard:
                                      else f"cooled ({self._reading_summary_locked()})")
                 else:
                     info = self.paused[job_id]
-                    if self.ineffective_s > 0 and now - info["since"] >= self.ineffective_s and info["pause_temp"] is not None:
-                        tracked = info["pause_sources"] or frozenset(self.hot_sources)
-                        cur_vals = [v for s in tracked
-                                    if (v := self._source_value(s, self.last_gpu_c, self.last_acpi_c, temp)) is not None]
-                        cur_src = max(cur_vals) if cur_vals else temp
-                        dropped = info["pause_temp"] - cur_src
-                        if cur_src >= info["pause_high"] and dropped < self.cool_drop_c:
+                    if self.ineffective_s > 0 and now - info["since"] >= self.ineffective_s:
+                        # Compute drop per source so GPU (85C) and ACPI (98C) scales are never mixed.
+                        pause_temps = info.get("pause_temps") or {}
+                        stuck_sources = []
+                        if pause_temps:
+                            for src, start_val in pause_temps.items():
+                                if src not in self.hot_sources:
+                                    continue
+                                cur_val = self._source_value(src, gpu_snap, acpi_snap, temp)
+                                high_val = self._source_bounds(src)[0]
+                                if cur_val is not None and cur_val >= high_val and (start_val - cur_val) < self.cool_drop_c:
+                                    stuck_sources.append(src)
+                        elif info.get("pause_temp") is not None:
+                            if temp >= (info.get("pause_high") or self.high) and (info["pause_temp"] - temp) < self.cool_drop_c:
+                                stuck_sources.append("sensor")
+                        if stuck_sources:
                             self._exempt_episode[job_id] = self._episode_id
                             do_resume = True
                             resume_reason = "pausing did not cool the box"
@@ -407,13 +440,16 @@ class ThermalGuard:
                 if (self.mode == "pause" and kind != "light" and self.hot_sources
                         and self._exempt_episode.get(job_id) != self._episode_id):
                     sources = frozenset(self.hot_sources)
-                    src_vals = [v for s in sources
-                                if (v := self._source_value(s, self.last_gpu_c, self.last_acpi_c, temp)) is not None]
+                    pause_temps = {
+                        s: v for s in sources
+                        if (v := self._source_value(s, gpu_snap, acpi_snap, temp)) is not None
+                    }
                     src_highs = [self._source_bounds(s)[0] for s in sources]
                     self.paused[job_id] = {
                         "pgid": pgid, "since": now, "alerted": False, "flushed": now, "containers": [],
                         "pause_sources": sources,
-                        "pause_temp": max(src_vals) if src_vals else temp,
+                        "pause_temps": pause_temps,
+                        "pause_temp": max(pause_temps.values()) if pause_temps else temp,
                         "pause_high": min(src_highs) if src_highs else self.high,
                     }
                     pause_detail = self._source_detail_locked(sources)
@@ -427,14 +463,14 @@ class ThermalGuard:
                 if job_id in self.paused:
                     self.paused[job_id]["containers"] = held
             self.store.add_event("warn", "thermal_pause", f"job {job_id} paused ({pause_detail})",
-                                 {"job": job_id, "temp_c": temp, "gpu_c": self.last_gpu_c,
-                                  "acpi_c": self.last_acpi_c, "sources": pause_sources})
+                                 {"job": job_id, "temp_c": temp, "gpu_c": gpu_snap,
+                                  "acpi_c": acpi_snap, "sources": pause_sources})
             return 0.0
         if do_resume:
             if ineffective_msg:
                 self.store.add_event("alert", "thermal_pause_ineffective", ineffective_msg,
-                                     {"job": job_id, "temp_c": temp, "gpu_c": self.last_gpu_c,
-                                      "acpi_c": self.last_acpi_c, "sources": sorted(self.hot_sources)})
+                                     {"job": job_id, "temp_c": temp, "gpu_c": gpu_snap,
+                                      "acpi_c": acpi_snap, "sources": hot_snap})
             return self._resume(job_id, now, reason=resume_reason or "cooled")
         self._while_paused(job_id, now, temp)
         return 0.0
@@ -454,10 +490,12 @@ class ThermalGuard:
                 info["flushed"] = now
             total = self.totals.get(job_id, 0.0)
             detail = self._source_detail_locked(self.hot_sources) if escalate else ""
+            gpu_snap = self.last_gpu_c
+            acpi_snap = self.last_acpi_c
         if escalate:
             self.store.add_event("alert", "thermal_pause_sustained",
                                  f"job {job_id} has been thermally paused for {now - since:.0f}s (still {detail})",
-                                 {"job": job_id, "temp_c": temp, "gpu_c": self.last_gpu_c, "acpi_c": self.last_acpi_c})
+                                 {"job": job_id, "temp_c": temp, "gpu_c": gpu_snap, "acpi_c": acpi_snap})
         if flush:
             self.store.update(job_id, paused_s=round(total + (now - since), 3))
 
@@ -480,6 +518,8 @@ class ThermalGuard:
         with self._lock:
             was = self.gate_closed
             is_hot = bool(self.hot_sources)
+            gpu_snap = self.last_gpu_c
+            acpi_snap = self.last_acpi_c
             if not was and is_hot:
                 self.gate_closed = True
                 sources = sorted(self.hot_sources)
@@ -491,11 +531,11 @@ class ThermalGuard:
             now_closed = self.gate_closed
         if hold_msg:
             self.store.add_event("warn", "thermal_start_hold", hold_msg,
-                                 {"temp_c": temp, "gpu_c": self.last_gpu_c, "acpi_c": self.last_acpi_c,
+                                 {"temp_c": temp, "gpu_c": gpu_snap, "acpi_c": acpi_snap,
                                   "sources": sources})
         elif resume_msg:
             self.store.add_event("info", "thermal_start_resume", resume_msg,
-                                 {"temp_c": temp, "gpu_c": self.last_gpu_c, "acpi_c": self.last_acpi_c})
+                                 {"temp_c": temp, "gpu_c": gpu_snap, "acpi_c": acpi_snap})
         return now_closed
 
     def _pause_containers(self, job_id: int) -> list[str]:
@@ -506,12 +546,17 @@ class ThermalGuard:
             ids = [i for i in (self.containers(job_id) or []) if i]
         except Exception:  # the guard must still pause the host process if docker cannot be asked
             return []
-        if ids and not docker.pause(ids):
-            self.store.add_event("warn", "thermal_container_pause_failed",
-                                 f"job {job_id}: could not pause its containers; only the host process is paused",
-                                 {"job": job_id})
+        if not ids:
             return []
-        return ids
+        if docker.pause(ids):
+            return ids
+        # Batch pause failed: pause individually so any partially paused containers are recorded and unpaused on resume.
+        paused = [cid for cid in ids if docker.pause([cid])]
+        if len(paused) < len(ids):
+            self.store.add_event("warn", "thermal_container_pause_failed",
+                                 f"job {job_id}: could not pause all containers ({len(paused)}/{len(ids)} paused)",
+                                 {"job": job_id, "paused": paused})
+        return paused
 
     def _resume(self, job_id: int, now: float, reason: str) -> float:
         with self._lock:

@@ -10,36 +10,44 @@ that is not pinned, and that has no keep-warm window is unloaded after a grace p
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import threading
 import time
 
-from . import capture, docker, ollama, orphans, sysinfo
+from . import capture, common, docker, ollama, orphans, sessions, sysinfo
 from .bench import is_ollama
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
 def grace_s() -> float:
-    return float(os.environ.get("DGXQ_JANITOR_GRACE_S", "120"))
+    return _env_float("DGXQ_JANITOR_GRACE_S", 120.0)
 
 
 def interval_s() -> float:
-    return float(os.environ.get("DGXQ_JANITOR_INTERVAL_S", "15"))
+    return max(0.1, _env_float("DGXQ_JANITOR_INTERVAL_S", 15.0))
 
 
 def reap_grace_s() -> float:
     """Seconds a leftover process gets after SIGTERM before SIGKILL."""
-    return float(os.environ.get("DGXQ_REAP_GRACE_S", "5"))
+    return max(0.0, _env_float("DGXQ_REAP_GRACE_S", 5.0))
 
 
 def residual_ram_mb() -> float:
     """RAM that did not come back after a job, in MB, before it is reported as residue."""
-    return float(os.environ.get("DGXQ_RESIDUAL_RAM_MB", "4096"))
+    return max(0.0, _env_float("DGXQ_RESIDUAL_RAM_MB", 4096.0))
 
 
 def residue_settle_s() -> float:
     """How long to let the kernel give memory back after an unload before judging RAM."""
-    return float(os.environ.get("DGXQ_RESIDUE_SETTLE_S", "10"))
+    return max(0.0, _env_float("DGXQ_RESIDUE_SETTLE_S", 10.0))
 
 
 def clean_slate_enabled() -> bool:
@@ -131,6 +139,19 @@ def job_processes(run_id) -> list[int]:
     return sorted(found)
 
 
+def _is_zombie(pid: int) -> bool:
+    """True when /proc/<pid>/stat reports state Z (zombie) so reap loops do not spin 5s on unreaped zombies."""
+    try:
+        text = (sysinfo.proc_root() / str(pid) / "stat").read_text(errors="ignore")
+        idx = text.rfind(")")
+        if idx >= 0:
+            fields = text[idx + 2:].split()
+            return bool(fields and fields[0] == "Z")
+    except OSError:
+        pass
+    return False
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -138,7 +159,7 @@ def _alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    return not _is_zombie(pid)
 
 
 def _group_alive(pgid: int) -> bool:
@@ -148,6 +169,22 @@ def _group_alive(pgid: int) -> bool:
         return False
     except PermissionError:
         return True
+    # If the group leader itself is the only process and is a zombie, os.killpg still succeeds; check leader.
+    if _is_zombie(pgid):
+        try:
+            for entry in sysinfo.proc_root().iterdir():
+                if not entry.name.isdigit() or int(entry.name) == pgid:
+                    continue
+                text = (entry / "stat").read_text(errors="ignore")
+                idx = text.rfind(")")
+                if idx < 0:
+                    continue
+                fields = text[idx + 2:].split()
+                if len(fields) >= 3 and fields[2] == str(pgid) and fields[0] != "Z":
+                    return True
+            return False
+        except OSError:
+            return False
     return True
 
 
@@ -195,7 +232,13 @@ def stop_group(pgid, grace=None) -> bool:
 def stop_job_processes(job, group=True) -> dict:
     """Everything this run started that is still alive: its process group, and anything carrying its run id."""
     run_id = (job.get("metrics") or {}).get("run_id")
-    stopped_group = stop_group(job.get("pid")) if group else False
+    pid = job.get("pid")
+    safe_group = group and bool(pid)
+    if safe_group and job.get("pid_start"):
+        current_start = common.proc_start(pid)
+        if current_start is not None and current_start != job["pid_start"]:
+            safe_group = False  # PID recycled to an unrelated process
+    stopped_group = stop_group(pid) if safe_group else False
     pids = stop_pids(job_processes(run_id))
     return {"pids": pids, "group": stopped_group}
 
@@ -237,14 +280,42 @@ def _known(full_id: str, short_ids) -> bool:
     return any(full_id.startswith(short) for short in short_ids if short)
 
 
+def is_crash_looping(row: dict, threshold: int = 3) -> bool:
+    restarts = int(row.get("restart_count") or 0)
+    restarting = bool(row.get("restarting")) or str(row.get("status") or "").lower() == "restarting"
+    return restarts >= threshold and (restarting or row.get("exit_code") not in (None, 0))
+
+
+def _already_deferred_ids(store, exclude_job_id: int) -> set[str]:
+    """Container IDs already tracked as deferred by an earlier finished job, so a later overlapping job
+    does not misattribute another job's containers to itself."""
+    raw = store.kv_get("deferred_job_ids")
+    if not raw:
+        return set()
+    try:
+        job_ids = json.loads(raw)
+    except ValueError:
+        return set()
+    ids = set()
+    for jid in job_ids:
+        if jid == exclude_job_id:
+            continue
+        other = store.get(jid)
+        if not other:
+            continue
+        for cid in ((other.get("metrics") or {}).get("reaper") or {}).get("deferred_containers") or []:
+            ids.add(cid)
+    return ids
+
+
 def _reap_containers(store, job, snap, others, actions) -> None:
     """Stop and remove the containers this job created; leave the rest for their owners.
 
     Created = not in the snapshot taken when the job started. A container is deferred, not touched, when it began
-    after another running job started, because that job may own it. Deferred ids are kept in the job's metrics, and
-    the janitor removes them once nothing is running (see Janitor.sweep_deferred_containers).
-    A container that was already there and only restarted by the job (a stack `compose up` reused) is stopped, never
-    removed. The Ollama host is never the job's to stop.
+    after another running job started, because that job may own it — EXCEPT when it is tagged with this job's
+    DGXQ_RUN_ID or is actively crash-looping without another stack holder (so a crash-looping container never keeps
+    spinning for hours after cancel). Containers already deferred by an earlier finished job are left to the janitor
+    instead of being misattributed to this job.
     """
     before_running = snap.get("containers") or []
     before_all = snap.get("all_containers") or snap.get("containers") or []
@@ -255,24 +326,39 @@ def _reap_containers(store, job, snap, others, actions) -> None:
     created = [cid for cid in everything if not _known(cid, before_all)]
     restarted_ids = [cid for cid in running_now if _known(cid, before_all) and not _known(cid, before_running)]
     rows = docker.inspect(created + restarted_ids)
+    my_run_id = (job.get("metrics") or {}).get("run_id")
+    other_run_ids = {
+        (j.get("metrics") or {}).get("run_id")
+        for j in others if (j.get("metrics") or {}).get("run_id")
+    }
+    other_deferred = _already_deferred_ids(store, job["id"])
     other_starts = [j["started_at"] for j in others if j.get("started_at")]
     stop_ids, remove_ids, stopped, removed, deferred = [], [], [], [], []
     for row in rows:
         if is_ollama(row["image"]) or is_ollama(row["name"]):
             continue
+        if others and other_deferred and _known(row["id"], other_deferred):
+            continue  # owned by an earlier job's deferred list while neighbours still run; let janitor/last-out clean it
+        c_run_id = row.get("run_id")
+        if c_run_id and c_run_id in other_run_ids:
+            continue  # explicitly belongs to another active job
+        mine_by_run_id = bool(my_run_id and c_run_id == my_run_id)
         # Began after another running job started, so it may be that job's container.
         began = row.get("started") or row["created"]
-        neighbour = any(began >= s - 1 for s in other_starts) if began is not None else bool(other_starts)
+        neighbour = (not mine_by_run_id) and (
+            any(began >= s - 1 for s in other_starts) if began is not None else bool(other_starts)
+        )
         held = bool(row.get("project")) and bool(store.stack_holders(row["project"], exclude=job["id"]))
-        if neighbour or held:
+        crash_loop = is_crash_looping(row) and not held
+        if (neighbour or held) and not crash_loop:
             deferred.append(row)
             continue
         if _known(row["id"], before_all):  # restarted: it was here before the job
-            if row["running"]:
+            if row["running"] or row.get("restarting"):
                 stop_ids.append(row["id"])
                 stopped.append(row["name"])
             continue
-        if row["running"]:
+        if row["running"] or row.get("restarting"):
             stop_ids.append(row["id"])
         remove_ids.append(row["id"])
         stopped.append(row["name"])
@@ -365,8 +451,7 @@ class Janitor(threading.Thread):
         self.store = store
         self.interval = interval if interval is not None else interval_s()
         self.home = home
-        self.housekeeping_s = housekeeping_s if housekeeping_s is not None else float(
-            os.environ.get("DGXQ_HOUSEKEEPING_S", "3600"))
+        self.housekeeping_s = housekeeping_s if housekeeping_s is not None else _env_float("DGXQ_HOUSEKEEPING_S", 3600.0)
         self.coord_lock = coord_lock or threading.RLock()
         self.last_housekeeping = 0.0
         self.idle_since: dict = {}
@@ -391,25 +476,32 @@ class Janitor(threading.Thread):
 
     def run(self):
         while not self.stopping.is_set():
-            try:
-                self.sweep()
-                self.sweep_stacks()
-                self.sweep_deferred_containers()
-                self.watch_orphans()
-                self.housekeep()
-                self.last_error = None
-            except Exception as exc:  # the janitor must never die quietly
-                self.last_error = repr(exc)
-                self.store.add_event("alert", "janitor_error", f"janitor sweep failed: {exc!r}")
+            errors = []
+            for name, fn in (
+                ("sweep", self.sweep),
+                ("sweep_stacks", self.sweep_stacks),
+                ("sweep_deferred_containers", self.sweep_deferred_containers),
+                ("watch_orphans", self.watch_orphans),
+                ("housekeep", self.housekeep),
+            ):
+                try:
+                    fn()
+                except Exception as exc:  # one failing phase must never halt housekeeping or backups
+                    errors.append(f"{name}: {exc!r}")
+                    self.store.add_event("alert", "janitor_error", f"janitor {name} failed: {exc!r}")
+            self.last_error = "; ".join(errors) if errors else None
             self.stopping.wait(self.interval)
 
     def sweep_stacks(self) -> list:
-        """Take down stacks dgxq started that no job needs any more (a cancelled queue entry, a daemon that died)."""
+        """Take down stacks dgxq started that no job needs any more (a cancelled queue entry, a daemon that died).
+
+        Checks bench state under coord_lock, then runs `stacks.sweep_orphans` outside coord_lock so slow
+        `docker compose down` never starves the scheduler or systemd watchdog."""
+        from . import stacks
         with self.coord_lock:
             if self.home is None or any(j["kind"] == "bench" for j in self.store.running()):
                 return []
-            from . import stacks
-            gone = stacks.sweep_orphans(self.home, self.store)
+        gone = stacks.sweep_orphans(self.home, self.store)
         for item in gone:
             if item["action"] == "stopped":
                 self.store.add_event("info", "stack_stopped", f"stack {item['project']} stopped: nothing needed it",
@@ -419,65 +511,91 @@ class Janitor(threading.Thread):
                                      f"stack {item['project']}: {item.get('why')}"[:300], item)
         return gone
 
+    def _deferred_jobs(self) -> list[dict]:
+        """O(1) lookup of jobs with deferred containers via kv['deferred_job_ids'], with one-time bootstrap."""
+        raw = self.store.kv_get("deferred_job_ids")
+        if raw is None:
+            jobs = [j for j in self.store.recent(limit=200)
+                    if ((j.get("metrics") or {}).get("reaper") or {}).get("deferred_containers")]
+            self.store.kv_set("deferred_job_ids", json.dumps([j["id"] for j in jobs]))
+            return jobs
+        try:
+            ids = json.loads(raw)
+        except ValueError:
+            ids = []
+        if not ids:
+            return []
+        out = []
+        for jid in ids:
+            job = self.store.get(jid)
+            if job and ((job.get("metrics") or {}).get("reaper") or {}).get("deferred_containers"):
+                out.append(job)
+        return out
+
     def sweep_deferred_containers(self) -> list:
         """Remove containers that a job deferred because another job was running when they started.
 
-        Only once nothing is running, so no job can be using them. A container a queued job's stack still needs is kept.
-        The ids come from the metrics of recent jobs, and each job's list is trimmed as its containers go.
-        """
+        Only once nothing is running, so no job can be using them. Runs slow docker stop/rm outside coord_lock."""
         with self.coord_lock:
             if self.store.running():
                 return []
+            jobs = self._deferred_jobs()
             pending = {}
-            jobs = self.store.recent(limit=500)
             for job in jobs:
                 for cid in ((job.get("metrics") or {}).get("reaper") or {}).get("deferred_containers") or []:
                     pending.setdefault(cid, job["id"])
             if not pending:
+                if self.store.kv_get("deferred_job_ids") not in (None, "[]"):
+                    self.store.kv_set("deferred_job_ids", "[]")
                 return []
-            found = {}
-            rows = docker.inspect(list(pending))
-            for row in rows:
-                full = row.get("id") or ""
-                for cid in pending:
-                    if full.startswith(cid):
-                        found[cid] = row
-            removable = []
-            for cid, row in found.items():
-                if row.get("project") and self.store.stack_holders(row["project"]):
-                    continue
-                removable.append(row)
-            gone = set()
-            if removable:
-                docker.stop([r["id"] for r in removable if r["running"]])
-                if docker.remove([r["id"] for r in removable]):
-                    gone = {r["id"] for r in removable}
-                else:
-                    for row in removable:
-                        if docker.remove([row["id"]]):
-                            gone.add(row["id"])
-                if gone:
-                    removed_names = [r["name"] for r in removable if r["id"] in gone]
-                    self.store.add_event("info", "containers_removed",
-                                         "removed containers left by earlier jobs: " + ", ".join(removed_names),
-                                         {"containers": removed_names})
-            still = {cid for cid, row in found.items() if row["id"] not in gone}
-            for job in jobs:
-                reaped = (job.get("metrics") or {}).get("reaper") or {}
-                mine = reaped.get("deferred_containers") or []
-                kept = [cid for cid in mine if cid in still]
-                if kept != mine:
-                    self.store.merge_metrics(job["id"], reaper={**reaped, "deferred_containers": kept})
-            return sorted(gone)
+        found = {}
+        rows = docker.inspect(list(pending))
+        for row in rows:
+            full = row.get("id") or ""
+            for cid in pending:
+                if full.startswith(cid):
+                    found[cid] = row
+        removable = []
+        for cid, row in found.items():
+            if row.get("project") and self.store.stack_holders(row["project"]):
+                continue
+            removable.append(row)
+        gone = set()
+        if removable and not self.store.running():
+            docker.stop([r["id"] for r in removable if r["running"] or r.get("restarting")])
+            if docker.remove([r["id"] for r in removable]):
+                gone = {r["id"] for r in removable}
+            else:
+                for row in removable:
+                    if docker.remove([row["id"]]):
+                        gone.add(row["id"])
+            if gone:
+                removed_names = [r["name"] for r in removable if r["id"] in gone]
+                self.store.add_event("info", "containers_removed",
+                                     "removed containers left by earlier jobs: " + ", ".join(removed_names),
+                                     {"containers": removed_names})
+        still = {cid for cid, row in found.items() if row["id"] not in gone}
+        remaining_jids = []
+        for job in jobs:
+            reaped = (job.get("metrics") or {}).get("reaper") or {}
+            mine = reaped.get("deferred_containers") or []
+            kept = [cid for cid in mine if cid in still]
+            if kept:
+                remaining_jids.append(job["id"])
+            if kept != mine:
+                self.store.merge_metrics(job["id"], reaper={**reaped, "deferred_containers": kept})
+        self.store.kv_set("deferred_job_ids", json.dumps(remaining_jids))
+        return sorted(gone)
 
     def housekeep(self, force=False) -> dict | None:
         """Retention, at most once per housekeeping interval. Only when a home directory is known."""
         if self.home is None:
             return None
-        if not force and time.time() - self.last_housekeeping < self.housekeeping_s:
+        now_m = time.monotonic()
+        if not force and self.last_housekeeping and now_m - self.last_housekeeping < self.housekeeping_s:
             return None
         from . import housekeeping
-        self.last_housekeeping = time.time()
+        self.last_housekeeping = now_m
         report = housekeeping.run(self.store, self.home)
         parts = [f"removed {v} {k.replace('_removed', '')}" for k, v in report.items()
                  if v and k.endswith("_removed")]
@@ -491,10 +609,9 @@ class Janitor(threading.Thread):
         self.stopping.set()
 
     def sweep(self, force=False, ignore_job=None) -> dict:
-        """One pass. Runs only while no job is running, so it cannot unload a model a job is using.
+        """One pass. Runs while no non-hold job is running, so it cannot unload a model a job is using.
 
-        ignore_job is the job asking for memory during its own admission; it does not count as running.
-        """
+        Network Ollama calls run outside coord_lock so an unreachable endpoint never starves Worker.schedule()."""
         from . import reservations
         with self.coord_lock:
             now = self.store.clock()
@@ -504,10 +621,12 @@ class Janitor(threading.Thread):
                 report["skipped"].append("bench running")
                 self.idle_since.clear()
                 return report
-            if running:
+            # Normal light/gpu jobs pause janitor unload; long-lived held sessions (--hold) do not keep idle GPU models
+            # resident forever, while still respecting any model they explicitly declared.
+            non_hold = [j for j in running if not (j.get("kind") == "light" and sessions.is_hold(j))]
+            if non_hold:
                 report["skipped"].append("jobs running")
-                # Only GPU jobs reset idle_since; continuous light jobs must not keep idle GPU models resident forever.
-                if any((j.get("kind") or "gpu") != "light" for j in running):
+                if any((j.get("kind") or "gpu") != "light" for j in non_hold):
                     self.idle_since.clear()
                 return report
             reserved = (
@@ -518,38 +637,48 @@ class Janitor(threading.Thread):
             if reserved and not force:
                 report["skipped"].append("reservation active")
                 return report
-            seen = set()
-            for url in ollama.endpoints():
-                names = ollama.resident(url)
-                if names is None:
-                    report["unreachable"].append(url)
+            owned = [j["model"] for j in running if j.get("model")]
+            urls = ollama.endpoints()
+
+        seen = set()
+        candidates = []
+        for url in urls:
+            names = ollama.resident(url)
+            if names is None:
+                report["unreachable"].append(url)
+                continue
+            for name in names:
+                key = (url, name)
+                seen.add(key)
+                if _owned(name, owned) or is_pinned(self.store, url, name):
+                    self.idle_since.pop(key, None)
                     continue
-                for name in names:
-                    key = (url, name)
-                    seen.add(key)
-                    if is_pinned(self.store, url, name):
-                        self.idle_since.pop(key, None)
-                        continue
-                    if keep_warm_active(self.store, url, name, now):
-                        self.idle_since.pop(key, None)
-                        continue
-                    first = self.idle_since.setdefault(key, now)
-                    if not force and now - first < grace_s():
-                        continue
-                    if ollama.unload(url, name):
-                        report["unloaded"].append({"url": url, "model": name})
-                        self.store.add_event("info", "janitor_unload", f"Unloaded idle {name} at {url}",
-                                             {"url": url, "model": name})
-                    else:
-                        report["unload_failed"].append({"url": url, "model": name})
-                        self.store.add_event("alert", "unload_failed",
-                                             f"Janitor could not unload {name} at {url}",
-                                             {"url": url, "model": name})
+                if keep_warm_active(self.store, url, name, now):
                     self.idle_since.pop(key, None)
-            for key in list(self.idle_since):
-                if key not in seen:
-                    self.idle_since.pop(key, None)
-            return report
+                    continue
+                first = self.idle_since.setdefault(key, now)
+                if not force and now - first < grace_s():
+                    continue
+                candidates.append((url, name))
+        for url, name in candidates:
+            # Re-check right before unloading so a newly claimed job is never raced.
+            now_running = [j for j in self.store.running() if j["id"] != ignore_job]
+            if any(not (j.get("kind") == "light" and sessions.is_hold(j)) for j in now_running):
+                break
+            if ollama.unload(url, name):
+                report["unloaded"].append({"url": url, "model": name})
+                self.store.add_event("info", "janitor_unload", f"Unloaded idle {name} at {url}",
+                                     {"url": url, "model": name})
+            else:
+                report["unload_failed"].append({"url": url, "model": name})
+                self.store.add_event("alert", "unload_failed",
+                                     f"Janitor could not unload {name} at {url}",
+                                     {"url": url, "model": name})
+            self.idle_since.pop((url, name), None)
+        for key in list(self.idle_since):
+            if key not in seen:
+                self.idle_since.pop(key, None)
+        return report
 
 
 def wait_until_gone(url, model, timeout=60.0) -> bool:

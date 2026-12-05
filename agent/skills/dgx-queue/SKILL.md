@@ -117,10 +117,8 @@ Flags for `run` and `submit`:
 | `--bench`, `--no-gpu` | the class, above |
 | `--bench` clean tree | a bench must name its code. `--cwd` must be a git checkout with no changes and no untracked files, or use `--checkout`. Otherwise the daemon refuses it before queueing (422 `bench refused`). Commit first |
 | `--bench-wait S` | bench only: how long to wait for a quiet box (default 600) |
-| `--allow-noisy` | bench only: run on a noisy box. The result is always `valid: false`. Never use it for a number you will report. It still waits the full `--bench-wait` for quiet first, so pair it with `--bench-wait 0` (or a few seconds) when the offender is permanent, such as another compose stack |
+| `--allow-noisy` | bench only: run on a noisy box. The result is always `valid: false`. Never use it for a number you will report. Starts immediately without waiting for quiet |
 | `--require-input PATH[:SHA256]` | refuse the job (any lane) unless the file exists and matches the hash. The hash is recorded in the job's provenance. Repeatable |
-| `--require-manifest MANIFEST` | refuse the job unless every relative file the JSON manifest names exists under `--manifest-root` (default: the job directory). A bom-eval manifest uses `sets[].files[].path`; a set with `source=fixture` is skipped. A missing file is a 422 before the job queues |
-| `--manifest-root DIR` | with `--require-manifest`: the directory those relative paths are read from |
 | `--require-manifest MANIFEST` | refuse the job unless every relative file the JSON manifest names exists under `--manifest-root` (default: the job directory). A bom-eval manifest uses `sets[].files[].path`; a set with `source=fixture` is skipped. A missing file is a 422 before the job queues |
 | `--manifest-root DIR` | with `--require-manifest`: the directory those relative paths are read from |
 | `--expect-count N` | bench only: `result.json` in `$DGXQ_JOB_DIR` must report N items, or the bench is invalid |
@@ -139,6 +137,7 @@ Flags for `run` and `submit`:
 | `--collect CONTAINER:PATH` | copy this file out of a container or compose service into `$DGXQ_JOB_DIR/collected/` before teardown (repeatable). Read it afterwards with `dgxq artifacts <id> --cat PATH` |
 | `--resumable`, `--max-attempts N` | requeue at the front if lost to a daemon restart or host reset (default 3 attempts) |
 | `--no-check` | skip the preflight. By default a submit checks that the program exists, a shell script parses, a Python script parses and its top-level imports can be found, the `--cwd` exists on the Spark, and a laptop-only path (`/Users/...`) is not used. A job that fails the check is never queued: exit 2, or a 422 with the problems. `--check` is still accepted and is the default. Use `--no-check` only when you know the check is wrong |
+| `--no-crash-loop-guard` | disable the container crash-loop watchdog for this job. By default, if a container created or restarted during a job hits 3 restarts dgxq raises a `container_crash_loop` alert, and at 8 restarts (`DGXQ_CRASH_LOOP_RESTARTS`) it auto-fails the job and tears down the crash-looping container |
 | `--no-notify` | do not send the webhook even when the default would (benches, long jobs) |
 | `--preset privacy` | fills `--needs-stack docker-compose.privacy.yaml`, `--stack-project plato-privacy` and `--stack-wait 900` for the privacy stack, unless you pass those flags yourself |
 | `--json` | print the job record as JSON |

@@ -6,13 +6,19 @@ The daemon runs this file as a script (not as an import), so the job's own PYTHO
 file is written atomically. A daemon that restarts reads it to learn how a job ended, which is what lets it
 adopt a job that was still running (see worker.py). Standard library only.
 
-SIGTERM is caught here and does nothing, so the command gets the signal, finishes, and this process still
-writes the record. Its own exit re-raises the command's signal, so the daemon sees the same exit status
-it would have seen without the wrapper.
+SIGTERM is caught here and does nothing once the child is running, so the command gets the signal, finishes,
+and this process still writes the record. Its own exit re-raises the command's signal (with RLIMIT_CORE=0 so
+a child crash never dumps a Python core), so the daemon sees the same exit status it would have seen without
+the wrapper.
+
+The daemon itself runs under UMask=0077 to protect queue state and secrets, so the child's preexec restores
+DGXQ_JOB_UMASK (default 0022) before exec; files extracted or written by a job remain readable by non-root
+containers instead of failing with Permission denied.
 """
 
 import json
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -21,6 +27,7 @@ import time
 
 OOM_SCORE_MAX = 1000
 DEFAULT_CHILD_OOM_BUMP = 300
+DEFAULT_JOB_UMASK = 0o022
 
 
 def child_oom_target(current: int, bump: int = DEFAULT_CHILD_OOM_BUMP) -> int:
@@ -51,15 +58,36 @@ def _bump() -> int:
         return DEFAULT_CHILD_OOM_BUMP
 
 
-def make_child_preexec(target: int):
-    """A preexec_fn that raises the child's own score to `target`. Runs in the child before exec."""
-    def _raise_oom_score() -> None:
+def parse_job_umask(raw=None) -> int | None:
+    """Octal umask for job processes, or None when DGXQ_JOB_UMASK=keep leaves the inherited umask alone."""
+    text = (os.environ.get("DGXQ_JOB_UMASK", "0022") if raw is None else str(raw)).strip().lower()
+    if text in ("keep", "inherit", "none"):
+        return None
+    if not text:
+        return DEFAULT_JOB_UMASK
+    try:
+        val = int(text, 8)
+    except ValueError:
+        return DEFAULT_JOB_UMASK
+    if not (0 <= val <= 0o777):
+        return DEFAULT_JOB_UMASK
+    return val
+
+
+def make_child_preexec(target: int, job_umask: int | None = DEFAULT_JOB_UMASK):
+    """A preexec_fn that raises the child's oom_score_adj to `target` and sets its umask before exec."""
+    def _prepare_child() -> None:
+        if job_umask is not None:
+            try:
+                os.umask(job_umask)
+            except OSError:
+                pass
         try:
             with open("/proc/self/oom_score_adj", "w", encoding="ascii") as handle:
                 handle.write(f"{target}\n")
         except OSError:
             pass  # the parent reads the score back and records what the child actually got
-    return _raise_oom_score
+    return _prepare_child
 
 
 def write_record(path: str, record: dict) -> None:
@@ -90,21 +118,42 @@ def main(argv) -> int:
         sys.stderr.write("usage: runner.py EXIT_FILE -- COMMAND [ARGS...]\n")
         return 2
     exit_file, command = argv[0], argv[2:]
+    early_sig = {"num": None}
+    spawned = {"done": False}
+
+    def _on_signal(signum, _frame):
+        if not spawned["done"] and early_sig["num"] is None:
+            early_sig["num"] = signum
+
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         try:
-            signal.signal(sig, lambda *_: None)
+            signal.signal(sig, _on_signal)
         except (OSError, ValueError):
             pass
     record = {"started": time.time(), "pid": os.getpid()}
     current = read_oom_score()
     target = child_oom_target(current if current is not None else 0, _bump())
+    job_umask = parse_job_umask()
     record["child_oom_target"] = target
+    if job_umask is not None:
+        record["child_umask"] = f"{job_umask:04o}"
+    if early_sig["num"] is not None:
+        sig = early_sig["num"]
+        record.update(exit_code=-sig, ended=time.time())
+        write_record(exit_file, record)
+        return 128 + sig
     try:
-        child = subprocess.Popen(command, preexec_fn=make_child_preexec(target))
+        child = subprocess.Popen(command, preexec_fn=make_child_preexec(target, job_umask))
+        spawned["done"] = True
     except OSError as exc:
         record.update(exit_code=127, error=f"cannot start: {exc}", ended=time.time())
         write_record(exit_file, record)
         return 127
+    if early_sig["num"] is not None:
+        try:
+            child.send_signal(early_sig["num"])
+        except OSError:
+            pass
     record["child_pid"] = child.pid
     record["child_oom_adj"] = read_oom_score(child.pid)
     rc = child.wait()
@@ -112,6 +161,10 @@ def main(argv) -> int:
     write_record(exit_file, record)
     if rc < 0:
         sig = -rc
+        try:
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except (OSError, ValueError):
+            pass
         try:
             signal.signal(sig, signal.SIG_DFL)
         except (OSError, ValueError):

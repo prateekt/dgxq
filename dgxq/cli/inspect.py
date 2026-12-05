@@ -159,15 +159,15 @@ def cmd_free(args) -> int:
 
 
 def cmd_wait_free(args) -> int:
-    deadline = time.time() + args.timeout
+    deadline = time.monotonic() + args.timeout
     rep = api("GET", "/v1/free")
     while rep["state"] != "free":
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             print(f"timed out after {args.timeout:g}s: {rep['brief']}", file=sys.stderr)
             return 124
         if not args.quiet:
             print(f"waiting: {rep['brief']}", flush=True)
-        time.sleep(min(args.interval, max(0.5, deadline - time.time())))
+        time.sleep(min(args.interval, max(0.5, deadline - time.monotonic())))
         rep = api("GET", "/v1/free")
     print("free" if args.quiet else f"free now: {rep['brief']}")
     return 0
@@ -269,8 +269,10 @@ def cmd_status(args) -> int:
     for job in running:
         note = progress.text(job)
         paused_tag = " [THERMALLY PAUSED]" if job["id"] in paused_ids else ""
+        cl = (job.get("metrics") or {}).get("crash_loop")
+        cl_tag = f" [CRASH-LOOP: {cl['container']} x{cl['restart_count']}]" if cl else ""
         print(f"RUNNING  {describe(job)} running {duration(job['run_s'])} lane={job.get('kind') or 'gpu'}"
-              + paused_tag + (f" [{note}]" if note else "") + limit_text(job))
+              + paused_tag + cl_tag + (f" [{note}]" if note else "") + limit_text(job))
     for job in data["queued"]:
         eta = "" if job.get("eta_s") is None else f" eta ~{duration(job['eta_s'])}"
         effective = job.get("effective_priority")
@@ -285,8 +287,10 @@ def cmd_status(args) -> int:
     return 0
 
 
-def _mark(ok) -> str:
-    return "ok  " if ok else "FAIL"
+def _mark(ok, advisory: bool = False) -> str:
+    if ok:
+        return "ok  "
+    return "WARN" if advisory else "FAIL"
 
 
 def cmd_doctor(args) -> int:
@@ -295,7 +299,7 @@ def cmd_doctor(args) -> int:
         print(json.dumps(data, indent=2))
         return 0 if data["ok"] else 1
     for check in data["checks"]:
-        print(f"{_mark(check['ok'])} {check['name']:<28} {check['detail']}")
+        print(f"{_mark(check['ok'], bool(check.get('advisory')))} {check['name']:<28} {check['detail']}")
     print(f"lanes: gpu={data['lanes']['gpu']} light={data['lanes']['light']} bench={data['lanes']['bench']}")
     if data["pins"]:
         print("pinned: " + ", ".join(f"{p['model']} @ {p['url']}" for p in data["pins"]))
@@ -368,7 +372,8 @@ def cmd_last(args) -> int:
     require_capabilities({"last": "dgxq last"})
     query = f"limit={max(1, args.limit)}&finished=1"
     if not args.all:
-        query += "&owner=" + urllib.parse.quote(default_owner())
+        # mine=1 lets a per-owner token resolve its own owner name on the server; admin tokens fall back to owner=.
+        query += "&mine=1&owner=" + urllib.parse.quote(default_owner())
     jobs = api("GET", "/v1/jobs?" + query)["jobs"]
     if args.json:
         print(json.dumps(jobs, indent=2))
@@ -436,7 +441,7 @@ def cmd_digest(args) -> int:
     if args.mark:
         query += "&mark=1"
     if args.mine:
-        query += "&owner=" + urllib.parse.quote(default_owner())
+        query += "&mine=1&owner=" + urllib.parse.quote(default_owner())
     report = api("GET", "/v1/digest?" + query)
     if args.json:
         print(json.dumps(report, indent=2))

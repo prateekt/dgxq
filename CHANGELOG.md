@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.7.0
+
+Reliability, Anti-Loop Guardrails, Performance, and Security Overhaul
+
+Added
+
+- **Child job umask reset (`DGXQ_JOB_UMASK`, default `0022`).** The daemon keeps `UMask=0077` for queue state and credentials, while `runner.py` and session steps reset child umask to `0022` (set `DGXQ_JOB_UMASK=keep` to preserve). Files written or extracted by jobs are now readable by non-root containers instead of failing with `Permission denied` on `0600` scripts.
+- **Container crash-loop watchdog (`--no-crash-loop-guard`, `DGXQ_CRASH_LOOP_RESTARTS`, `DGXQ_CRASH_LOOP_POLL_S`).** Stack bring-up (`stacks.py`) fails fast if any target project container hits 3+ restarts with a non-zero exit (capturing log tail in the failure reason) and checks for cancellation during bring-up/wait. Running jobs (`worker.py`) poll containers created or restarted since the job started: emitting a `container_crash_loop` alert at 3 restarts (surfaced in `dgxq status` and `/dashboard`) and auto-failing the job at 8 restarts (default) with container name and log tail. Opt out per job with `--no-crash-loop-guard` or daemon-wide with `DGXQ_CRASH_LOOP_RESTARTS=0`.
+- **Progress-aware stall detection and non-destructive silent-job warnings (`DGXQ_STALL_WARN_S`, default 1200s).** Both `worker.py` and `sessions.py` advance the stall clock on `progress.json` updates as well as log writes, enforce `stall_timeout` inside session steps, and emit a one-shot `job_silent` warning event after 20 minutes with no log, progress, or GPU activity (never killing unless `--stall-timeout` is explicitly set).
+- **Immediate crash-loop reaping and scoped container attribution.** `reaper.py` immediately stops/removes crash-looping containers left by a finished or cancelled job even while another lane is active, never misattributes containers belonging to a concurrent job/session (`DGXQ_RUN_ID` or held stack), and allows janitor sweeps when only held sessions occupy non-GPU lanes without touching held stacks.
+- **Shallow `--checkout-local` snapshot bundles.** When full repository history exceeds `DGXQ_STAGE_MAX_MB` (16 MB), `--checkout-local` automatically falls back to a shallow single-commit snapshot bundle so large repositories sync cleanly under the staging cap.
+- **Endpoints & diagnostics:** Added `GET /v1/whoami`, `mine=1` owner filtering on `/v1/jobs` and `/v1/digest` (fixing `dgxq last` and `dgxq digest --mine` for per-owner tokens), `crash_loop` and `session_ttl` triage rules, and OOM classification for `exit_code in (137, -9)`.
+
+Performance
+
+- **O(1) deferred container tracking and lock-free janitor sweeps.** `Janitor` releases `coord_lock` before slow Docker/Ollama calls (preventing systemd `WatchdogSec` kills), tracks deferred containers in an O(1) `kv` key instead of scanning 500 job rows every 15s while idle, and isolates each housekeeping phase in its own error boundary.
+- **Bounded daemon memory and streaming downloads.** Raw artifact downloads (`?raw=1`) stream in 64 KB chunks instead of buffering up to 64 MB in RAM, `PowerSampler` computes streaming summary stats with a bounded sample deque (`DGXQ_POWER_MAX_SAMPLES=7200`), `ergonomics.artifacts()` caps directory traversal (`DGXQ_ARTIFACTS_MAX_FILES=2000`), and `--collect` performs a best-effort pre-copy size check.
+- **HTTP/1.1 keep-alive backpressure and `_ProbeCache` singleflight coalescing.** Concurrent `/v1/free`, `/v1/doctor`, and `/v1/models` probes coalesce into one computation; `/heartbeat` POSTs no longer invalidate the probe cache; `DGXQServer` sets `request_queue_size=64`, shortens idle keep-alive timeouts (`5s`), sheds keep-alive under load, and returns `503` instead of wedging the accept thread.
+- **SQLite schema v14 and per-path durable locks.** Added composite indexes `(state, owner)`, `(owner, queued_at)`, and `(state, id)`, eliminated N+1 `session_steps` queries in `GET /v1/sessions`, wrapped `store.amend()` in a single transaction, and replaced the global `durable.append_jsonl()` lock with per-path locks.
+
+Fixed
+
+- **Daemon concurrency, sessions, and thermal stability:** Removed `preexec_fn` from `sessions.py` (now launches steps via `runner.py` to eliminate multi-threaded `fork()` deadlocks), passed `kind=` to `thermal.tick()`, extended session `ttl_deadline` on thermal pause, replaced shared `session_wake` with per-session events, resolved relative step `cwd` against `default_cwd`, fixed `request_session_end()` lock-drop race, reconciled orphaned `session_steps` on restart, released `thermal` tracking and closed `BenchRun`/`PowerSampler` in guaranteed `finally` blocks, fixed partial Docker container pause stranding, cleared vanished/cooled thermal sensors cleanly, and computed ineffective-pause drop per sensor.
+- **CLI, staging, preflight, and bench:** Fixed unconditional `KeyError: 'mode'` on `--checkout-local`, expanded `{staged}` and `~` and honored `job["env"]["PATH"]`/`PYTHONPATH` in preflight and `worker.admit()`, checked `--stack-env-file` in preflight, skipped comments/heredocs and nested `case ... esac` in shell scanning, enforced `deadline` in `dgxq wait --slice` log drains and bounded non-`-f` `dgxq logs`, fixed `--allow-noisy` waiting 600s, invalidated benches when `Recorder.unreadable > 0`, fixed `ollama.py` discovery locking/invalidation and private IP proxy bypass, and prevented `ETXTBSY` on `github-askpass`.
+- **Security & deploy hardening:** Enforced owner match on `retry_of` and `/artifacts` for non-admin tokens, avoided `fsync` on HTTP `429` audit lines, enforced `DGXQ_MAX_PRIORITY`/`DGXQ_MAX_TIMEOUT_S`/NUL-byte bounds on submission, moved held-session cap check into atomic `submit_checked()`, fixed HTTP 500 on `/v1/reserve` release missing `id`, required negative `daemon_oom_score` (`< 0`) in `doctor`/`guardrails`, fixed `install.sh` `pipefail`/`SIGPIPE`, verified live `daemon.sha` and added stale-lock recovery in `activate.sh`, and switched `push.sh` to private `$HOME/.local/state/dgxq` `mktemp` scripts with `sha256sum`/`shasum` portability.
+
 ## 0.6.0
 
 Added

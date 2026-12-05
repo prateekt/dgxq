@@ -41,6 +41,24 @@ if [ "$WHEN_IDLE" = 1 ] && [ "$ACTIVATE" = 0 ]; then
   exit 2
 fi
 
+case "$REMOTE_DIR" in
+  ""|/*|*..*|*[!A-Za-z0-9._/-]*)
+    echo "refusing: unsafe DGXQ_REMOTE_DIR: $REMOTE_DIR" >&2
+    exit 2
+    ;;
+esac
+
+sha256_local() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  else
+    shasum -a 256 "$@"
+  fi
+}
+
+# Remote check helper: prefer sha256sum (Linux), fall back to shasum -a 256 (macOS).
+REMOTE_SHA_CHECK='(command -v sha256sum >/dev/null 2>&1 && sha256sum -c "$@" || shasum -a 256 -c "$@")'
+
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo"
 
@@ -97,9 +115,9 @@ fi
 
 # 2. Drift check: the Spark copy must match the manifest written by the last deploy. Without --force a difference
 # refuses; with --force it is still reported, so a forced deploy never hides hand edits.
-if ssh "$HOST" "test -f $REMOTE_DIR/MANIFEST.sha256"; then
-  if ! ssh "$HOST" "cd $REMOTE_DIR && shasum -a 256 -c --quiet MANIFEST.sha256" >/dev/null 2>&1; then
-    drift="$(ssh "$HOST" "cd $REMOTE_DIR && shasum -a 256 -c MANIFEST.sha256 2>&1 | grep -v ': OK$' | head -5" || true)"
+if ssh "$HOST" "test -f \"\$HOME/$REMOTE_DIR/MANIFEST.sha256\""; then
+  if ! ssh "$HOST" "cd \"\$HOME/$REMOTE_DIR\" && (command -v sha256sum >/dev/null 2>&1 && sha256sum -c --quiet MANIFEST.sha256 || shasum -a 256 -c --quiet MANIFEST.sha256)" >/dev/null 2>&1; then
+    drift="$(ssh "$HOST" "cd \"\$HOME/$REMOTE_DIR\" && (command -v sha256sum >/dev/null 2>&1 && sha256sum -c MANIFEST.sha256 || shasum -a 256 -c MANIFEST.sha256) 2>&1 | grep -v ': OK$' | head -5" || true)"
     if [ "$FORCE" = 0 ]; then
       echo "refusing: files on the Spark differ from the last deploy (hand edits?). Inspect them, or pass --force:" >&2
       printf '%s\n' "$drift" | sed 's/^/  /' >&2
@@ -113,11 +131,15 @@ fi
 # 3. Stage exactly the committed tree beside the live one.
 manifest="$(mktemp)"
 trap 'rm -f "$manifest"' EXIT
-git ls-files -z | xargs -0 shasum -a 256 > "$manifest"
-ssh "$HOST" "rm -rf $REMOTE_DIR.next && mkdir -p $REMOTE_DIR.next"
-git archive --format=tar HEAD | ssh "$HOST" "cd $REMOTE_DIR.next && tar -xf -"
+if command -v sha256sum >/dev/null 2>&1; then
+  git ls-files -z | xargs -0 sha256sum > "$manifest"
+else
+  git ls-files -z | xargs -0 shasum -a 256 > "$manifest"
+fi
+ssh "$HOST" "rm -rf \"\$HOME/$REMOTE_DIR.next\" && mkdir -p \"\$HOME/$REMOTE_DIR.next\""
+git archive --format=tar HEAD | ssh "$HOST" "cd \"\$HOME/$REMOTE_DIR.next\" && tar -xf -"
 scp -q "$manifest" "$HOST:$REMOTE_DIR.next/MANIFEST.sha256"
-ssh "$HOST" "echo $sha > $REMOTE_DIR.next/VERSION"
+ssh "$HOST" "printf '%s\n' \"$sha\" > \"\$HOME/$REMOTE_DIR.next/VERSION\""
 
 if [ "$ACTIVATE" = 0 ]; then
   echo "staged $sha at $HOST:$REMOTE_DIR.next. The running daemon was not touched."
@@ -126,11 +148,15 @@ if [ "$ACTIVATE" = 0 ]; then
 fi
 
 # 4. Activate: the script ships with this commit and runs on the Spark (it must not depend on the tree it replaces).
-remote_script="/tmp/dgxq-activate-$sha.sh"
+remote_script="$(ssh "$HOST" 'umask 077 && mkdir -p "$HOME/.local/state/dgxq" && chmod 700 "$HOME/.local/state/dgxq" && mktemp "$HOME/.local/state/dgxq/activate.XXXXXX.sh"')"
+if [ -z "$remote_script" ]; then
+  echo "refusing: failed to allocate temporary activate script on $HOST" >&2
+  exit 1
+fi
 scp -q "$repo/deploy/activate.sh" "$HOST:$remote_script"
 set +e
-ssh "$HOST" "REMOTE_DIR=$REMOTE_DIR SHA=$sha HEALTH_WAIT_S=$HEALTH_WAIT_S HEALTH_POLL_S=$HEALTH_POLL_S bash $remote_script"
+ssh "$HOST" "REMOTE_DIR=\"$REMOTE_DIR\" SHA=\"$sha\" HEALTH_WAIT_S=\"$HEALTH_WAIT_S\" HEALTH_POLL_S=\"$HEALTH_POLL_S\" bash \"$remote_script\""
 rc=$?
 set -e
-ssh "$HOST" "rm -f $remote_script" || true
+ssh "$HOST" "rm -f \"$remote_script\"" || true
 exit "$rc"

@@ -78,6 +78,8 @@ def _needs(args, kind: str) -> dict:
         needs["bench-fail-fast"] = "--bench-fail-fast"
     if getattr(args, "require_manifest", None):
         needs["manifest"] = "--require-manifest"
+    if getattr(args, "no_crash_loop_guard", False):
+        needs["crash-loop-guard"] = "--no-crash-loop-guard"
     return needs
 
 
@@ -93,55 +95,73 @@ def _wants_notify(args, kind: str) -> bool:
     return kind == "bench" or (args.timeout or 0) > LONG_JOB_S
 
 
-def _read_local(path: str, what: str) -> bytes:
+def _read_local(path: str, what: str, max_bytes: int | None = None) -> bytes:
+    limit = staging.limit_bytes() if max_bytes is None else max_bytes
     try:
         with open(path, "rb") as handle:
-            return handle.read()
+            data = handle.read(limit + 1)
     except OSError as exc:
         die(f"{what}: cannot read {path}: {exc}", EX_NOINPUT)
+    if len(data) > limit:
+        die(f"{what}: {path} is larger than the daemon takes ({limit // (1024 * 1024)} MB); "
+            "fetch big inputs on the Spark instead")
+    return data
 
 
-def _staged_files(args) -> tuple[list[dict], list[str]]:
+def _staged_files(args) -> tuple[list[dict], list[str], str | None]:
     """Files named by --script and --stage, read here so the job never depends on a copy in /tmp on the Spark.
-    Returns (files as {name, data (bytes), mode}, the default command for --script when none is given)."""
+    Returns (files as {name, data (bytes), mode}, default command for --script when none given, default label)."""
     files: list[dict] = []
     default_command: list[str] = []
+    script_label: str | None = None
+    limit = staging.limit_bytes()
     if args.script:
         if args.script == "-":
             if not args.command or args.command == ["--"]:
                 die("--script - reads the script from stdin, so give the command that runs it: "
                     "dgxq submit --script - -- bash {staged}/script")
-            files.append({"name": "script", "data": sys.stdin.buffer.read(), "mode": "x"})
+            data = sys.stdin.buffer.read(limit + 1)
+            if len(data) > limit:
+                die(f"--script -: stdin is larger than the daemon takes ({limit // (1024 * 1024)} MB)")
+            files.append({"name": "script", "data": data, "mode": "x"})
+            script_label = "script"
         else:
             name = os.path.basename(args.script)
             if not staging.NAME_OK.match(name) or name in staging.RESERVED:
                 die(f"--script: the file name {name!r} must be plain: letters, digits, . _ + -")
-            files.append({"name": name, "data": _read_local(args.script, "--script"), "mode": "x"})
+            files.append({"name": name, "data": _read_local(args.script, "--script", limit), "mode": "x"})
             target = "{staged}/" + name
             interpreter = {".py": ["python3"], ".sh": ["bash"]}.get(os.path.splitext(name)[1], [])
             default_command = [*interpreter, target]
+            script_label = name
     for item in args.stage or []:
-        path, sep, rel = item.rpartition(":")
-        if not sep:
+        # If the literal string exists as a path (e.g. contains a colon in a directory name), do not split it.
+        if os.path.exists(item):
             path, rel = item, os.path.basename(item)
+        else:
+            path, sep, rel = item.rpartition(":")
+            if not sep:
+                path, rel = item, os.path.basename(item)
         if not staging.NAME_OK.match(rel) or rel in staging.RESERVED:
             die(f"--stage: the name {rel!r} must be plain: letters, digits, . _ + - (no slashes)")
         if any(f["name"] == rel for f in files):
             die(f"--stage: {rel!r} is given twice")
         mode = "x" if os.access(path, os.X_OK) else ""
-        files.append({"name": rel, "data": _read_local(path, "--stage"), "mode": mode})
+        files.append({"name": rel, "data": _read_local(path, "--stage", limit), "mode": mode})
+    if len(files) > staging.MAX_FILES:
+        die(f"--script and --stage include {len(files)} files, more than the daemon takes ({staging.MAX_FILES})")
     total = sum(len(f["data"]) for f in files)
-    if total > staging.limit_bytes():
+    if total > limit:
         die(f"--script and --stage total {total // (1024 * 1024)} MB, more than the daemon takes "
-            f"({staging.limit_bytes() // (1024 * 1024)} MB); fetch big inputs on the Spark instead")
-    return files, default_command
+            f"({limit // (1024 * 1024)} MB); fetch big inputs on the Spark instead")
+    return files, default_command, script_label
 
 
 def cmd_submit(args, wait: bool = False) -> int:
     command = list(args.command)
     if command and command[0] == "--":
         command = command[1:]
-    files, default_command = _staged_files(args)
+    files, default_command, script_label = _staged_files(args)
     if not command:
         if not default_command:
             die("no command given. Usage: dgxq submit [options] -- <command>")
@@ -197,9 +217,17 @@ def cmd_submit(args, wait: bool = False) -> int:
             die("a bench needs a clean tree: commit your changes, or pass --allow-dirty (the result is then marked "
                 "invalid). Nothing was queued.")
         files = [*files, *local_files]
+        if len(files) > staging.MAX_FILES:
+            die(f"staged files plus --checkout-local exceed {staging.MAX_FILES} files")
+        total = sum(len(f["data"]) for f in files)
+        if total > staging.limit_bytes():
+            die(f"staged files plus --checkout-local total {total // (1024 * 1024)} MB, more than the daemon takes "
+                f"({staging.limit_bytes() // (1024 * 1024)} MB)")
         if not args.json:
             state = "uncommitted changes included" if summary["dirty"] else "clean"
-            print(f"dgxq: checkout-local {summary['name']} at {summary['sha'][:12]} ({state})", file=sys.stderr)
+            shallow_tag = ", shallow snapshot" if summary.get("shallow") else ""
+            print(f"dgxq: checkout-local {summary['name']} at {summary['sha'][:12]} ({state}{shallow_tag})",
+                  file=sys.stderr)
             if summary["untracked"]:
                 print(f"dgxq: note: {len(summary['untracked'])} untracked file(s) were not uploaded; "
                       "git add them to include them", file=sys.stderr)
@@ -214,13 +242,17 @@ def cmd_submit(args, wait: bool = False) -> int:
                 if not item.strip().isdigit():
                     die(f"--after takes job ids, got {item!r}")
                 after_ids.append(int(item))
+    default_label = (
+        script_label
+        or (command[2].split()[0] if command[:2] == ["bash", "-lc"] and command[2].split()
+            else os.path.basename(command[0]))
+    )
     body = {
         "after_ids": after_ids or None,
         "argv": command,
         "cwd": cwd,
         "env": env,
-        "label": args.label or (command[2].split()[0] if command[:2] == ["bash", "-lc"] and command[2].split()
-                                else os.path.basename(command[0])),
+        "label": args.label or default_label,
         "project": args.project or os.environ.get("DGXQ_PROJECT") or (
             workspace_project(checkout) if checkout else (default_project(cwd) if cwd else None)),
         "checkout": checkout,
@@ -250,10 +282,11 @@ def cmd_submit(args, wait: bool = False) -> int:
         "check": not getattr(args, "no_check", False),  # preflight by default: a refusal now beats one after the wait
         "dry_run": bool(args.dry_run),
         "bench_fail_fast": bool(args.bench_fail_fast),
+        "crash_loop_guard": not getattr(args, "no_crash_loop_guard", False),
     }
     if files:
         body["files"] = [{"name": f["name"], "data": base64.b64encode(f["data"]).decode("ascii"),
-                          "mode": f["mode"]} for f in files]
+                          "mode": f.get("mode", "")} for f in files]
     if args.dry_run:
         result = api("POST", "/v1/jobs", body)
         if args.json:
@@ -289,11 +322,12 @@ def _follow_with_lease(job_id: int, lease: float) -> int:
     """Attached waits keep the job's lease alive. Keep retrying across brief network blips."""
     stop = threading.Event()
     interval = max(1.0, lease / 3)
+    beat_timeout = max(2.0, min(15.0, lease / 3))
 
     def beat() -> None:
         while not stop.wait(interval):
             try:
-                api("POST", f"/v1/jobs/{job_id}/heartbeat", {})
+                api("POST", f"/v1/jobs/{job_id}/heartbeat", {}, timeout=beat_timeout)
             except SystemExit as exc:
                 if exc.code in (EX_NOINPUT, EX_NOPERM, EX_USAGE):
                     return
@@ -337,6 +371,8 @@ def follow(job_id: int, show_logs: bool, slice_s: float | None = None) -> int:
                 got_data = True
             drained = chunk["next"] == offset
             offset = chunk["next"]
+            if deadline is not None and time.monotonic() >= deadline and job["state"] not in ("done", "failed", "cancelled", "lost"):
+                break
         if job["state"] in ("done", "failed", "cancelled", "lost"):
             job = api("GET", f"/v1/jobs/{job_id}")
             summary = (f"dgxq: #{job_id} {job['state']} exit={job['exit_code']} "
@@ -363,7 +399,8 @@ def follow(job_id: int, show_logs: bool, slice_s: float | None = None) -> int:
                   f"`dgxq wait {job_id} --slice {slice_s:g}`, or read it with `dgxq logs {job_id}`", file=sys.stderr)
             return EX_TEMPFAIL
         delay = 0.25 if got_data else min(1.0, delay * 1.5)
-        time.sleep(delay)
+        sleep_s = delay if deadline is None else min(delay, max(0.02, deadline - time.monotonic()))
+        time.sleep(sleep_s)
 
 
 def cmd_wait(args) -> int:
@@ -376,12 +413,18 @@ def cmd_logs(args) -> int:
     if args.follow:
         return follow(args.id, show_logs=True)
     offset = 0
+    cap: int | None = None
     while True:
         chunk = api("GET", f"/v1/jobs/{args.id}/logs?offset={offset}")
-        sys.stdout.write(chunk["data"])
-        if chunk["next"] == offset:
+        if cap is None and isinstance(chunk.get("size"), int):
+            cap = chunk["size"]
+        data = chunk["data"]
+        if data:
+            sys.stdout.write(data)
+        nxt = chunk["next"]
+        if nxt == offset or (cap is not None and nxt >= cap):
             return 0
-        offset = chunk["next"]
+        offset = nxt
 
 
 def cmd_cancel(args) -> int:
@@ -510,11 +553,11 @@ def cmd_retry(args) -> int:
         if not sep or not key:
             die(f"bad -e value {item!r}, expected KEY=VALUE")
         given[key] = value
-    # The shell variables a local submit forwards (PATH, CONDA_PREFIX, ...) are re-read from this shell, the same way
-    # the original submit read them. Anything else must be passed again with -e.
-    for name in old.get("env_names") or []:
-        if name not in given and name in FORWARD_ENV and name in os.environ:
-            given[name] = os.environ[name]
+    # Only forward shell variables from this machine when talking to a local daemon; never send laptop PATH to Spark.
+    if is_local(base_url()):
+        for name in old.get("env_names") or []:
+            if name not in given and name in FORWARD_ENV and name in os.environ:
+                given[name] = os.environ[name]
     missing = [name for name in old.get("env_names") or [] if name not in given]
     if missing:
         die(f"#{args.id} had environment variables {', '.join(missing)}. The queue never keeps their values, so pass "

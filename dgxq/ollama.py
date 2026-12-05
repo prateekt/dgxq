@@ -6,8 +6,10 @@ mistake an outage for a clean state.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -19,6 +21,7 @@ _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
 DISCOVER_TTL_S = 30.0
+_DISCOVER_LOCK = threading.Lock()
 _DISCOVERED = {"at": None, "urls": []}
 
 
@@ -31,27 +34,45 @@ def discover_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def invalidate_discovery() -> None:
+    """Drop the cached container Ollama list after stack start/stop/recreate so fresh IPs are seen immediately."""
+    with _DISCOVER_LOCK:
+        _DISCOVERED["at"] = None
+
+
 def discovered_urls() -> list[str]:
     """http://IP:11434 for running Ollama containers. Cached for DISCOVER_TTL_S so a `docker ps` is not paid per call."""
-    now = time.monotonic()
-    if _DISCOVERED["at"] is not None and now - _DISCOVERED["at"] < DISCOVER_TTL_S:
-        return list(_DISCOVERED["urls"])
-    from . import docker
-    try:
-        urls = [u.rstrip("/") for u in docker.ollama_urls_from_containers()]
-    except Exception:  # discovery is best effort; a docker problem must not take the configured endpoints down
-        urls = []
-    _DISCOVERED.update(at=now, urls=urls)
-    return list(urls)
+    with _DISCOVER_LOCK:
+        now = time.monotonic()
+        if _DISCOVERED["at"] is not None and now - _DISCOVERED["at"] < DISCOVER_TTL_S:
+            return list(_DISCOVERED["urls"])
+        from . import docker
+        try:
+            urls = [u.rstrip("/") for u in docker.ollama_urls_from_containers()]
+        except Exception:  # discovery is best effort; a docker problem must not take the configured endpoints down
+            urls = []
+        _DISCOVERED.update(at=time.monotonic(), urls=urls)
+        return list(urls)
+
+
+def configured_endpoints(extra=None) -> list[str]:
+    """Host/explicitly configured endpoints only (no container discovery)."""
+    if "DGXQ_OLLAMA_URLS" in os.environ:
+        configured = [u.strip().rstrip("/") for u in os.environ["DGXQ_OLLAMA_URLS"].split(",") if u.strip()]
+    else:
+        configured = [DEFAULT_URL]
+    out = []
+    for url in [*configured, *([extra] if extra else [])]:
+        url = url.rstrip("/")
+        if url not in out:
+            out.append(url)
+    return out
 
 
 def endpoints(extra=None) -> list[str]:
     """Configured endpoints (DGXQ_OLLAMA_URLS, comma separated; empty string means none), plus containers when
     discovery is on, plus extra."""
-    if "DGXQ_OLLAMA_URLS" in os.environ:
-        configured = [u.strip().rstrip("/") for u in os.environ["DGXQ_OLLAMA_URLS"].split(",") if u.strip()]
-    else:
-        configured = [DEFAULT_URL]
+    configured = configured_endpoints()
     if discover_enabled():
         configured = [*configured, *discovered_urls()]
     out = []
@@ -62,6 +83,16 @@ def endpoints(extra=None) -> list[str]:
     return out
 
 
+def _is_direct_host(host: str) -> bool:
+    if host in _LOOPBACK:
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        return addr.is_loopback or addr.is_private or addr.is_link_local
+    except ValueError:
+        return False
+
+
 def _call(url, path, payload=None, timeout=10.0):
     data = json.dumps(payload).encode() if payload is not None else None
     full = url.rstrip("/") + path
@@ -69,9 +100,9 @@ def _call(url, path, payload=None, timeout=10.0):
                                  headers={"Content-Type": "application/json"},
                                  method="POST" if payload is not None else "GET")
     host = (urllib.parse.urlsplit(full).hostname or "").lower()
-    opener = _NO_PROXY_OPENER if host in _LOOPBACK else urllib.request
+    direct = _is_direct_host(host)
     try:
-        with opener.open(req, timeout=timeout) if host in _LOOPBACK else urllib.request.urlopen(req, timeout=timeout) as resp:
+        with (_NO_PROXY_OPENER.open(req, timeout=timeout) if direct else urllib.request.urlopen(req, timeout=timeout)) as resp:
             return json.load(resp)
     except (urllib.error.URLError, OSError, ValueError):
         return None

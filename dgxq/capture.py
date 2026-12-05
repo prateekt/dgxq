@@ -187,6 +187,19 @@ def capture_containers(job_dir, rows: list[dict], collect=(), tail: int | None =
                 dest = dest_dir / f"{n}_{leaf}"
                 n += 1
             remaining_s = max(1.0, min(60.0, collect_deadline - time.monotonic()))
+            # Best-effort pre-copy size check so a multi-GB container artifact is rejected before copying to disk.
+            if match.get("running"):
+                du_ok, du_out = docker.exec_in(match["id"], ["du", "-sb", src], timeout=min(5.0, remaining_s))
+                if du_ok and du_out:
+                    try:
+                        est_bytes = int(du_out.split()[0])
+                        if total_collected_bytes + est_bytes > collect_cap:
+                            errors.append({"spec": spec, "container": match.get("name"),
+                                           "error": f"source size ({est_bytes // (1024 * 1024)} MB) exceeds collect cap "
+                                                    f"({collect_cap // (1024 * 1024)} MB)"})
+                            continue
+                    except (ValueError, IndexError):
+                        pass
             ok, err = docker.copy_from(match["id"], src, dest, timeout=remaining_s)
             if not ok:
                 _remove_path(dest)
@@ -212,8 +225,8 @@ def capture_containers(job_dir, rows: list[dict], collect=(), tail: int | None =
     return summary
 
 
-def read_artifact(job_dir, rel_path: str, max_bytes: int = DEFAULT_READ_BYTES) -> tuple[bytes, bool]:
-    """Read one artifact file inside `job_dir`. Refuses path traversal outside `job_dir`."""
+def resolve_artifact(job_dir, rel_path: str) -> Path:
+    """Resolve one artifact path inside `job_dir`. Refuses path traversal outside `job_dir`."""
     if not job_dir or not rel_path or "\0" in rel_path:
         raise ValueError("invalid artifact path")
     root = Path(job_dir).resolve()
@@ -222,6 +235,12 @@ def read_artifact(job_dir, rel_path: str, max_bytes: int = DEFAULT_READ_BYTES) -
         raise ValueError("artifact path escapes job directory")
     if not target.is_file():
         raise FileNotFoundError(f"artifact not found: {rel_path}")
+    return target
+
+
+def read_artifact(job_dir, rel_path: str, max_bytes: int = DEFAULT_READ_BYTES) -> tuple[bytes, bool]:
+    """Read one artifact file inside `job_dir`. Refuses path traversal outside `job_dir`."""
+    target = resolve_artifact(job_dir, rel_path)
     with open(target, "rb") as handle:
         data = handle.read(max_bytes + 1)
     truncated = len(data) > max_bytes

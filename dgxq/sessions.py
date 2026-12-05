@@ -7,11 +7,13 @@ fairness, bench barrier, holds, reservations, stack leases, container ownership,
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -30,18 +32,7 @@ DEFAULT_HOLD_MAX_ACTIVE = 2
 HOLD_WARN_S = 600.0  # an event this long before a held session expires, so what is inside can be extracted first
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PROTECTED_ENV_PREFIX = "DGXQ_"
-
-
-def _child_preexec(target: int):
-    """A preexec_fn that raises a step's own oom_score_adj to `target`, above what it inherits, so a runaway step dies
-    before the daemon. See common.child_oom_target for why this is not a reset to 0."""
-    def _raise_oom_score() -> None:
-        try:
-            with open("/proc/self/oom_score_adj", "w", encoding="ascii") as handle:
-                handle.write(f"{target}\n")
-        except OSError:
-            pass  # the step still runs; doctor reports the score it really has
-    return _raise_oom_score
+RUNNER = Path(__file__).with_name("runner.py")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -155,6 +146,10 @@ def _kill_group(proc: subprocess.Popen, grace_s: float = 3.0) -> bool:
         return True
     try:
         proc.wait(timeout=grace_s)
+        try:
+            os.killpg(pid, signal.SIGKILL)  # clean up any straggler children that ignored SIGTERM
+        except OSError:
+            pass
         return True
     except subprocess.TimeoutExpired:
         pass
@@ -177,23 +172,45 @@ def _append_line(path: Path, line: str) -> None:
         pass
 
 
+def _read_exit(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _resolve_step_cwd(step_cwd: str | None, default_cwd: str | None) -> str | None:
+    base = os.path.expanduser(default_cwd) if default_cwd else None
+    if not step_cwd:
+        return base
+    expanded = os.path.expanduser(step_cwd)
+    if not os.path.isabs(expanded) and base:
+        return str(Path(base) / expanded)
+    return expanded
+
+
 def _run_step(worker, job: dict, step: dict, job_dir: Path, env: dict, default_cwd: str | None,
-              session_log: Path, ttl_deadline: float) -> None:
+              session_log: Path, ttl_deadline: float, wake) -> float:
+    """Execute one session step via runner.py (no preexec_fn in the multi-threaded daemon).
+    Returns seconds spent thermally paused during this step so the caller can extend ttl_deadline."""
     job_id = job["id"]
     step_id = step["id"]
     seq = step["seq"]
+    kind = job.get("kind") or "gpu"
     steps_dir = job_dir / "steps"
     steps_dir.mkdir(parents=True, exist_ok=True)
     step_log = steps_dir / f"step-{seq:03d}.log"
+    step_exit = steps_dir / f"step-{seq:03d}.exit.json"
+    step_exit.unlink(missing_ok=True)
     worker.store.start_session_step(step_id, str(step_log))
 
-    step_cwd = step.get("cwd") or default_cwd
+    step_cwd = _resolve_step_cwd(step.get("cwd"), default_cwd)
     if step_cwd and not Path(step_cwd).is_dir():
         msg = f"cwd does not exist: {step_cwd}"
         step_log.write_text(msg + "\n", encoding="utf-8")
         worker.store.finish_session_step(step_id, "failed", 1, msg)
         _append_line(session_log, f"[step {seq:03d}] failed (cwd missing): {step_cwd}")
-        return
+        return 0.0
 
     # Prevent step env from overwriting dgxq tracking variables (DGXQ_RUN_ID, DGXQ_JOB_DIR, etc.).
     user_step_env = {k: v for k, v in (step.get("env") or {}).items() if not k.startswith(_PROTECTED_ENV_PREFIX)}
@@ -205,91 +222,126 @@ def _run_step(worker, job: dict, step: dict, job_dir: Path, env: dict, default_c
 
     try:
         with open(step_log, "wb") as handle:
+            # Launch via runner.py so child oom_score_adj and DGXQ_JOB_UMASK are set inside a fresh
+            # single-threaded process, avoiding preexec_fn fork() deadlock risk inside the daemon.
             proc = subprocess.Popen(
-                step["argv"], cwd=step_cwd, env=step_env,
+                [sys.executable, str(RUNNER), str(step_exit), "--", *step["argv"]],
+                cwd=step_cwd, env=step_env,
                 stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
                 start_new_session=True,
-                preexec_fn=_child_preexec(common.child_oom_target(common.read_oom_score() or 0, common.child_bump())),
             )
     except OSError as exc:
         msg = f"could not start command: {exc}"
         step_log.write_text(msg + "\n", encoding="utf-8")
         worker.store.finish_session_step(step_id, "failed", 127, msg)
         _append_line(session_log, f"[step {seq:03d}] failed (exit 127): {msg}")
-        return
+        return 0.0
 
     step_limit = step.get("timeout") or DEFAULT_STEP_TIMEOUT_S
     step_deadline = min(ttl_deadline, t0 + float(step_limit))
+    stall_s = job.get("stall_timeout")
     max_log = _env_float("DGXQ_LOG_MAX_MB", 512) * 1024 * 1024
     run_floor = _env_float("DGXQ_RUN_MEM_FLOOR_MB", 0)
-    low_mem_checks = 0
+    run_floor_hold_s = max(0.0, _env_float("DGXQ_RUN_MEM_FLOOR_HOLD_S", 3.0))
+    low_mem_since: float | None = None
+    log_seen = None
+    log_changed = t0
+    stall_hold = t0
+    paused_added = 0.0
     step_state = "done"
     step_reason = None
     killed = False
-    while proc.poll() is None:
-        worker.session_wake.clear()
-        resumed = worker.thermal.tick(job_id, proc.pid)
-        if resumed:
-            step_deadline = min(ttl_deadline, step_deadline + resumed)
-        paused = worker.thermal.is_paused(job_id)
-        if worker.stopping.is_set():
-            worker.thermal.release(job_id)
-            killed = True
-            step_state, step_reason = "lost", "daemon stopped"
-            break
-        if worker.store.is_cancel_requested(job_id):
-            worker.thermal.release(job_id)
-            killed = True
-            step_state, step_reason = "cancelled", "session cancelled"
-            break
-        if worker.store.session_end_requested(job_id):
-            worker.thermal.release(job_id)
-            killed = True
-            step_state, step_reason = "cancelled", "session ended"
-            break
-        now_m = time.monotonic()
-        if not paused and now_m >= step_deadline:
-            worker.thermal.release(job_id)
-            killed = True
-            step_state = "failed"
-            step_reason = "session TTL reached" if now_m >= ttl_deadline else f"step timed out after {step_limit:g}s"
-            break
-        try:
-            if step_log.stat().st_size > max_log:
+    try:
+        while proc.poll() is None:
+            wake.clear()
+            now_m = time.monotonic()
+            resumed = worker.thermal.tick(job_id, proc.pid, kind=kind)
+            if resumed:
+                paused_added += resumed
+                ttl_deadline += resumed
+                step_deadline = min(ttl_deadline, step_deadline + resumed)
+                stall_hold = now_m + (stall_s or 0)
+                log_changed = now_m
+            paused = worker.thermal.is_paused(job_id)
+            if worker.stopping.is_set():
                 worker.thermal.release(job_id)
                 killed = True
-                step_state, step_reason = "failed", f"step log size cap exceeded ({max_log / 1048576:.0f} MB)"
+                step_state, step_reason = "lost", "daemon stopped"
                 break
-        except OSError:
-            pass
-        if run_floor > 0:
-            avail = sysinfo.mem_available_mb()
-            low_mem_checks = low_mem_checks + 1 if avail is not None and avail < run_floor else 0
-            if low_mem_checks >= 2:
+            if worker.store.is_cancel_requested(job_id):
+                worker.thermal.release(job_id)
+                killed = True
+                step_state, step_reason = "cancelled", "session cancelled"
+                break
+            if worker.store.session_end_requested(job_id):
+                worker.thermal.release(job_id)
+                killed = True
+                step_state, step_reason = "cancelled", "session ended"
+                break
+            if not paused and now_m >= step_deadline:
                 worker.thermal.release(job_id)
                 killed = True
                 step_state = "failed"
-                step_reason = f"memory watchdog: {avail:.0f} MB available, floor {run_floor:.0f} MB"
+                step_reason = "session TTL reached" if now_m >= ttl_deadline else f"step timed out after {step_limit:g}s"
                 break
-        worker.session_wake.wait(0.1)
+            if stall_s and not paused and now_m > stall_hold and (now_m - log_changed) > stall_s:
+                worker.thermal.release(job_id)
+                killed = True
+                step_state, step_reason = "failed", f"stalled: no output for {stall_s:.0f}s"
+                break
+            try:
+                st = step_log.stat()
+                if st.st_size > max_log:
+                    worker.thermal.release(job_id)
+                    killed = True
+                    step_state, step_reason = "failed", f"step log size cap exceeded ({max_log / 1048576:.0f} MB)"
+                    break
+                seen = (st.st_size, st.st_mtime_ns)
+                if seen != log_seen:
+                    log_seen, log_changed = seen, now_m
+            except OSError:
+                pass
+            if run_floor > 0:
+                avail = sysinfo.mem_available_mb()
+                if avail is not None and avail < run_floor:
+                    if low_mem_since is None:
+                        low_mem_since = now_m
+                    elif now_m - low_mem_since >= run_floor_hold_s:
+                        worker.thermal.release(job_id)
+                        killed = True
+                        step_state = "failed"
+                        step_reason = f"memory watchdog: {avail:.0f} MB available, floor {run_floor:.0f} MB"
+                        break
+                else:
+                    low_mem_since = None
+            wake.wait(0.1)
+    finally:
+        worker.thermal.release(job_id)
     if killed:
         if not _kill_group(proc):
-            worker.quarantined = True
-            worker.store.add_event("alert", "stuck_process",
-                                   f"session #{job_id} step {seq} pid {proc.pid} ignored SIGKILL; GPU lane quarantined",
-                                   {"job": job_id, "step": step_id, "pid": proc.pid})
-    worker.thermal.release(job_id)
+            if kind != "light":
+                worker.quarantined = True
+            worker.store.add_event(
+                "alert", "stuck_process",
+                f"session #{job_id} step {seq} pid {proc.pid} ignored SIGKILL"
+                + ("; GPU lane quarantined" if kind != "light" else ""),
+                {"job": job_id, "step": step_id, "pid": proc.pid, "kind": kind},
+            )
     try:
         rc = proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        if not _kill_group(proc, grace_s=0.5):
+        if not _kill_group(proc, grace_s=0.5) and kind != "light":
             worker.quarantined = True
         rc = proc.poll()
+    rec = _read_exit(step_exit)
     if step_state == "done" and rc != 0:
         step_state = "failed"
+        if rec and rec.get("error"):
+            step_reason = rec["error"]
     worker.store.finish_session_step(step_id, step_state, rc, step_reason)
     elapsed = time.monotonic() - t0
     _append_line(session_log, f"[step {seq:03d}] {step_state} exit={rc} ({elapsed:.1f}s)")
+    return paused_added
 
 
 def run_session(worker, job: dict, job_dir: Path, env: dict, cwd: str | None,
@@ -305,7 +357,9 @@ def run_session(worker, job: dict, job_dir: Path, env: dict, cwd: str | None,
     t_start = time.monotonic()
     ttl_deadline = t_start + ttl_s
     last_active = t_start
+    last_active_wall = worker.store.clock()
     steps_ran = 0
+    wake = worker.session_wake.event_for(job_id) if hasattr(worker.session_wake, "event_for") else worker.session_wake
 
     def mark(name: str) -> None:
         """A stage mark, so `dgxq report` shows the time (and power, when sampled) of every step and of the holds
@@ -317,7 +371,6 @@ def run_session(worker, job: dict, job_dir: Path, env: dict, cwd: str | None,
                 pass
 
     def publish(state: str, active_step=None, idle_left: float | None = None):
-        now_wall = worker.store.clock()
         ttl_left = max(0.0, ttl_deadline - time.monotonic())
         info = {
             "ready": state == "open",
@@ -326,7 +379,7 @@ def run_session(worker, job: dict, job_dir: Path, env: dict, cwd: str | None,
             "ttl_s": ttl_s,
             "steps": steps_ran,
             "active_step": active_step,
-            "last_active_at": now_wall if active_step is not None or state == "open" else None,
+            "last_active_at": last_active_wall if state == "open" else None,
             "idle_left_s": None if hold else (
                 round(max(0.0, idle_left), 1) if idle_left is not None else round(idle_s, 1)),
             "ttl_left_s": round(ttl_left, 1),
@@ -344,77 +397,88 @@ def run_session(worker, job: dict, job_dir: Path, env: dict, cwd: str | None,
     mark("held" if hold else "open")
     last_publish = time.monotonic()
 
-    while True:
-        worker.session_wake.clear()
-        if worker.stopping.is_set():
-            worker.store.cancel_pending_session_steps(job_id, "daemon stopped")
-            publish("lost")
-            _append_line(log_path, f"[session #{job_id}] lost: daemon stopped")
-            return None, "lost", "daemon stopped while session was open"
-        if worker.store.is_cancel_requested(job_id):
-            worker.store.cancel_pending_session_steps(job_id, "session cancelled")
-            publish("cancelled")
-            _append_line(log_path, f"[session #{job_id}] cancelled")
-            return None, "cancelled", worker.store.cancel_reason(job_id)
-        if worker.store.session_end_requested(job_id):
-            worker.store.cancel_pending_session_steps(job_id, "session ended")
-            publish("closed")
-            _append_line(log_path, f"[session #{job_id}] closed by request ({steps_ran} step(s))")
-            return 0, "done", None
+    try:
+        while True:
+            wake.clear()
+            if worker.stopping.is_set():
+                worker.store.cancel_pending_session_steps(job_id, "daemon stopped")
+                publish("lost")
+                _append_line(log_path, f"[session #{job_id}] lost: daemon stopped")
+                return None, "lost", "daemon stopped while session was open"
+            if worker.store.is_cancel_requested(job_id):
+                worker.store.cancel_pending_session_steps(job_id, "session cancelled")
+                publish("cancelled")
+                _append_line(log_path, f"[session #{job_id}] cancelled")
+                return None, "cancelled", worker.store.cancel_reason(job_id)
+            if worker.store.session_end_requested(job_id):
+                worker.store.cancel_pending_session_steps(job_id, "session ended")
+                publish("closed")
+                _append_line(log_path, f"[session #{job_id}] closed by request ({steps_ran} step(s))")
+                return 0, "done", None
 
-        now_m = time.monotonic()
-        if now_m >= ttl_deadline:
-            worker.store.cancel_pending_session_steps(job_id, "session TTL reached")
-            publish("ttl_expired")
-            msg = f"session TTL reached ({ttl_s:g}s)"
-            _append_line(log_path, f"[session #{job_id}] {msg}")
-            worker.store.add_event("info", "session_ttl_closed", f"session #{job_id} {msg}", {"job": job_id, "steps": steps_ran})
-            return None, "failed", msg
+            now_m = time.monotonic()
+            if now_m >= ttl_deadline:
+                worker.store.cancel_pending_session_steps(job_id, "session TTL reached")
+                publish("ttl_expired")
+                msg = f"session TTL reached ({ttl_s:g}s)"
+                _append_line(log_path, f"[session #{job_id}] {msg}")
+                worker.store.add_event("info", "session_ttl_closed", f"session #{job_id} {msg}", {"job": job_id, "steps": steps_ran})
+                return None, "failed", msg
 
-        if hold and not warned_expiry and ttl_deadline - now_m <= min(HOLD_WARN_S, ttl_s / 2):
-            warned_expiry = True
-            left = max(0, int(ttl_deadline - now_m))
-            worker.store.add_event(
-                "warn", "hold_expiring",
-                f"held session #{job_id} ({job.get('owner') or 'anon'}) ends in {left // 60} min "
-                f"and its containers are removed then: extract what you need now",
-                {"job": job_id, "ttl_left_s": left})
+            if hold and not warned_expiry and ttl_deadline - now_m <= min(HOLD_WARN_S, ttl_s / 2):
+                warned_expiry = True
+                left = max(0, int(ttl_deadline - now_m))
+                worker.store.add_event(
+                    "warn", "hold_expiring",
+                    f"held session #{job_id} ({job.get('owner') or 'anon'}) ends in {left // 60} min "
+                    f"and its containers are removed then: extract what you need now",
+                    {"job": job_id, "ttl_left_s": left})
 
-        # A benchmark owns the box while it runs: a held session keeps what it has but starts no new step.
-        if hold and "bench" in worker.active.values():
-            publish("open", idle_left=idle_s)
-            worker.session_wake.wait(0.5)
-            continue
+            # A benchmark owns the box while it runs: a held session keeps what it has but starts no new step.
+            with worker.lock:
+                bench_active = "bench" in worker.active.values()
+            if hold and bench_active:
+                if now_m - last_publish >= 5.0:
+                    publish("open", idle_left=idle_s)
+                    last_publish = now_m
+                wake.wait(0.5)
+                continue
 
-        step = worker.store.next_session_step(job_id)
-        if step is not None:
-            publish("open", active_step={"id": step["id"], "seq": step["seq"], "argv": step["argv"]})
-            first = os.path.basename(step["argv"][0]) if step.get("argv") else "step"
-            mark(f"step-{step['seq']:03d} {first}")
-            _run_step(worker, job, step, job_dir, env, cwd, log_path, ttl_deadline)
-            steps_ran += 1
-            last_active = time.monotonic()
-            mark("held" if hold else "open")
-            publish("open", active_step=None, idle_left=idle_s)
-            last_publish = last_active
-            continue
+            step = worker.store.next_session_step(job_id)
+            if step is not None:
+                last_active_wall = worker.store.clock()
+                publish("open", active_step={"id": step["id"], "seq": step["seq"], "argv": step["argv"]})
+                first = os.path.basename(step["argv"][0]) if step.get("argv") else "step"
+                mark(f"step-{step['seq']:03d} {first}")
+                paused_added = _run_step(worker, job, step, job_dir, env, cwd, log_path, ttl_deadline, wake)
+                ttl_deadline += paused_added
+                steps_ran += 1
+                last_active = time.monotonic()
+                last_active_wall = worker.store.clock()
+                mark("held" if hold else "open")
+                publish("open", active_step=None, idle_left=idle_s)
+                last_publish = last_active
+                continue
 
-        idle_for = now_m - last_active
-        if not hold and idle_for >= idle_s:
-            msg = f"session closed after {idle_s:g}s idle"
-            publish("idle_closed", idle_left=0.0)
-            worker.store.cancel_pending_session_steps(job_id, msg)
-            _append_line(log_path, f"[session #{job_id}] {msg} ({steps_ran} step(s))")
-            worker.store.add_event("info", "session_idle_closed", f"session #{job_id} {msg}",
-                                   {"job": job_id, "steps": steps_ran})
-            return 0, "done", msg
+            idle_for = now_m - last_active
+            if not hold and idle_for >= idle_s:
+                msg = f"session closed after {idle_s:g}s idle"
+                publish("idle_closed", idle_left=0.0)
+                worker.store.cancel_pending_session_steps(job_id, msg)
+                _append_line(log_path, f"[session #{job_id}] {msg} ({steps_ran} step(s))")
+                worker.store.add_event("info", "session_idle_closed", f"session #{job_id} {msg}",
+                                       {"job": job_id, "steps": steps_ran})
+                return 0, "done", msg
 
-        if now_m - last_publish >= 5.0:
-            publish("open", idle_left=idle_s - idle_for)
-            last_publish = now_m
+            if now_m - last_publish >= 5.0:
+                publish("open", idle_left=idle_s - idle_for)
+                last_publish = now_m
 
-        if hold:
-            wait_for = min(0.2, max(0.02, ttl_deadline - now_m))
-        else:
-            wait_for = min(0.2, max(0.02, min(idle_s - idle_for, ttl_deadline - now_m)))
-        worker.session_wake.wait(wait_for)
+            if hold:
+                wait_for = min(0.2, max(0.02, ttl_deadline - now_m))
+            else:
+                wait_for = min(0.2, max(0.02, min(idle_s - idle_for, ttl_deadline - now_m)))
+            wake.wait(wait_for)
+    finally:
+        if hasattr(worker.session_wake, "discard"):
+            worker.session_wake.discard(job_id)

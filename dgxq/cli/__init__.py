@@ -208,6 +208,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="with --needs-stack: the env file docker compose reads (its variables, like a checkout's .env)")
         p.add_argument("--bench-fail-fast", action="store_true", dest="bench_fail_fast",
                        help="bench only: fail at once if the box is not quiet, instead of waiting for it")
+        p.add_argument("--no-crash-loop-guard", action="store_true", dest="no_crash_loop_guard",
+                       help="do not auto-fail the job if a container it starts enters a crash-restart loop")
         p.add_argument("command", nargs=argparse.REMAINDER, help="-- command and arguments")
         return p
 

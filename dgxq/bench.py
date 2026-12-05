@@ -58,7 +58,7 @@ def check_inputs(specs) -> tuple[bool, str | None, list]:
         if sep and len(tail) == 64 and all(c in "0123456789abcdefABCDEF" for c in tail):
             path, want = head, tail
         entry = {"path": path, "sha256": None, "ok": False}
-        p = Path(path)
+        p = Path(os.path.expanduser(path))
         if not p.is_file():
             entry["error"] = "missing"
             details.append(entry)
@@ -341,6 +341,18 @@ class BenchRun:
         if not ok:
             self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
             return False, reason
+        # Check for blocking stacks BEFORE unloading models so a held session's stack fails fast without
+        # needlessly evicting a resident 122B model.
+        own = [(self.job.get("stack") or {}).get("project")]
+        allow = [p for p in own if p]
+        if (not self.job.get("allow_noisy")
+                and (self.job.get("bench_fail_fast") or (self.job.get("bench_wait") is None and not self._can_clear()))):
+            blocking = other_stacks(allow)
+            if blocking:
+                ok, reason = self.wait_quiet()
+                self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
+                if not ok:
+                    return False, reason
         ok, reason = self.unload_others()
         if not ok:
             self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
@@ -384,10 +396,12 @@ class BenchRun:
         own = [(self.job.get("stack") or {}).get("project")]  # the stack this bench asked for is the system under test
         allow = [p for p in own if p]
         offenders = quiet_check(allow_projects=allow)
-        # Waiting only helps when something will end. With --bench-fail-fast, or with no --bench-wait given and nothing
-        # dgxq runs or holds (an unmanaged stack or process is the offender), there is nothing to wait for.
-        if offenders and not self.job.get("allow_noisy") and (
-                self.job.get("bench_fail_fast") or (self.job.get("bench_wait") is None and not self._can_clear())):
+        # Waiting only helps when something will end. With --allow-noisy (already opting to run despite noise),
+        # --bench-fail-fast, or with no --bench-wait given and nothing short-lived dgxq runs or holds, do not wait.
+        if offenders and (
+                self.job.get("allow_noisy")
+                or self.job.get("bench_fail_fast")
+                or (self.job.get("bench_wait") is None and not self._can_clear())):
             deadline = time.monotonic()
         while offenders and time.monotonic() < deadline and not self.should_stop():
             time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
@@ -411,9 +425,11 @@ class BenchRun:
         return True, None
 
     def _can_clear(self) -> bool:
-        """True when a dgxq job or a hold could end and free the box: then waiting for it is worth the time."""
+        """True when a non-hold dgxq job or a box hold could end soon and free the box.
+        Held sessions stay up for hours until released by a person/agent, so waiting 10 minutes rarely helps."""
         try:
-            others = [j for j in self.store.running() if j["id"] != self.job["id"]]
+            others = [j for j in self.store.running()
+                      if j["id"] != self.job["id"] and not (j.get("session") or {}).get("hold")]
             return bool(others) or self.store.hold() is not None
         except Exception:  # cannot tell: keep the patient behaviour, the wait is bounded anyway
             return True
@@ -486,6 +502,8 @@ class BenchRun:
             invalid.append("power unreadable during run")
         for item in self.recorder.contamination:
             invalid.append(f"{item['kind']}: {item['detail']}")
+        if self.recorder.unreadable > 0:
+            invalid.append(f"unreadable_gpu_apps: nvidia-smi compute-apps failed {self.recorder.unreadable} time(s)")
         if self.quiet_offenders:
             # Only a run that went ahead despite the offenders was "allowed"; a refused run just failed.
             allowed = " (allowed by --allow-noisy)" if self.job.get("allow_noisy") else ""

@@ -101,11 +101,18 @@ def write(home, files: list[dict]) -> dict:
     target = Path(home) / rel
     try:
         target.mkdir(parents=True, mode=0o700)
+        os.chmod(target, 0o700)
         records = []
         for item in files:
             path = target / item["name"]
-            path.write_bytes(item["data"])
-            os.chmod(path, 0o700 if item["mode"] == "x" else 0o600)
+            file_mode = 0o700 if item["mode"] == "x" else 0o600
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, file_mode)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(item["data"])
+            except Exception:
+                raise
+            os.chmod(path, file_mode)
             records.append({"name": item["name"], "sha256": item["sha256"], "bytes": item["bytes"],
                             "mode": item["mode"]})
     except OSError as exc:
@@ -160,7 +167,10 @@ def sweep(home, store, ttl_s: float, now: float | None = None) -> int:
         rel = f"staging/{path.name}"
         if not path.is_dir() or not DIR_OK.match(rel) or rel in in_use:
             continue
-        if now - path.stat().st_mtime > ttl_s:
-            shutil.rmtree(path, ignore_errors=True)
-            removed += 1
+        try:
+            if now - path.stat().st_mtime > ttl_s:
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
+        except FileNotFoundError:
+            pass
     return removed

@@ -57,6 +57,8 @@ def _allow_matches(repo: str, prefix: str) -> bool:
         r_path = rp.path.rstrip("/")
         return not p_path or r_path == p_path or r_path.startswith(p_path + "/")
     if prefix.startswith("git@") or (":" in prefix and not prefix.startswith("/")):
+        if ".." in Path(repo.split(":", 1)[-1]).parts:
+            return False
         p = prefix.rstrip("/")
         return repo == p or repo.startswith(p + "/") or (prefix.endswith(":") and repo.startswith(prefix))
     # Local filesystem path
@@ -186,8 +188,8 @@ else:
 
 
 def github_askpass() -> Path | None:
-    """The helper git uses for https://github.com, written beside the token file. None when no token is configured.
-    A token file that is not mode 600 is refused before git runs."""
+    """The helper git uses for https://github.com, written atomically beside the token file. None when no token is
+    configured. A token file that is not mode 600 is refused before git runs."""
     problem = github_token_problem()
     if problem:
         raise WorkspaceError(problem + "; fix the mode or remove the file. Nothing was fetched")
@@ -195,8 +197,23 @@ def github_askpass() -> Path | None:
     if not path.is_file():
         return None
     helper = path.parent / "github-askpass"
-    helper.write_text("#!" + sys.executable + "\n" + _ASKPASS_BODY)
-    os.chmod(helper, 0o700)
+    expected = "#!" + sys.executable + "\n" + _ASKPASS_BODY
+    try:
+        if helper.is_file() and (helper.stat().st_mode & 0o777) == 0o700 and helper.read_text() == expected:
+            return helper
+    except OSError:
+        pass
+    # Atomic temp-file + os.replace avoids ETXTBSY when concurrent git processes execute the helper.
+    tmp = path.parent / f".github-askpass.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(expected)
+        os.chmod(tmp, 0o700)
+        os.replace(tmp, helper)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
     return helper
 
 
@@ -205,9 +222,11 @@ def _scrub(text: str) -> str:
     return re.sub(r"(https?://)(?:[^/\s:@]+:[^/\s@]+@)", r"\1", text or "")
 
 
-def _git(args, cwd=None, timeout=300.0):
+def _git(args, cwd=None, timeout=300.0, use_askpass: bool | None = None):
     env = {**clean_env(), "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file:https:ssh:git", "LC_ALL": "C"}
-    helper = github_askpass()
+    if use_askpass is None:
+        use_askpass = any(isinstance(a, str) and a.startswith("https://github.com/") for a in args)
+    helper = github_askpass() if use_askpass else None
     if helper is None:
         env["GIT_ASKPASS"] = "true"
     else:
@@ -222,8 +241,8 @@ def _git(args, cwd=None, timeout=300.0):
     return out.returncode, _scrub(out.stdout).strip(), _scrub(out.stderr).strip()
 
 
-def _must(args, cwd=None, timeout=300.0, what=None):
-    rc, out, err = _git(args, cwd, timeout)
+def _must(args, cwd=None, timeout=300.0, what=None, use_askpass: bool = False):
+    rc, out, err = _git(args, cwd, timeout, use_askpass=use_askpass)
     if rc != 0:
         raise WorkspaceError(f"{what or 'git ' + args[0]} failed: {_scrub(err or out)[-400:]}")
     return out
@@ -247,13 +266,14 @@ def mirror_path(home, repo: str) -> Path:
 
 def sync_mirror(home, repo: str) -> Path:
     mirror = mirror_path(home, repo)
+    https_github = repo.lower().startswith("https://") and "github.com" in repo.lower()
     with _lock(mirror):
         if (mirror / "HEAD").exists():
-            _must(["remote", "update", "--prune"], cwd=mirror, what=f"fetching {repo}")
+            _must(["remote", "update", "--prune"], cwd=mirror, what=f"fetching {repo}", use_askpass=https_github)
         else:
             tmp = mirror.with_name(mirror.name + ".tmp")
             shutil.rmtree(tmp, ignore_errors=True)
-            _must(["clone", "--mirror", "--", repo, str(tmp)], what=f"cloning {repo}")
+            _must(["clone", "--mirror", "--", repo, str(tmp)], what=f"cloning {repo}", use_askpass=https_github)
             tmp.rename(mirror)
     return mirror
 
@@ -361,8 +381,15 @@ def prune_local_refs(home, store, now: float, ttl_s: float) -> int:
         if not seen.is_dir():
             continue
         with _lock(mirror):
-            expired = [marker for marker in seen.iterdir()
-                       if marker.name not in live and now - marker.stat().st_mtime > ttl_s]
+            expired = []
+            for marker in seen.iterdir():
+                if marker.name in live:
+                    continue
+                try:
+                    if now - marker.stat().st_mtime > ttl_s:
+                        expired.append(marker)
+                except FileNotFoundError:
+                    pass
             if not expired:
                 continue
             for marker in expired:
@@ -458,7 +485,11 @@ def _evict_to_cap(home, store, work_root: Path, cap_bytes: float) -> int:
         job = store.get(int(path.name))
         if job is not None and job["state"] in ("queued", "running"):
             continue
-        finished.append(((job or {}).get("ended_at") or path.stat().st_mtime, int(path.name), path))
+        try:
+            ended = (job or {}).get("ended_at") or path.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        finished.append((ended, int(path.name), path))
     evicted = 0
     for _ended, job_id, path in sorted(finished):
         if total <= cap_bytes:
@@ -506,10 +537,13 @@ def sweep(home, store, now: float | None = None) -> dict:
             job = store.get(int(path.name))
             if job is not None and job["state"] in ("queued", "running"):
                 continue
-            ended = (job or {}).get("ended_at") or path.stat().st_mtime
+            try:
+                ended = (job or {}).get("ended_at") or path.stat().st_mtime
+            except FileNotFoundError:
+                continue
             if now - ended > ttl and remove_work(home, int(path.name)):
                 report["worktrees_removed"] += 1
-        cap_mb = _float_env("DGXQ_WORK_MAX_MB", 0)
+        cap_mb = _float_env("DGXQ_WORK_MAX_MB", 512)
         if cap_mb > 0:
             report["worktrees_evicted"] = _evict_to_cap(home, store, work_root, cap_mb * 1024 * 1024)
             report["worktrees_removed"] += report["worktrees_evicted"]
@@ -520,10 +554,13 @@ def sweep(home, store, now: float | None = None) -> dict:
                 continue
             with _lock(path):
                 marker = path / ".dgxq-ok"
-                if marker.exists() and now - marker.stat().st_mtime > venv_ttl:
-                    shutil.rmtree(path, ignore_errors=True)
-                    report["venvs_removed"] += 1
-                elif not marker.exists() and now - path.stat().st_mtime > 3600:
-                    shutil.rmtree(path, ignore_errors=True)
-                    report["venvs_removed"] += 1
+                try:
+                    if marker.exists() and now - marker.stat().st_mtime > venv_ttl:
+                        shutil.rmtree(path, ignore_errors=True)
+                        report["venvs_removed"] += 1
+                    elif not marker.exists() and now - path.stat().st_mtime > 3600:
+                        shutil.rmtree(path, ignore_errors=True)
+                        report["venvs_removed"] += 1
+                except FileNotFoundError:
+                    pass
     return report

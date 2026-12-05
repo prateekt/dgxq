@@ -35,7 +35,7 @@ RECOMMENDATIONS = [
 def _satisfied(item_id: str, state: dict) -> bool:
     if item_id == "daemon-oom-priority":
         score = state.get("daemon_oom")
-        return score is not None and score <= 0
+        return score is not None and score < 0
     if item_id == "earlyoom":
         return bool(state.get("earlyoom"))
     if item_id == "mem-floors":
@@ -45,7 +45,7 @@ def _satisfied(item_id: str, state: dict) -> bool:
 
 def recommendations(state: dict | None = None) -> list[dict]:
     """Advice for this host. With `state` (the live readings `doctor` took), items the host already satisfies are
-    dropped: a daemon score at or below 0, earlyoom running, and memory floors set."""
+    dropped: a negative daemon OOM score, earlyoom running, and memory floors set."""
     items = [dict(item) for item in RECOMMENDATIONS]
     if state is not None:
         items = [i for i in items if not _satisfied(i["id"], state)]

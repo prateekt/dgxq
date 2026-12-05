@@ -56,6 +56,13 @@ REASON_RULES = [
     ("refused_memory", re.compile(r"^memory admission|^model .* needs \d+ MB"), "not enough memory to start",
      "`dgxq models` shows what holds memory; `dgxq fit MODEL` says what fits"),
     ("refused_disk", re.compile(r"^disk admission"), "not enough disk space to start", "`dgxq doctor` shows free disk"),
+    ("crash_loop", re.compile(r"crash-?loop|restart loop", re.I),
+     "a container entered a crash-restart loop",
+     "check the offending container's logs (`dgxq artifacts <id>` or `dgxq containers --logs SERVICE`) and fix the "
+     "startup error before resubmitting"),
+    ("session_ttl", re.compile(r"session TTL reached", re.I),
+     "the session reached its lifetime limit",
+     "start a new session with a longer --ttl, or extract artifacts before the limit"),
     ("timeout", re.compile(r"timed out|timeout", re.I), "it ran past its time limit",
      "raise --timeout, or use `dgxq progress` and `--stall-timeout` so a slow job can be told from a stuck one"),
     ("stalled", re.compile(r"stall|no output", re.I), "it stopped writing output",
@@ -68,13 +75,13 @@ REASON_RULES = [
 def _not_found_hint(name: str, command: bool) -> str:
     """A missing command, a laptop path, and a relative dataset path are three different mistakes."""
     if command:
-        return ("that command is not on the Spark. Use a program that exists there, and `--check` to catch this "
+        return ("that command is not on the Spark. Use a program that exists there, and `--dry-run` catches this "
                 "before queueing")
     if name.startswith(("/Users/", "C:", "c:\\")):
-        return ("a path on your laptop does not exist on the Spark. Use --checkout so the code is there, an absolute "
-                "path on the Spark, and `--check` to catch this before queueing")
+        return ("a path on your laptop does not exist on the Spark. Use --checkout-local or --checkout so the code "
+                "is there, or an absolute path on the Spark")
     if name.startswith("/"):
-        return (f"{name} is not on the Spark. Use a path that exists there, and `--check` to catch this before queueing")
+        return f"{name} is not on the Spark. Use a path that exists there; `--dry-run` checks paths before queueing"
     return (f"{name} is missing under the job's directory. It is a dataset file, not a laptop path. Point the job's "
             "data directory at the folder that contains it, or pass --require-manifest MANIFEST so a missing file is "
             "refused before the job is queued")
@@ -105,12 +112,14 @@ def classify(job: dict) -> dict | None:
                 file_path, command = found.groups()
                 hint = _not_found_hint((file_path or command or "").strip(), bool(command and not file_path))
             return {"kind": kind, "summary": summary.format(groups[0].strip()[:80]), "hint": hint, "fast": fast}
-    if job.get("exit_code") == 137:
-        return {"kind": "killed", "summary": "killed (exit 137)",
-                "hint": "usually the kernel's out-of-memory killer; `dgxq fit MODEL` before queueing", "fast": fast}
+    if job.get("exit_code") in (137, -9):
+        code = job["exit_code"]
+        return {"kind": "killed", "summary": f"killed (exit {code})",
+                "hint": "usually the kernel's out-of-memory killer (SIGKILL); `dgxq fit MODEL` before queueing",
+                "fast": fast}
     if fast:
         return {"kind": "setup", "summary": "it failed within seconds, before doing any work",
-                "hint": "look at the first lines of the log; `--check` catches a missing command, directory or "
+                "hint": "look at the first lines of the log; `--check` (`--dry-run`) catches a missing command, directory or "
                         "input before the job is queued", "fast": True}
     return None
 

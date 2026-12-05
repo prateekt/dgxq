@@ -61,7 +61,7 @@ def find(apps, exclude=None, endpoints=None, grace=None) -> list[dict]:
                if runtimes.is_ollama_process(pid, name) and not (exclude and exclude(pid)) and not in_container(pid)]
     if not runners:
         return []
-    urls = ollama.endpoints() if endpoints is None else endpoints
+    urls = ollama.configured_endpoints() if endpoints is None else endpoints
     if not urls:
         return []
     for url in urls:

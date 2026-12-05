@@ -27,20 +27,66 @@ state="${DGXQ_STATE_DIR:-$HOME/.local/state/dgxq}"
 say() { echo "[activate] $*"; }
 refuse() { echo "[activate] refusing: $*" >&2; exit 1; }
 
-# Prevent concurrent activations (portable mkdir lock works on Linux and macOS).
+# Prevent concurrent activations (portable mkdir lock with stale-lock recovery).
 mkdir -p "$state"
 lockdir="$state/deploy.lock.d"
-if ! mkdir "$lockdir" 2>/dev/null; then
+acquire_lock() {
+  if mkdir "$lockdir" 2>/dev/null; then
+    printf '%s\n' "$$" > "$lockdir/pid" 2>/dev/null || true
+    return 0
+  fi
+  # Recover from a killed/crashed prior activate.sh (dead PID, or empty lockdir older than 60s).
+  local old_pid=""
+  if [ -f "$lockdir/pid" ]; then
+    old_pid="$(cat "$lockdir/pid" 2>/dev/null || true)"
+  fi
+  if [ -n "$old_pid" ] && [ "$old_pid" != "$$" ]; then
+    if ! kill -0 "$old_pid" 2>/dev/null; then
+      say "recovering stale deploy lock from dead pid $old_pid"
+      rm -rf "$lockdir" 2>/dev/null || true
+      if mkdir "$lockdir" 2>/dev/null; then
+        printf '%s\n' "$$" > "$lockdir/pid" 2>/dev/null || true
+        return 0
+      fi
+    fi
+  elif [ -z "$old_pid" ] && [ -d "$lockdir" ]; then
+    local stale=0
+    stale="$(python3 - "$lockdir" <<'PY' 2>/dev/null || echo 0
+import os, sys, time
+try:
+    age = time.time() - os.path.getmtime(sys.argv[1])
+    print(1 if age > 60 else 0)
+except OSError:
+    print(0)
+PY
+)"
+    if [ "$stale" = "1" ]; then
+      say "recovering stale pid-less deploy lock ($lockdir)"
+      rm -rf "$lockdir" 2>/dev/null || true
+      if mkdir "$lockdir" 2>/dev/null; then
+        printf '%s\n' "$$" > "$lockdir/pid" 2>/dev/null || true
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+if ! acquire_lock; then
   refuse "another deploy is already in progress ($lockdir)"
 fi
 drained_by_us=0
+lock_cleaned=0
 cleanup_lock() {
+  [ "$lock_cleaned" = 1 ] && return 0
+  lock_cleaned=1
   if [ "$drained_by_us" = 1 ]; then
     "$dgxq_bin" resume >/dev/null 2>&1 </dev/null || true
+    drained_by_us=0
   fi
+  rm -f "$lockdir/pid" 2>/dev/null || true
   rmdir "$lockdir" 2>/dev/null || true
 }
-trap cleanup_lock EXIT
+trap cleanup_lock EXIT INT TERM HUP
 
 running_jobs() { "$dgxq_bin" status 2>/dev/null </dev/null | grep -cE '^RUNNING +#[0-9]' || true; }
 
@@ -108,14 +154,42 @@ version_of() { sed -n 's/^__version__ = "\(.*\)"/\1/p' "$1/dgxq/__init__.py" | h
 want="$(version_of "$cur")"
 tries="$(awk -v w="$HEALTH_WAIT_S" -v p="$HEALTH_POLL_S" 'BEGIN { n = int(w / p); if (n < 1) n = 1; print n }')"
 
-# healthy_as VERSION EXPECTED_SHA: the daemon's first status line names VERSION, the live tree's VERSION file is
-# EXPECTED_SHA (when given), and the endpoints answer with a status the client accepts.
+# healthy_as VERSION EXPECTED_SHA: when the daemon supports `status --json`, verify live daemon.version and
+# daemon.sha directly from the running process (not merely on-disk VERSION). Fall back to text status only when
+# status --json returns plain text (older clients or stub binaries).
 healthy_as() {
-  local version="$1" expect_sha="$2" first rc
-  first="$("$dgxq_bin" status 2>/dev/null </dev/null | head -1)" || return 1
-  case "$first" in "dgxq $version "*) ;; *) return 1 ;; esac
-  if [ -n "$expect_sha" ] && [ "$(cat "$cur/VERSION" 2>/dev/null || true)" != "$expect_sha" ]; then
+  local version="$1" expect_sha="$2" status_out first live_res rc
+  status_out="$("$dgxq_bin" status --json 2>/dev/null </dev/null)" || return 1
+  live_res="$(python3 - "$version" "$expect_sha" <<'PY' <<<"$status_out" 2>/dev/null || echo fallback
+import json, sys
+want_v, want_sha = sys.argv[1], sys.argv[2]
+raw = sys.stdin.read().strip()
+if not raw.startswith("{"):
+    print("fallback"); sys.exit(0)
+try:
+    data = json.loads(raw)
+except Exception:
+    print("fallback"); sys.exit(0)
+if not isinstance(data, dict):
+    print("fallback"); sys.exit(0)
+daemon = data.get("daemon") or {}
+if daemon.get("version") != want_v:
+    print("fail"); sys.exit(0)
+if want_sha:
+    live_sha = str(daemon.get("sha") or "")
+    if not live_sha or not (live_sha == want_sha or live_sha.startswith(want_sha) or want_sha.startswith(live_sha)):
+        print("fail"); sys.exit(0)
+print("ok")
+PY
+)"
+  if [ "$live_res" = "fail" ]; then
     return 1
+  elif [ "$live_res" != "ok" ]; then
+    first="$("$dgxq_bin" status 2>/dev/null </dev/null | head -1)" || return 1
+    case "$first" in "dgxq $version "*) ;; *) return 1 ;; esac
+    if [ -n "$expect_sha" ] && [ "$(cat "$cur/VERSION" 2>/dev/null || true)" != "$expect_sha" ]; then
+      return 1
+    fi
   fi
   "$dgxq_bin" free >/dev/null 2>&1 </dev/null
   rc=$?

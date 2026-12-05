@@ -57,12 +57,18 @@ def run_estimate(store, label: str | None, kind: str, samples: int = 10, history
 
 def queued_eta(store, running: list[dict], queued: list[dict]) -> dict[int, float | None]:
     """Seconds until each queued job is expected to start, assuming history repeats. Only the exclusive GPU lane
-    (gpu and bench) serialises; light jobs are estimated from their own history."""
+    (gpu and bench) serialises; light jobs wait only for a running bench or when light slots are full."""
     eta: dict[int, float | None] = {}
     if not queued:
         return eta
     history = _load_history(store, limit=200)
     gpu_busy = [j for j in running if (j.get("kind") or "gpu") in ("gpu", "bench")]
+    bench_busy = [j for j in running if (j.get("kind") or "gpu") == "bench"]
+    light_busy = [j for j in running if (j.get("kind") or "gpu") == "light" and not (j.get("session") or {}).get("hold")]
+    try:
+        light_cap = max(1, int(float(os.environ.get("DGXQ_LIGHT_CONCURRENCY", "2"))))
+    except ValueError:
+        light_cap = 2
     t = 0.0
     for job in gpu_busy:
         left = job.get("progress_eta_s")  # what the job itself reports beats what history says
@@ -71,27 +77,56 @@ def queued_eta(store, running: list[dict], queued: list[dict]) -> dict[int, floa
             continue
         est = _estimate_from_history(history, job["label"], job.get("kind") or "gpu")
         t += max(0.0, (est or 0.0) - (job.get("run_s") or 0.0))
+    bench_left = 0.0
+    for job in bench_busy:
+        left = job.get("progress_eta_s")
+        if left is not None:
+            bench_left += left
+        else:
+            est = _estimate_from_history(history, job["label"], "bench")
+            bench_left += max(0.0, (est or 0.0) - (job.get("run_s") or 0.0))
+    light_slots = sorted(
+        max(0.0, (j.get("progress_eta_s") if j.get("progress_eta_s") is not None else
+                  ((_estimate_from_history(history, j["label"], "light") or 0.0) - (j.get("run_s") or 0.0))))
+        for j in light_busy
+    )
+    light_slots = light_slots + [0.0] * max(0, light_cap - len(light_slots))
+    light_slots.sort()
+    bench_barrier = bench_left
     for job in queued:
         kind = job.get("kind") or "gpu"
         est = _estimate_from_history(history, job["label"], kind)
         if kind == "light":
-            eta[job["id"]] = 0.0 if est is None else round(est, 1)
+            wait_s = max(bench_barrier, light_slots[0] if light_slots else 0.0)
+            eta[job["id"]] = round(wait_s, 1)
+            if light_slots and not (job.get("session") or {}).get("hold"):
+                light_slots[0] = wait_s + (est or 0.0)
+                light_slots.sort()
             continue
         eta[job["id"]] = round(t, 1)
         t += est or 0.0
+        if kind == "bench":
+            bench_barrier = max(bench_barrier, t)
     return eta
 
 
-def artifacts(job_dir) -> list[dict]:
+def artifacts(job_dir, max_files: int | None = None) -> list[dict]:
     """Files a job left in $DGXQ_JOB_DIR, with sizes. Subdirectories are listed by their files.
 
-    Symlinks escaping job_dir are skipped so host file metadata cannot leak."""
+    Symlinks escaping job_dir are skipped so host file metadata cannot leak. Bounded to prevent OOM on huge dirs."""
     root = Path(job_dir) if job_dir else None
     if root is None or not root.is_dir():
         return []
+    if max_files is None:
+        try:
+            max_files = max(100, int(float(os.environ.get("DGXQ_ARTIFACTS_MAX_FILES", "2000"))))
+        except ValueError:
+            max_files = 2000
     resolved_root = root.resolve()
     rows = []
     for path in sorted(root.rglob("*")):
+        if len(rows) >= max_files:
+            break
         if path.is_symlink():
             try:
                 if not path.resolve().is_relative_to(resolved_root):
@@ -176,8 +211,12 @@ function heldCell(j){
   return `<b class=warn>HELD</b> ${esc(spec.reason || "")}${ttl != null ? " (" + left(ttl) + " left)" : ""}`;
 }
 function thermalChip(th){
-  if (!th || th.temp_c == null) return `<span class="chip bad">temperature unreadable</span>`;
-  const mode = th.mode || "gate";
+  const mode = (th && th.mode) || "gate";
+  if (!th || th.temp_c == null) {
+    return mode === "off"
+      ? `<span class="chip muted">thermal: off</span>`
+      : `<span class="chip bad">temperature unreadable</span>`;
+  }
   const hot = (th.hot_sources || []).length > 0 || th.start_gate_closed;
   const cls = mode === "off" ? "muted" : (hot ? "bad" : "ok");
   const sensors = [];
@@ -189,19 +228,26 @@ function thermalChip(th){
   return `<span class="chip ${cls}">temperature: ${label} (${esc(mode)})</span>` +
     `<span class=chip>thermal-paused: ${paused}</span>${gate}`;
 }
+let inFlight = false;
 async function refresh(){
+  if (inFlight) return;
+  inFlight = true;
   try {
     const [s, ev] = await Promise.all([get("/v1/status"), get("/v1/events?limit=40").catch(() => ({events: []}))]);
     document.getElementById("err").textContent = "";
     const d = s.daemon || {};
+    const holdChip = s.hold ? `<span class="chip warn"><b>HOLD</b> ${esc(s.hold.reason || "")} (${left(s.hold.until - Date.now()/1000)} left)</span>` : "";
+    const resChip = (s.reservations || []).length ? `<span class="chip warn">reservations: ${s.reservations.length}</span>` : "";
     const head = `<p><span class=chip>control: <b>${esc(s.control)}</b></span>` +
       `<span class=chip>daemon ${esc(d.version || "?")}${d.sha ? " @ " + esc(d.sha) : ""}</span>` +
-      `${thermalChip(s.thermal)}</p>`;
+      `${thermalChip(s.thermal)}${holdChip}${resChip}</p>`;
     const pausedSet = new Set((s.thermal && s.thermal.paused_jobs) || []);
-    const run = (s.running_all || []).map(j =>
-      `<tr><td>#${esc(j.id)}</td><td>${esc(j.label)}${pausedSet.has(j.id) ? ' <b class=bad>[THERMALLY PAUSED]</b>' : ""}</td><td>${esc(j.owner)}</td><td>${esc(j.kind)}</td>` +
+    const run = (s.running_all || []).map(j => {
+      const cl = (j.metrics && j.metrics.crash_loop) ? ` <b class=bad>[CRASH-LOOP: ${esc(j.metrics.crash_loop.container)}]</b>` : "";
+      return `<tr><td>#${esc(j.id)}</td><td>${esc(j.label)}${pausedSet.has(j.id) ? ' <b class=bad>[THERMALLY PAUSED]</b>' : ""}${cl}</td><td>${esc(j.owner)}</td><td>${esc(j.kind)}</td>` +
       `<td>${Math.round(Number(j.run_s) || 0)} s</td><td>${left(j.timeout_remaining_s)}${risk(j)}</td>` +
-      `<td>${short(j.progress)}</td><td>${heldCell(j)}</td></tr>`).join("");
+      `<td>${short(j.progress)}</td><td>${heldCell(j)}</td></tr>`;
+    }).join("");
     const rows = (s.queued || []).map(j =>
       `<tr><td>#${esc(j.id)}</td><td>${esc(j.label)}</td><td>${esc(j.owner)}</td><td>${esc(j.kind)}</td>` +
       `<td>${esc(j.eta_s ?? "")}</td></tr>`).join("");
@@ -216,6 +262,7 @@ async function refresh(){
       `<h3>recent warnings and alerts</h3><table><tr><th>level</th><th>kind</th><th>message</th><th>when</th></tr>` +
       `${alerts || "<tr><td colspan=4 class=muted>none</td></tr>"}</table>`;
   } catch (e) { document.getElementById("err").textContent = e.message; }
+  finally { inFlight = false; }
 }
 setInterval(() => { if (token) refresh(); }, 5000);
 if (token) refresh();

@@ -25,15 +25,63 @@ def _run(args, timeout=30.0):
         return None, ""
 
 
-def _run_full(args, timeout=30.0):
-    """(returncode, stdout, stderr), or (None, "", reason) when docker is missing or hangs."""
+def _run_full(args, timeout=30.0, stop_wanted=None, on_poll=None, poll_s: float = 2.0):
+    """(returncode, stdout, stderr), or (None, "", reason) when docker is missing, hangs, or is aborted."""
+    if stop_wanted is None and on_poll is None:
+        try:
+            out = subprocess.run([exe(), *args], capture_output=True, text=True, errors="replace", timeout=timeout)
+            return out.returncode, out.stdout, out.stderr
+        except subprocess.TimeoutExpired:
+            return None, "", f"docker {args[0]} timed out after {timeout:.0f}s"
+        except OSError as exc:
+            return None, "", f"cannot run docker: {exc}"
     try:
-        out = subprocess.run([exe(), *args], capture_output=True, text=True, errors="replace", timeout=timeout)
-        return out.returncode, out.stdout, out.stderr
-    except subprocess.TimeoutExpired:
-        return None, "", f"docker {args[0]} timed out after {timeout:.0f}s"
+        proc = subprocess.Popen(
+            [exe(), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, errors="replace", start_new_session=True,
+        )
     except OSError as exc:
         return None, "", f"cannot run docker: {exc}"
+    deadline = time.monotonic() + float(timeout)
+    next_poll = time.monotonic() + max(0.2, float(poll_s))
+    abort_reason = None
+    while proc.poll() is None:
+        now = time.monotonic()
+        if now >= deadline:
+            abort_reason = f"docker {args[0]} timed out after {timeout:.0f}s"
+            break
+        if stop_wanted is not None and stop_wanted():
+            abort_reason = "cancelled by request"
+            break
+        if on_poll is not None and now >= next_poll:
+            next_poll = now + max(0.2, float(poll_s))
+            try:
+                hit = on_poll()
+            except Exception:
+                hit = None
+            if hit:
+                abort_reason = str(hit)
+                break
+        try:
+            proc.wait(timeout=min(0.25, max(0.05, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            pass
+    if abort_reason is not None:
+        try:
+            os.killpg(proc.pid, 15)
+        except OSError:
+            pass
+        try:
+            out, err = proc.communicate(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+            out, err = proc.communicate(timeout=2.0)
+        return 1, out or "", abort_reason
+    out, err = proc.communicate()
+    return proc.returncode, out or "", err or ""
 
 
 def all_ids() -> list[str] | None:
@@ -76,10 +124,27 @@ def _container_ip(net: dict) -> str:
     ip = (net or {}).get("IPAddress") or ""
     if ip:
         return ip
-    for info in ((net or {}).get("Networks") or {}).values():
-        if isinstance(info, dict) and info.get("IPAddress"):
-            return str(info["IPAddress"])
-    return ""
+    networks = (net or {}).get("Networks") or {}
+    fallback = ""
+    for net_name, info in networks.items():
+        if not isinstance(info, dict) or not info.get("IPAddress"):
+            continue
+        addr = str(info["IPAddress"])
+        # Prefer host-reachable networks over Docker internal-only bridges.
+        if "internal" in str(net_name).lower() or info.get("Internal"):
+            if not fallback:
+                fallback = addr
+            continue
+        return addr
+    return fallback
+
+
+def _env_value(env_list, key: str) -> str | None:
+    prefix = f"{key}="
+    for entry in env_list or ():
+        if isinstance(entry, str) and entry.startswith(prefix):
+            return entry[len(prefix):]
+    return None
 
 
 def inspect(ids) -> list[dict]:
@@ -100,21 +165,35 @@ def inspect(ids) -> list[dict]:
     for item in raw:
         if not isinstance(item, dict):
             continue
-        labels = (item.get("Config") or {}).get("Labels") or {}
+        cfg = item.get("Config") or {}
+        labels = cfg.get("Labels") or {}
+        state = item.get("State") or {}
         rows.append({
             "id": item.get("Id", ""),
             "name": (item.get("Name") or "").lstrip("/"),
-            "image": (item.get("Config") or {}).get("Image", ""),
+            "image": cfg.get("Image", ""),
             "created": _epoch(item.get("Created", "")),
-            "started": _epoch((item.get("State") or {}).get("StartedAt", "")),
-            "running": bool((item.get("State") or {}).get("Running")),
-            "health": ((item.get("State") or {}).get("Health") or {}).get("Status", "none"),
+            "started": _epoch(state.get("StartedAt", "")),
+            "running": bool(state.get("Running")),
+            "restarting": bool(state.get("Restarting")),
+            "status": str(state.get("Status") or ""),
+            "restart_count": int(item.get("RestartCount") or 0),
+            "health": (state.get("Health") or {}).get("Status", "none"),
             "ip": _container_ip(item.get("NetworkSettings") or {}),
             "project": labels.get("com.docker.compose.project"),
             "service": labels.get("com.docker.compose.service"),
-            "exit_code": (item.get("State") or {}).get("ExitCode"),
+            "exit_code": state.get("ExitCode"),
+            "run_id": _env_value(cfg.get("Env"), "DGXQ_RUN_ID"),
         })
     return rows
+
+
+def container_restart_states(ids=None, project: str | None = None) -> list[dict]:
+    """Return inspect rows with restart_count/status for the given ids, compose project, or all containers."""
+    if project is not None:
+        return project_containers(project)
+    target = list(ids) if ids is not None else (all_ids() or [])
+    return inspect(target) if target else []
 
 
 def logs(container_id: str, tail: int = 500, max_bytes: int = 262_144, timeout: float = 30.0) -> str:
@@ -228,9 +307,11 @@ def compose(project, compose_file, action, extra=(), timeout=900.0, env_file=Non
     return _run(args, timeout=timeout)
 
 
-def compose_full(project, compose_file, action, extra=(), timeout=900.0, env_file=None):
+def compose_full(project, compose_file, action, extra=(), timeout=900.0, env_file=None,
+                 stop_wanted=None, on_poll=None, poll_s: float = 2.0):
     """Like compose(), with stderr, so a failure can say why."""
-    return _run_full([*compose_base(project, compose_file, env_file), action, *extra], timeout=timeout)
+    return _run_full([*compose_base(project, compose_file, env_file), action, *extra], timeout=timeout,
+                     stop_wanted=stop_wanted, on_poll=on_poll, poll_s=poll_s)
 
 
 def project_running(project) -> bool | None:
@@ -294,11 +375,26 @@ def exec_in(container_id: str, argv, timeout: float = 15.0) -> tuple[bool, str]:
     return rc == 0, ((out or "") + (err or "")).strip()[-300:]
 
 
+def _is_ollama_image(image: str, hint: str = "ollama") -> bool:
+    """Match genuine Ollama server images (`ollama/ollama:latest`, `ollama`, `myreg/ollama:0.5`)
+    without falsely matching sidecars/proxies/UIs like `open-webui-ollama` or `ollama-proxy`."""
+    raw = (image or "").strip().lower()
+    if not raw:
+        return False
+    hint_l = (hint or "ollama").strip().lower()
+    if hint_l != "ollama":
+        return hint_l in raw
+    without_digest = raw.split("@", 1)[0]
+    repo = without_digest.rsplit(":", 1)[0] if ":" in without_digest.rsplit("/", 1)[-1] else without_digest
+    base = repo.rsplit("/", 1)[-1]
+    return base == "ollama" or base.startswith("ollama-") and "proxy" not in base and "webui" not in base and "ui" not in base
+
+
 def ollama_urls_from_containers(image_hint="ollama", port=11434) -> list[str]:
-    """http://IP:PORT for running containers whose image name contains image_hint."""
+    """http://IP:PORT for running containers whose image is an Ollama server."""
     ids = running_ids() or []
     urls = []
     for row in inspect(ids):
-        if image_hint in row["image"] and row["ip"]:
+        if _is_ollama_image(row["image"], image_hint) and row["ip"]:
             urls.append(f"http://{row['ip']}:{port}")
     return urls

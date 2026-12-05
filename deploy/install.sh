@@ -43,5 +43,6 @@ systemctl --user daemon-reload
 systemctl --user enable dgxq.service
 systemctl --user restart dgxq.service
 sleep 1
-systemctl --user --no-pager status dgxq.service | head -12
+status_out="$(systemctl --user --no-pager --lines=8 status dgxq.service 2>&1 || true)"
+printf '%s\n' "$status_out" | head -n 12 || true
 echo "bind: $bind"

@@ -161,9 +161,12 @@ def gpu_temp_c() -> float | None:
     return max(temps) if temps else None
 
 
-def gpu_throttled() -> bool | None:
+_THROTTLE_CACHE: dict[str, str | None] = {}
+
+
+def gpu_throttled(fields=("clocks_throttle_reasons.active", "clocks_event_reasons.active")) -> bool | None:
     """True when any real throttle bit is set, False when none, None when unreadable."""
-    for field in ("clocks_throttle_reasons.active", "clocks_event_reasons.active"):
+    for field in fields:
         rc, out = _smi([f"--query-gpu={field}", "--format=csv,noheader"])
         if rc != 0:
             continue
@@ -175,18 +178,28 @@ def gpu_throttled() -> bool | None:
 
 def gpu_telemetry() -> dict:
     """Power, utilization, temperature, and throttle state in a single nvidia-smi call."""
-    rc, out = _smi([
-        "--query-gpu=power.draw,utilization.gpu,temperature.gpu,clocks_throttle_reasons.active",
-        "--format=csv,noheader,nounits",
-    ])
+    exe = smi_exe()
+    field = _THROTTLE_CACHE.get(exe, "clocks_throttle_reasons.active")
+    fields = ("power.draw,utilization.gpu,temperature.gpu" + (f",{field}" if field else ""))
+    rc, out = _smi([f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
     if rc != 0:
-        power, util = gpu_power_util()
-        return {"power_w": power, "util": util, "temp_c": gpu_temp_c(), "throttled": gpu_throttled()}
+        if field == "clocks_throttle_reasons.active":
+            # Newer drivers (e.g. Blackwell/GB10) use clocks_event_reasons.active instead.
+            rc2, out2 = _smi([
+                "--query-gpu=power.draw,utilization.gpu,temperature.gpu,clocks_event_reasons.active",
+                "--format=csv,noheader,nounits",
+            ])
+            if rc2 == 0:
+                _THROTTLE_CACHE[exe] = "clocks_event_reasons.active"
+                rc, out, field = rc2, out2, "clocks_event_reasons.active"
+        if rc != 0:
+            power, util = gpu_power_util()
+            return {"power_w": power, "util": util, "temp_c": gpu_temp_c(), "throttled": gpu_throttled()}
     power = util = temp = None
     throttle_lines = []
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 4:
+        if len(parts) < 3:
             continue
         try:
             power = (power or 0.0) + float(parts[0])
@@ -202,10 +215,14 @@ def gpu_telemetry() -> dict:
             temp = t if temp is None else max(temp, t)
         except ValueError:
             pass
-        throttle_lines.append(parts[3])
-    throttled = _parse_throttle_mask("\n".join(throttle_lines))
-    if throttled is None:
-        throttled = gpu_throttled()
+        if len(parts) >= 4:
+            throttle_lines.append(parts[3])
+    throttled = _parse_throttle_mask("\n".join(throttle_lines)) if throttle_lines else None
+    if throttled is None and field == "clocks_throttle_reasons.active":
+        # Only query the alternate field once rather than re-querying clocks_throttle_reasons.active.
+        throttled = gpu_throttled(fields=("clocks_event_reasons.active",))
+        if throttled is not None:
+            _THROTTLE_CACHE[exe] = "clocks_event_reasons.active"
     return {"power_w": power, "util": util, "temp_c": temp, "throttled": throttled}
 
 

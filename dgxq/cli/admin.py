@@ -19,6 +19,8 @@ from .client import (
 
 
 def cmd_owner(args) -> int:
+    if args.action in ("add", "revoke") and not args.name:
+        die(f"usage: dgxq owner {args.action} NAME", EX_USAGE)
     if args.action == "add":
         result = api("POST", "/v1/owners", {"name": args.name})
         print(result["token"])
@@ -156,15 +158,15 @@ def cmd_control(args) -> int:
     state = result["control"]
     print(f"queue {state}" + (" (running jobs finish; nothing new starts)" if state == "draining" else ""))
     if args.action == "drain" and args.wait:
-        deadline = time.time() + args.timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + args.timeout
+        while time.monotonic() < deadline:
             status = api("GET", "/v1/status")
             running = status.get("running_all") or []
             if not running:
                 print("drained: the box is empty")
                 return 0
             print(f"waiting: {len(running)} running ({', '.join(str(j['id']) for j in running)})")
-            time.sleep(min(10.0, max(1.0, deadline - time.time())))
+            time.sleep(min(10.0, max(1.0, deadline - time.monotonic())))
         print("timed out waiting for the box to drain", file=sys.stderr)
         return 1
     return 0

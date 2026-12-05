@@ -99,6 +99,25 @@ def _row_failed(row: dict) -> str | None:
         return f"{name} is unhealthy"
     if state in ("dead", "exited") and row.get("ExitCode") != 0:
         return f"{name} {state} (exit {row.get('ExitCode')})"
+    if state == "restarting" and row.get("ExitCode") not in (None, 0):
+        return f"{name} crash-looping (restarting, exit {row.get('ExitCode')})"
+    return None
+
+
+def _detect_crash_loop(project: str, threshold: int = 3) -> str | None:
+    """Return a concise error string if any container in `project` is stuck in a crash-restart loop."""
+    if threshold <= 0:
+        return None
+    for row in docker.project_containers(project):
+        restarts = int(row.get("restart_count") or 0)
+        restarting = bool(row.get("restarting")) or str(row.get("status") or "").lower() == "restarting"
+        exit_code = row.get("exit_code")
+        if restarts >= threshold and (restarting or exit_code not in (None, 0)):
+            name = row.get("name") or row.get("service") or row.get("id", "")[:12]
+            tail_txt = docker.logs(row["id"], tail=10, max_bytes=4096, timeout=5.0)
+            last_lines = [l.strip() for l in tail_txt.splitlines() if l.strip()]
+            hint = f": {last_lines[-1][:180]}" if last_lines else ""
+            return f"container crash-loop: {name} restarted {restarts}x (exit {exit_code}){hint}"
     return None
 
 
@@ -128,10 +147,15 @@ def _has_clean_init_exit(project, file, env_file=None) -> bool:
     return any(str(r.get("State", "")).lower() == "exited" and r.get("ExitCode") == 0 for r in rows)
 
 
-def _wait_after_init_exit(project, file, deadline: float, env_file=None) -> tuple[bool, str | None]:
+def _wait_after_init_exit(project, file, deadline: float, env_file=None, stop_wanted=None) -> tuple[bool, str | None]:
     """Docker Compose `--wait` exits 1 when a one-shot init container finishes with code 0.
     Wait until every long-lived service is running/healthy and every init container exited 0."""
     while True:
+        if stop_wanted is not None and stop_wanted():
+            return False, "cancelled by request"
+        loop_err = _detect_crash_loop(project)
+        if loop_err:
+            return False, loop_err
         rows = docker.compose_rows(project, file, include_all=True, env_file=env_file)
         if rows:
             bad = [msg for r in rows if (msg := _row_failed(r))]
@@ -147,11 +171,12 @@ def _wait_after_init_exit(project, file, deadline: float, env_file=None) -> tupl
         time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
 
 
-def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
+def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wanted=None) -> dict:
     """Make sure the stack is up and healthy. Returns what was done. Raises StackError."""
+    from . import ollama
     t0 = time.monotonic()
     project = stack["project"]
-    raw_file = Path(stack["file"])
+    raw_file = Path(os.path.expanduser(str(stack["file"])))
     file = raw_file if raw_file.is_absolute() else (Path(base) if base else Path.cwd()) / raw_file
     if base is not None and not raw_file.is_absolute():
         resolved_base = Path(base).resolve()
@@ -162,7 +187,7 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
         raise StackError(f"compose file not found: {stack['file']}")
     env_file = None
     if stack.get("env_file"):
-        raw_env = Path(stack["env_file"])
+        raw_env = Path(os.path.expanduser(str(stack["env_file"])))
         env_file = str(raw_env if raw_env.is_absolute() else (Path(base) if base else Path.cwd()) / raw_env)
         if base is not None and not raw_env.is_absolute() and not Path(env_file).resolve().is_relative_to(
                 Path(base).resolve()):
@@ -178,19 +203,27 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
         # not healthy yet (a leftover init or an exited service). `up -d` over it could fail for
         # reasons that have nothing to do with this job, for example a checkout with no .env.
         if up or any_running:
-            if state and state.get("compose_sha256") != digest and any(h["state"] == "running" for h in holders):
-                raise StackError(
-                    f"stack {project} is running from a different compose file (held by job "
-                    f"{[h['id'] for h in holders if h['state'] == 'running'][0]}); wait for that job to finish")
+            if state and any(h["state"] == "running" for h in holders):
+                running_id = [h["id"] for h in holders if h["state"] == "running"][0]
+                if state.get("compose_sha256") != digest:
+                    raise StackError(
+                        f"stack {project} is running from a different compose file (held by job "
+                        f"{running_id}); wait for that job to finish")
+                if (state.get("env_file") or None) != (env_file or None):
+                    raise StackError(
+                        f"stack {project} is running with a different --stack-env-file (held by job "
+                        f"{running_id}); wait for that job to finish")
             started_now = False
             ours = bool(state and state.get("started_by_dgxq"))
         else:
             wait = float(stack.get("wait") or WAIT_DEFAULT_S)
             deadline = time.monotonic() + wait
-            rc, out, err = docker.compose_full(project, str(file), "up", ["-d", "--wait"], timeout=wait + 60,
-                                               env_file=env_file)
+            rc, out, err = docker.compose_full(
+                project, str(file), "up", ["-d", "--wait"], timeout=wait + 60, env_file=env_file,
+                stop_wanted=stop_wanted, on_poll=lambda: _detect_crash_loop(project),
+            )
             if rc != 0 and ("exited (0)" in (err or out or "") or _has_clean_init_exit(project, str(file), env_file)):
-                ok, why_wait = _wait_after_init_exit(project, str(file), deadline, env_file)
+                ok, why_wait = _wait_after_init_exit(project, str(file), deadline, env_file, stop_wanted=stop_wanted)
                 if ok:
                     rc = 0
                 elif why_wait:
@@ -201,6 +234,7 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
                 if known and not any_running:
                     docker.compose_full(project, str(file), "down", ["--remove-orphans"], timeout=300,
                                         env_file=env_file)
+                    ollama.invalidate_discovery()
                 why = "no response" if rc is None else f"exit {rc}"
                 raise StackError(f"bringing up stack {project} failed ({why}): " + " | ".join(detail[-4:])[-500:])
             started_now = True
@@ -208,6 +242,7 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
             _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
                                          "env_file": env_file, "started_by_dgxq": ours, "started_at": time.time(),
                                          "started_by_job": job_id})
+            ollama.invalidate_discovery()
         if (up or any_running) and not state:
             _write_state(home, project, {"project": project, "file": str(file), "compose_sha256": digest,
                                          "env_file": env_file, "started_by_dgxq": False, "started_at": None,
@@ -219,6 +254,7 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None) -> dict:
 
 def release(home, store, project: str, exclude_job=None) -> dict:
     """Take the stack down if dgxq started it and no queued or running job still needs it."""
+    from . import ollama
     with _lock(_state_path(home, project)):
         state = read_state(home, project)
         if not state:
@@ -235,6 +271,7 @@ def release(home, store, project: str, exclude_job=None) -> dict:
                                              env_file=state.get("env_file"))
             if rc == 0:
                 _state_path(home, project).unlink(missing_ok=True)
+                ollama.invalidate_discovery()
                 return {"project": project, "action": "stopped"}
             return {"project": project, "action": "failed",
                     "why": (err or "docker compose down failed").strip()[-300:]}
@@ -248,6 +285,7 @@ def release(home, store, project: str, exclude_job=None) -> dict:
                 return {"project": project, "action": "failed",
                         "why": "compose file missing and fallback container removal failed"}
         _state_path(home, project).unlink(missing_ok=True)
+        ollama.invalidate_discovery()
         return {"project": project, "action": "stopped"}
 
 

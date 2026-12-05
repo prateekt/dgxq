@@ -28,11 +28,15 @@ from .worker import Worker, log
 
 MAX_BODY = 1 << 20
 ARTIFACT_RAW_MAX = 64 << 20  # a file pulled with `dgxq artifacts --pull`
+ARTIFACT_STREAM_CHUNK = 64 << 10
 KINDS = ("gpu", "bench", "light")
 MAX_LOG_CHUNK = 1 << 20
 MAX_LIMIT = 1000
 MAX_HTTP_THREADS = 64
 HTTP_SOCKET_TIMEOUT_S = 30.0
+HTTP_KEEPALIVE_TIMEOUT_S = 5.0
+MAX_ARGV = 1000
+MAX_ENV_VARS = 500
 TERM_GRACE_FOR_STOP = 25
 ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -121,25 +125,42 @@ def load_or_create_token() -> str:
 
 
 class _ProbeCache:
-    """Short-TTL coalesced cache for expensive hardware/Docker/Ollama probes."""
+    """Short-TTL singleflight-coalesced cache for expensive hardware/Docker/Ollama probes."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._entries: dict[str, tuple[float, object]] = {}
+        self._inflight: dict[str, threading.Event] = {}
 
     def get_or_compute(self, key: str, fn):
         ttl = _env("DGXQ_PROBE_CACHE_S", 1.5)
         if ttl <= 0:
             return fn()
-        now = time.monotonic()
-        with self._lock:
-            hit = self._entries.get(key)
-            if hit is not None and now - hit[0] < ttl:
-                return hit[1]
-        value = fn()
-        with self._lock:
-            self._entries[key] = (time.monotonic(), value)
-        return value
+        while True:
+            now = time.monotonic()
+            with self._lock:
+                hit = self._entries.get(key)
+                if hit is not None and now - hit[0] < ttl:
+                    return hit[1]
+                waiter = self._inflight.get(key)
+                if waiter is None:
+                    waiter = threading.Event()
+                    self._inflight[key] = waiter
+                    owner = True
+                else:
+                    owner = False
+            if not owner:
+                waiter.wait(timeout=30.0)
+                continue
+            try:
+                value = fn()
+                with self._lock:
+                    self._entries[key] = (time.monotonic(), value)
+                return value
+            finally:
+                with self._lock:
+                    self._inflight.pop(key, None)
+                    waiter.set()
 
     def clear(self) -> None:
         with self._lock:
@@ -157,29 +178,51 @@ class Context:
         self.started_at = time.time()
         self.probes = _ProbeCache()
         self.auth_failures = authlimit.FailureWindow()
+        self._restart_state: dict[str, dict] = {}
 
 
 class DGXQServer(ThreadingHTTPServer):
-    """Typed ThreadingHTTPServer with bounded request threads."""
+    """Typed ThreadingHTTPServer with bounded request threads and keep-alive backpressure."""
 
     daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
 
     def __init__(self, server_address, handler_cls, ctx: Context, max_threads: int = MAX_HTTP_THREADS):
         self.ctx = ctx
-        self._sem = threading.BoundedSemaphore(max(4, int(max_threads)))
+        self._max_threads = max(4, int(max_threads))
+        self._sem = threading.BoundedSemaphore(self._max_threads)
+        self._active_lock = threading.Lock()
+        self._active_threads = 0
         super().__init__(server_address, handler_cls)
+
+    def is_busy(self) -> bool:
+        with self._active_lock:
+            return self._active_threads >= max(2, self._max_threads // 2)
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            with self._active_lock:
+                self._active_threads = max(0, self._active_threads - 1)
             self._sem.release()
 
     def process_request(self, request, client_address):
-        self._sem.acquire()
+        if not self._sem.acquire(timeout=5.0):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        with self._active_lock:
+            self._active_threads += 1
         try:
             super().process_request(request, client_address)
         except Exception:
+            with self._active_lock:
+                self._active_threads = max(0, self._active_threads - 1)
             self._sem.release()
             raise
 
@@ -224,39 +267,59 @@ def _validate_local(local, files, retry_of, kind: str) -> dict:
     base = local.get("base_sha")
     if not isinstance(base, str) or not workspace.FULL_SHA_OK.match(base):
         raise ValueError("checkout-local: the base sha is missing")
-    return {"base_sha": base, "bundle_sha256": bundle_sha, "patch_sha256": patch_sha,
-            "patch_bytes": int(local.get("patch_bytes") or 0), "allow_dirty": bool(local.get("allow_dirty"))}
+    out = {"base_sha": base, "bundle_sha256": bundle_sha, "patch_sha256": patch_sha,
+           "patch_bytes": int(local.get("patch_bytes") or 0), "allow_dirty": bool(local.get("allow_dirty"))}
+    if local.get("shallow"):
+        out["shallow"] = True
+    return out
 
 
-def validate_submission(body: dict) -> dict:
+def validate_submission(body: dict, admin: bool = True) -> dict:
     session_spec = body.get("session")
     argv = body.get("argv")
     if session_spec is not None and (argv is None or argv == [] or argv == ["dgxq-session"]):
         argv = []
     elif not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
+    if len(argv) > MAX_ARGV or any("\0" in a for a in argv):
+        raise ValueError(f"argv must have at most {MAX_ARGV} arguments and contain no NUL bytes")
     env = body.get("env") or {}
-    if not isinstance(env, dict) or not all(
-        isinstance(k, str) and ENV_KEY.match(k) and isinstance(v, str) for k, v in env.items()
+    if not isinstance(env, dict) or len(env) > MAX_ENV_VARS or not all(
+        isinstance(k, str) and ENV_KEY.match(k) and isinstance(v, str) and "\0" not in v for k, v in env.items()
     ):
-        raise ValueError("env must map valid names to strings")
+        raise ValueError("env must map valid names to strings (without NUL bytes)")
     cwd = body.get("cwd")
-    if cwd is not None and not isinstance(cwd, str):
-        raise ValueError("cwd must be a string")
+    if cwd is not None and (not isinstance(cwd, str) or "\0" in cwd):
+        raise ValueError("cwd must be a string without NUL bytes")
     timeout = body.get("timeout")
     if timeout is not None:
         if not _is_finite_number(timeout) or float(timeout) <= 0:
             raise ValueError("timeout must be a positive number of seconds")
+        if not admin and float(timeout) > amend.max_timeout_s():
+            raise ValueError(
+                f"timeout exceeds the per-owner limit ({int(amend.max_timeout_s())}s; DGXQ_MAX_TIMEOUT_S)")
     try:
-        priority = int(body.get("priority") or 0)
+        raw_priority = body.get("priority")
+        if isinstance(raw_priority, bool):
+            raise ValueError("priority must be an integer")
+        priority = int(raw_priority or 0)
     except (TypeError, ValueError):
         raise ValueError("priority must be an integer") from None
+    if priority < amend.MIN_PRIORITY:
+        raise ValueError(f"priority cannot be below {amend.MIN_PRIORITY}")
+    if not admin and priority > amend.max_priority():
+        raise ValueError(
+            f"priority exceeds the per-owner limit ({amend.max_priority()}; DGXQ_MAX_PRIORITY)")
     kind = body.get("kind") or "gpu"
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}")
+    crash_loop_guard = body.get("crash_loop_guard", True)
+    if not isinstance(crash_loop_guard, bool):
+        raise ValueError("crash_loop_guard must be true or false")
     # A bench is always timed: its power numbers are the point of running it.
     clean = {"argv": argv, "env": env, "cwd": cwd, "timeout": timeout, "priority": priority,
              "timed": bool(body.get("timed")) or kind == "bench", "kind": kind,
+             "crash_loop_guard": crash_loop_guard,
              "check_only": bool(body.get("check"))}  # checked again when the job reaches the front of the queue
     allow_noisy = bool(body.get("allow_noisy"))
     if allow_noisy and kind != "bench":
@@ -378,6 +441,8 @@ def validate_submission(body: dict) -> dict:
         raise ValueError("max_attempts above 1 only applies to resumable jobs")
     if resumable and clean["kind"] == "bench":
         raise ValueError("bench jobs are never resumed: their quiet-box precondition does not survive a restart")
+    if resumable and session_spec is not None:
+        raise ValueError("sessions cannot be resumable")
     clean["resumable"] = resumable
     clean["max_attempts"] = max_attempts
     retry_of = body.get("retry_of")
@@ -386,8 +451,8 @@ def validate_submission(body: dict) -> dict:
     clean["retry_of"] = retry_of
     for key in ("project", "owner", "label", "model", "ollama_url"):
         value = body.get(key)
-        if value is not None and not isinstance(value, str):
-            raise ValueError(f"{key} must be a string")
+        if value is not None and (not isinstance(value, str) or "\0" in value):
+            raise ValueError(f"{key} must be a string without NUL bytes")
         clean[key] = value
     if clean["ollama_url"] is not None:
         normalized = clean["ollama_url"].rstrip("/")
@@ -401,6 +466,18 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "dgxq/" + __version__
     timeout = HTTP_SOCKET_TIMEOUT_S
+
+    def handle_one_request(self) -> None:
+        count = getattr(self, "_req_count", 0)
+        if count > 0:
+            try:
+                self.connection.settimeout(HTTP_KEEPALIVE_TIMEOUT_S)
+            except OSError:
+                pass
+        self._req_count = count + 1
+        super().handle_one_request()
+        if hasattr(self.server, "is_busy") and self.server.is_busy():  # type: ignore[attr-defined]
+            self.close_connection = True
 
     @property
     def ctx(self) -> Context:
@@ -441,16 +518,17 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(payload, allow_nan=False).encode()
         if getattr(self, "_method", "GET") != "GET" and self.ctx.home is not None:
             # Written before the reply, so a client that has its answer can rely on the audit line being there.
-            # Unauthenticated 401s are still audited, but without fsync so unauthenticated spam cannot DoS disk I/O.
+            # Unauthenticated 401s and rate-limited 429s are audited without fsync so floods cannot DoS disk I/O.
             who, _admin = self.who()
             line = {"ts": time.time(), "who": who, "method": self._method, "path": self.path, "status": code}
             if 400 <= code < 500 and code != 401:  # a refusal says why; a 401 says nothing about the caller's input
                 reason = _audit_reason(payload)
                 if reason:
                     line["reason"] = reason
-            durable.append_jsonl(Path(self.ctx.home) / "audit.jsonl", line, sync=(code != 401))
+            durable.append_jsonl(Path(self.ctx.home) / "audit.jsonl", line, sync=(code not in (401, 429)))
         if getattr(self, "_method", "GET") != "GET" and code < 400 and hasattr(self.ctx, "probes"):
-            self.ctx.probes.clear()
+            if not self.path.rstrip("/").endswith("/heartbeat"):
+                self.ctx.probes.clear()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -481,6 +559,12 @@ class Handler(BaseHTTPRequestHandler):
     def _stage(self, store, home, body: dict, files) -> dict | None:
         """Store the files this submit brings, or copy an earlier job's files for a retry. Points a checkout-local
         upload at its staging directory. The returned record is kept on the job."""
+        who_name, admin = self.who()
+        if body.get("retry_of") is not None and not admin:
+            old = store.get(body["retry_of"])
+            if old is not None and old.get("owner") != who_name:
+                raise PermissionError(
+                    f"job {body['retry_of']} belongs to {old.get('owner') or 'admin'}; cannot retry another owner's job")
         staged = staging.write(home, files) if files else None
         try:
             if staged is None and body.get("retry_of") is not None:
@@ -497,7 +581,7 @@ class Handler(BaseHTTPRequestHandler):
             raise
         return staged
 
-    def submit_job(self, body: dict, notes: list | None = None) -> None:
+    def submit_job(self, body: dict, notes: list | None = None, max_held_sessions: int | None = None) -> None:
         """Idempotent, quota- and rate-limited submission. The same idem_key from the same owner returns the job it
         already made, so a retried request cannot queue a duplicate."""
         store = self.ctx.store
@@ -508,18 +592,29 @@ class Handler(BaseHTTPRequestHandler):
         files = body.pop("_files", None)
         try:
             staged = self._stage(store, home, body, files)
+        except PermissionError as exc:
+            return self.send_json(403, {"error": str(exc)})
         except staging.StageError as exc:
             return self.send_json(422, {"error": f"staging: {exc}", "problems": [str(exc)]})
         if staged is not None:
             body["staged"] = staged
-        job_id, prior, err_kind = store.submit_checked(
-            idem_window_s=IDEM_WINDOW_S, max_queued=quota, rate_limit=rate, rate_window_s=60.0, **body
-        )
+        try:
+            job_id, prior, err_kind = store.submit_checked(
+                idem_window_s=IDEM_WINDOW_S, max_queued=quota, rate_limit=rate, rate_window_s=60.0,
+                max_held_sessions=max_held_sessions, **body
+            )
+        except Exception:
+            staging.discard(home, staged)
+            raise
         if prior is not None or err_kind is not None:
             staging.discard(home, staged)  # nothing was queued with these files
         if prior is not None:
             return self.send_json(200, {**_redact_job(prior), "replayed": True})
         extra = {"notes": notes} if notes else {}
+        if err_kind == "hold_limit":
+            return self.send_json(429, {"error": (
+                f"{owner or 'anon'} already holds {max_held_sessions} session(s); release one with "
+                f"`dgxq session end ID` before holding another (DGXQ_SESSION_HOLD_MAX_ACTIVE)")})
         if err_kind == "quota":
             return self.send_json(429, {"error": f"owner {owner or 'anon'} reached queued quota; quota is {quota}"},
                                   headers={"Retry-After": "60"})
@@ -588,6 +683,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(200, ergonomics.prometheus(store, self.ctx.worker, self.ctx.janitor),
                                   "text/plain; version=0.0.4")
         try:
+            if method == "GET" and path == "/v1/whoami":
+                who_name, who_admin = self.who()
+                return self.send_json(200, {"owner": who_name, "admin": who_admin})
             if method == "GET" and path == "/v1/containers":
                 return self.send_containers(query)
             if method == "GET" and path == "/v1/status":
@@ -617,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
                 name, admin = self.who()
                 if not admin:
                     body["owner"] = name  # an owner token cannot submit as someone else
-                clean = validate_submission(body)
+                clean = validate_submission(body, admin=admin)
                 refusal = preflight.bench_gate(clean)  # always, not only with --check: a bench must name its code
                 if refusal:
                     return self.send_json(422, {"error": "bench refused: " + refusal, "problems": [refusal]})
@@ -630,14 +728,10 @@ class Handler(BaseHTTPRequestHandler):
                     if problems:
                         return self.send_json(422, {"error": "preflight failed: " + "; ".join(problems),
                                                     "problems": problems})
+                max_held = None
                 if sessions.is_hold(clean):
-                    _, allowed = sessions.hold_limits()
-                    holder = clean.get("owner")
-                    if self.ctx.store.open_held_sessions(holder) >= allowed:  # for admin tokens too: the limit is per owner name
-                        return self.send_json(429, {"error": (
-                            f"{holder or 'anon'} already holds {allowed} session(s); release one with "
-                            f"`dgxq session end ID` before holding another (DGXQ_SESSION_HOLD_MAX_ACTIVE)")})
-                return self.submit_job(clean, notes=notes)
+                    _, max_held = sessions.hold_limits()
+                return self.submit_job(clean, notes=notes, max_held_sessions=max_held)
             if path == "/v1/owners":
                 _, admin = self.who()
                 if not admin:
@@ -725,12 +819,19 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.read_json()
                 name, admin = self.who()
                 if body.get("action") == "release":
+                    raw_id = body.get("id")
+                    if raw_id is None or isinstance(raw_id, bool):
+                        raise ValueError("id must be a reservation integer")
                     try:
-                        released = reservations.release(store, int(body.get("id")), by=name, admin=admin)
+                        res_id = int(raw_id)
+                    except (TypeError, ValueError):
+                        raise ValueError("id must be a reservation integer") from None
+                    try:
+                        released = reservations.release(store, res_id, by=name, admin=admin)
                     except PermissionError as exc:
                         return self.send_json(403, {"error": str(exc)})
                     self.ctx.worker.wake.set()
-                    return self.send_json(200, {"id": body.get("id"), "released": released})
+                    return self.send_json(200, {"id": res_id, "released": released})
                 owner = body.get("owner") if admin and body.get("owner") else name
                 booking = reservations.create(store, owner, body.get("seconds") or 0, body.get("reason"),
                                               start_in=body.get("start_in") or 0, by=name, admin=admin)
@@ -773,7 +874,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/v1/stacks":
                 return self.send_json(200, {"stacks": stacks.listing(self.ctx.home or home_dir(), store)})
             if method == "GET" and path == "/v1/digest":
-                who_name, _ = self.who()
+                who_name, who_admin = self.who()
                 text = query.get("since", [""])[0]
                 if text == "last":
                     seen = store.kv_get(notify.seen_key(who_name))
@@ -781,6 +882,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     since_ts = notify.parse_since(text or "12h", store.clock())
                 owner = query.get("owner", [None])[0]
+                if query.get("mine", ["0"])[0] in ("1", "true") and not who_admin:
+                    owner = who_name
                 report = notify.digest(store, since_ts, owner=owner)
                 if query.get("mark", ["0"])[0] in ("1", "true"):
                     store.kv_set(notify.seen_key(who_name), report["until"])
@@ -810,11 +913,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("action must be pin or unpin")
                 return self.send_json(200, {"url": url, "model": model, "pinned": body.get("action") != "unpin"})
             if method == "GET" and path == "/v1/jobs":
+                who_name, who_admin = self.who()
                 limit = _clamp_limit(query.get("limit", ["20"])[0], 20)
                 project = query.get("project", [None])[0]
                 state = query.get("state", [None])[0]
                 text = (query.get("q", [None])[0] or "").lower()
                 owner = query.get("owner", [None])[0]
+                if query.get("mine", ["0"])[0] in ("1", "true") and not who_admin:
+                    owner = who_name
                 label = query.get("label", [None])[0]
                 if query.get("finished", ["0"])[0] in ("1", "true"):
                     states = TERMINAL
@@ -835,16 +941,19 @@ class Handler(BaseHTTPRequestHandler):
                 if match.group(2) is None and method == "GET":
                     return self.send_json(200, _redact_job(job))
                 if match.group(2) == "/artifacts" and method == "GET":
+                    name, admin = self.who()
+                    if not admin and job.get("owner") != name:
+                        return self.send_json(403, {"error": f"artifacts of job {job_id} belong to {job.get('owner') or 'admin'}"})
                     rel = query.get("path", [None])[0]
                     if rel is not None and query.get("raw", ["0"])[0] == "1":
                         try:
-                            data, truncated = capture.read_artifact(job.get("job_dir"), rel,
-                                                                    max_bytes=ARTIFACT_RAW_MAX)
+                            target = capture.resolve_artifact(job.get("job_dir"), rel)
+                            size = target.stat().st_size
                         except FileNotFoundError as exc:
                             return self.send_json(404, {"error": str(exc)})
-                        if truncated:
+                        if size > ARTIFACT_RAW_MAX:
                             return self.send_json(413, {"error": "artifact is larger than 64 MB: copy it another way"})
-                        return self.send_bytes(200, data, "application/octet-stream")
+                        return self.send_file(200, target, size, "application/octet-stream")
                     if rel is not None:
                         try:
                             data, truncated = capture.read_artifact(job.get("job_dir"), rel)
@@ -866,7 +975,7 @@ class Handler(BaseHTTPRequestHandler):
                     except PermissionError as exc:
                         return self.send_json(403, {"error": str(exc)})
                     self.ctx.worker.wake.set()
-                    self.ctx.worker.session_wake.set()
+                    self.ctx.worker.wake_session(job_id)
                     return self.send_json(200, {"id": job_id, "state": state})
                 if match.group(2) == "/amend" and method == "POST":
                     try:
@@ -887,10 +996,12 @@ class Handler(BaseHTTPRequestHandler):
                 limit = _clamp_limit(query.get("limit", ["20"])[0], 20)
                 rows = [_redact_job(j) for j in store.recent(min(limit * 10, 2000), states=(*TERMINAL, "queued", "running"))
                         if j.get("session")][:limit]
-                counts = store.session_step_counts([r["id"] for r in rows])
+                ids = [r["id"] for r in rows]
+                counts = store.session_step_counts(ids)
+                steps_by_job = store.session_steps_batch(ids)
                 for row in rows:
                     row["step_count"] = counts.get(row["id"], 0)
-                    row["steps"] = [_redact_step(s) for s in store.session_steps(row["id"])]
+                    row["steps"] = [_redact_step(s) for s in steps_by_job.get(row["id"], [])]
                 return self.send_json(200, {"sessions": rows})
             sm = re.fullmatch(r"/v1/sessions/(\d+)(/exec|/end|/steps/(\d+)(/logs)?)?", path)
             if sm:
@@ -918,6 +1029,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
+
+    def send_file(self, code: int, path: Path, size: int, content_type: str) -> None:
+        """Stream an artifact file in bounded chunks so large downloads never spike daemon RAM."""
+        with open(path, "rb") as handle:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            remaining = size
+            while remaining > 0:
+                chunk = handle.read(min(ARTIFACT_STREAM_CHUNK, remaining))
+                if not chunk:
+                    self.close_connection = True
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
 
     def send_containers(self, query: dict) -> None:
         """Read-only view of the Spark's containers: the list, or one service's recent logs. Replaces ssh + docker ps."""
@@ -973,7 +1102,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             if err is not None:
                 return self.send_json(status, {"error": err})
-            self.ctx.worker.session_wake.set()
+            self.ctx.worker.wake_session(job_id)
             return self.send_json(201, _redact_step(step))
         job = store.get(job_id)
         if job is None or not job.get("session"):
@@ -987,7 +1116,7 @@ class Handler(BaseHTTPRequestHandler):
             except PermissionError as exc:
                 return self.send_json(403, {"error": str(exc)})
             self.ctx.worker.wake.set()
-            self.ctx.worker.session_wake.set()
+            self.ctx.worker.wake_session(job_id)
             return self.send_json(200, {"id": job_id, "state": state})
         if match.group(3) is not None and method == "GET":
             step_id = int(match.group(3))
@@ -1019,8 +1148,10 @@ class Handler(BaseHTTPRequestHandler):
     def send_logs(self, job: dict, offset: int) -> None:
         path = self.ctx.worker.log_path(job["id"])
         data = b""
+        size = 0
         try:
             with open(path, "rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
                 handle.seek(max(offset, 0))
                 data = handle.read(MAX_LOG_CHUNK)
         except OSError:
@@ -1028,6 +1159,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {
             "data": data.decode("utf-8", errors="replace"),
             "next": max(offset, 0) + len(data),
+            "size": size,
             "state": job["state"],
             "terminal": job["state"] in TERMINAL,
         })
@@ -1044,13 +1176,29 @@ def stop_all(store, janitor=None, cleanup: bool = False, timeout: float = 45.0, 
     report = {"cancelled": cancelled, "cancelling": cancelling, "running_left": [], "cleanup": None}
     store.add_event("warn", "stop_all", f"stop-all: {len(cancelled)} queued and {len(cancelling)} running cancelled")
     if cleanup:
-        end = time.time() + timeout
-        while store.running() and time.time() < end:
+        end = time.monotonic() + timeout
+        while store.running() and time.monotonic() < end:
             time.sleep(0.2)
         report["running_left"] = [j["id"] for j in store.running()]
         if janitor is not None and not report["running_left"]:
             report["cleanup"] = janitor.sweep(force=True)
     return report
+
+
+def _restart_ready(ctx: Context, key: str) -> bool:
+    """Exponential backoff (0s first, then 5s..60s) if a thread crashes repeatedly within 60s."""
+    state = getattr(ctx, "_restart_state", None)
+    if state is None:
+        return True
+    now = time.monotonic()
+    info = state.get(key)
+    if info is None or now - info["last_at"] > 60.0:
+        state[key] = {"last_at": now, "delay": 5.0}
+        return True
+    if now - info["last_at"] < info["delay"]:
+        return False
+    state[key] = {"last_at": now, "delay": min(60.0, info["delay"] * 2.0)}
+    return True
 
 
 def supervise_once(ctx: Context, janitor=None) -> bool:
@@ -1061,16 +1209,19 @@ def supervise_once(ctx: Context, janitor=None) -> bool:
     restarted = False
     j = ctx.janitor
     if j is not None and j.ident is not None and not j.is_alive() and not j.stopping.is_set():
-        new_j = Janitor(ctx.store, interval=j.interval, home=j.home, housekeeping_s=j.housekeeping_s,
-                        coord_lock=getattr(j, "coord_lock", None))
-        ctx.janitor = new_j
-        ctx.worker.janitor = new_j
-        ctx.store.add_event("alert", "janitor_restarted", "janitor thread died; restarted")
-        log("janitor thread died: restarted")
-        new_j.start()
+        if _restart_ready(ctx, "janitor"):
+            new_j = Janitor(ctx.store, interval=j.interval, home=j.home, housekeeping_s=j.housekeeping_s,
+                            coord_lock=getattr(j, "coord_lock", None))
+            ctx.janitor = new_j
+            ctx.worker.janitor = new_j
+            ctx.store.add_event("alert", "janitor_restarted", "janitor thread died; restarted")
+            log("janitor thread died: restarted")
+            new_j.start()
     old = ctx.worker
     if old.ident is None or old.is_alive() or old.stopping.is_set():
         return restarted
+    if not _restart_ready(ctx, "worker"):
+        return False
     new = Worker(ctx.store, ctx.home / "logs", janitor=janitor if janitor is not None else ctx.janitor)
     new.inherit_from(old)
     ctx.worker = new
