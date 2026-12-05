@@ -62,10 +62,12 @@ class Sandbox:
             "DGXQ_CONFIG_DIR": str(self.root / "config"),
             "DGXQ_TOKEN_FILE": str(self.root / "config" / "token"),
             "DGXQ_OLLAMA_URLS": "",
+            "DGXQ_OLLAMA_DISCOVER_CONTAINERS": "0",
             "DGXQ_MEM_FLOOR_MB": "0",
             "DGXQ_LOG_RETENTION_DAYS": "14",
             "DGXQ_THERMAL_HIGH_C": "90",
             "DGXQ_THERMAL_LOW_C": "75",
+            "DGXQ_THERMAL_SUSTAIN_S": "0",
             "DGXQ_BASELINE_S": "0",
             # Production waits up to 10 s for the kernel to give memory back and 5 s for SIGTERM before SIGKILL.
             # Tests that exercise those windows set their own; the rest must not sit through them.

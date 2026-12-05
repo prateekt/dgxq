@@ -1,7 +1,8 @@
-"""Container Ollama endpoints (opt-in), CPU-fallback detection from /api/ps, and the NVML probe inside containers."""
+"""Container Ollama endpoints (default-on with opt-out), CPU-fallback detection from /api/ps, and container NVML probe."""
 
 from __future__ import annotations
 
+import os
 import unittest
 from unittest import mock
 
@@ -16,7 +17,19 @@ class DiscoveryTest(QueueBase):
         ollama._DISCOVERED.update(at=None, urls=[])  # the TTL cache must not leak between tests
         self.addCleanup(ollama._DISCOVERED.update, at=None, urls=[])
 
-    def test_containers_are_ignored_unless_opted_in(self):
+    def test_containers_are_discovered_by_default_when_env_is_unset(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DGXQ_OLLAMA_DISCOVER_CONTAINERS", None)
+            self.assertTrue(ollama.discover_enabled())
+            self.box.add_container("ollama1", ip="10.0.0.5")
+            self.box.add_container("db", image="postgres:16", ip="10.0.0.6")
+            self.box.add_container("ollama-old", ip="10.0.0.7", running=False)
+            self.assertEqual(ollama.endpoints(), ["http://127.0.0.1:9", "http://10.0.0.5:11434"])
+
+    def test_containers_can_be_opted_out(self):
+        for off in ("0", "false", "no", "off"):
+            self.box.set_env({"DGXQ_OLLAMA_DISCOVER_CONTAINERS": off})
+            self.assertFalse(ollama.discover_enabled(), off)
         self.box.add_container("ollama1", ip="10.0.0.5")
         self.assertEqual(ollama.endpoints(), ["http://127.0.0.1:9"])
 

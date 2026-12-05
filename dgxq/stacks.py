@@ -69,6 +69,12 @@ def read_state(home, project):
         return None
 
 
+def is_owned_by_dgxq(home, project: str) -> bool:
+    """True only when dgxq itself brought this compose project up (never a pre-existing or shared stack)."""
+    state = read_state(home, project)
+    return bool(state and state.get("started_by_dgxq"))
+
+
 def _write_state(home, project, state) -> None:
     path = _state_path(home, project)
     path.parent.mkdir(parents=True, exist_ok=True)

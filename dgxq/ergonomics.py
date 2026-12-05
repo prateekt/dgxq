@@ -135,6 +135,8 @@ def prometheus(store, worker, janitor=None) -> str:
     gauge("dgxq_thermal_paused_jobs", len(worker.thermal.paused), "Jobs paused by the thermal guard")
     temp = worker.thermal.last_temp
     gauge("dgxq_temperature_celsius", temp, "Hottest thermal zone or GPU, last reading")
+    gauge("dgxq_gpu_temperature_celsius", worker.thermal.last_gpu_c, "GPU temperature, last reading")
+    gauge("dgxq_acpi_temperature_celsius", worker.thermal.last_acpi_c, "Hottest ACPI thermal zone, last reading")
     avail, swap = sysinfo.mem_and_swap_mb()
     gauge("dgxq_memory_available_mb", avail, "MemAvailable")
     gauge("dgxq_swap_used_mb", swap, "Swap in use")
@@ -175,10 +177,16 @@ function heldCell(j){
 }
 function thermalChip(th){
   if (!th || th.temp_c == null) return `<span class="chip bad">temperature unreadable</span>`;
-  const hot = th.temp_c >= th.high_c, cls = hot ? "bad" : (th.temp_c >= th.low_c ? "warn" : "ok");
+  const mode = th.mode || "gate";
+  const hot = (th.hot_sources || []).length > 0 || th.start_gate_closed;
+  const cls = mode === "off" ? "muted" : (hot ? "bad" : "ok");
+  const sensors = [];
+  if (th.gpu_c != null) sensors.push(`gpu ${Number(th.gpu_c).toFixed(0)}/${esc(th.gpu_high_c ?? th.high_c)} C`);
+  if (th.acpi_c != null) sensors.push(`acpi ${Number(th.acpi_c).toFixed(0)}/${esc(th.cpu_high_c ?? th.high_c)} C`);
+  const label = sensors.length ? sensors.join(" · ") : `${Number(th.temp_c).toFixed(0)}/${esc(th.high_c)} C`;
   const paused = (th.paused_jobs || []).length ? th.paused_jobs.map(id => "#" + esc(id)).join(", ") : "none";
   const gate = th.start_gate_closed ? ` <b class=bad>new GPU/bench starts held</b>` : "";
-  return `<span class="chip ${cls}">${Number(th.temp_c).toFixed(0)} C (pause at ${esc(th.high_c)})</span>` +
+  return `<span class="chip ${cls}">temperature: ${label} (${esc(mode)})</span>` +
     `<span class=chip>thermal-paused: ${paused}</span>${gate}`;
 }
 async function refresh(){
@@ -189,8 +197,9 @@ async function refresh(){
     const head = `<p><span class=chip>control: <b>${esc(s.control)}</b></span>` +
       `<span class=chip>daemon ${esc(d.version || "?")}${d.sha ? " @ " + esc(d.sha) : ""}</span>` +
       `${thermalChip(s.thermal)}</p>`;
+    const pausedSet = new Set((s.thermal && s.thermal.paused_jobs) || []);
     const run = (s.running_all || []).map(j =>
-      `<tr><td>#${esc(j.id)}</td><td>${esc(j.label)}</td><td>${esc(j.owner)}</td><td>${esc(j.kind)}</td>` +
+      `<tr><td>#${esc(j.id)}</td><td>${esc(j.label)}${pausedSet.has(j.id) ? ' <b class=bad>[THERMALLY PAUSED]</b>' : ""}</td><td>${esc(j.owner)}</td><td>${esc(j.kind)}</td>` +
       `<td>${Math.round(Number(j.run_s) || 0)} s</td><td>${left(j.timeout_remaining_s)}${risk(j)}</td>` +
       `<td>${short(j.progress)}</td><td>${heldCell(j)}</td></tr>`).join("");
     const rows = (s.queued || []).map(j =>

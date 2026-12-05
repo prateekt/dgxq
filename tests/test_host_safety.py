@@ -65,6 +65,8 @@ class ThermalUnitTest(QueueBase):
     def make(self, temps, **kw):
         values = iter(temps)
         clock = Clock(100.0)
+        kw.setdefault("mode", "pause")
+        kw.setdefault("sustain_s", 0.0)
         guard = ThermalGuard(self.store, Path(self.box.home) / "telemetry.jsonl", high=90, low=75,
                              interval=0, read=lambda: next(values), clock=clock, **kw)
         return guard, clock
@@ -134,6 +136,8 @@ class ThermalUnitTest(QueueBase):
 class ThermalLiveTest(QueueBase):
     def setUp(self):
         super().setUp()
+        self.worker.thermal.mode = "pause"
+        self.worker.thermal.sustain_s = 0.0
         self.worker.thermal.interval = 0.1
         self.start()
 

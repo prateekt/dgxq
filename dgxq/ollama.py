@@ -23,8 +23,12 @@ _DISCOVERED = {"at": None, "urls": []}
 
 
 def discover_enabled() -> bool:
-    """Opt-in (DGXQ_OLLAMA_DISCOVER_CONTAINERS=1): also treat running Ollama containers as endpoints."""
-    return os.environ.get("DGXQ_OLLAMA_DISCOVER_CONTAINERS", "").strip().lower() in ("1", "true", "yes", "on")
+    """Enabled by default (opt-out with DGXQ_OLLAMA_DISCOVER_CONTAINERS=0/false/no/off):
+    treat running Ollama containers as endpoints so doctor/models catch container CPU fallback early."""
+    raw = os.environ.get("DGXQ_OLLAMA_DISCOVER_CONTAINERS", "").strip().lower()
+    if not raw:
+        return True
+    return raw not in ("0", "false", "no", "off")
 
 
 def discovered_urls() -> list[str]:

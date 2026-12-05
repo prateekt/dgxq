@@ -110,15 +110,43 @@ def report(store, home, worker=None, janitor=None) -> dict:
         checks.append(_check("boot", boot_q is None,
                              "crash loop: unclean host resets; GPU and bench refused until `dgxq ack-boot`"
                              if boot_q else "no unclean-boot quarantine"))
-        temp = worker.thermal.read()
-        if temp is None:
-            checks.append(_check("thermal", False, "unreadable: thermal guard inactive"))
+        th = worker.thermal.probe()
+        mode = th["mode"]
+        if th["split_sensors"]:
+            parts = []
+            if th["gpu_c"] is not None:
+                parts.append(f"gpu={th['gpu_c']:.0f} C (high {th['gpu_high_c']:g})")
+            if th["acpi_c"] is not None:
+                parts.append(f"acpi={th['acpi_c']:.0f} C (high {th['cpu_high_c']:g})")
+            reading_text = " ".join(parts)
+        elif th["temp_c"] is not None:
+            reading_text = f"{th['temp_c']:.0f} C (high {th['high_c']:g}, low {th['low_c']:g})"
         else:
-            paused = sorted(worker.thermal.paused)
-            checks.append(_check("thermal", temp < worker.thermal.high and not paused,
-                                 f"{temp:.0f} C (pause above {worker.thermal.high:g}, resume below "
-                                 f"{worker.thermal.low:g})" + (f"; paused jobs {paused}" if paused else ""),
-                                 temp_c=temp))
+            reading_text = ""
+
+        if mode == "off":
+            detail = f"disabled (mode=off); {reading_text}" if reading_text else "disabled (mode=off)"
+            checks.append(_advisory("thermal", True, detail, temp_c=th["temp_c"], gpu_c=th["gpu_c"],
+                                    acpi_c=th["acpi_c"], mode=mode, hot_sources=th["hot_sources"]))
+        elif th["temp_c"] is None:
+            checks.append(_check("thermal", False, f"unreadable: thermal guard inactive (mode={mode})", mode=mode))
+        else:
+            if th["split_sensors"]:
+                over = ((th["gpu_c"] is not None and th["gpu_c"] >= th["gpu_high_c"])
+                        or (th["acpi_c"] is not None and th["acpi_c"] >= th["cpu_high_c"]))
+            else:
+                over = th["temp_c"] >= th["high_c"]
+            paused = th["paused_jobs"]
+            extra_notes = []
+            if th["start_gate_closed"]:
+                extra_notes.append("start gate closed")
+            if paused:
+                extra_notes.append(f"paused jobs {paused}")
+            suffix = ("; " + "; ".join(extra_notes)) if extra_notes else ""
+            checks.append(_check("thermal", not (over or th["hot_sources"] or paused),
+                                 f"{reading_text} mode={mode}{suffix}",
+                                 temp_c=th["temp_c"], gpu_c=th["gpu_c"], acpi_c=th["acpi_c"],
+                                 mode=mode, hot_sources=th["hot_sources"]))
     control = store.control_state()
     checks.append(_check("control", control == "open", f"queue {control}"))
     if janitor is not None:

@@ -252,6 +252,8 @@ dgxq session end <id>                        # release it; then read dgxq report
 | a dataset file is missing under the job directory | the path is relative, so it is not a laptop path. Pass `--require-manifest` (and `--manifest-root` when the files are not in the job directory) so the next run is refused before it queues |
 | `box not quiet`, with no queued or running job and no hold to free it | an unmanaged stack or process holds the box. Find it with `dgxq why-busy`; wait for it with `--bench-wait S` if it will end |
 | `exit 75` from `dgxq wait --slice` | the job is still running. Not a failure: run the same wait again |
+| `THERMAL` hold or `[THERMALLY PAUSED]` in `dgxq status` | run `dgxq doctor` to see separate `gpu=` (high 85 C) vs `acpi=` (high 98 C) readings and `mode`. Default `DGXQ_THERMAL_MODE=gate` holds new GPU/bench starts only and never pauses running or `--no-gpu` jobs; opt-in `pause` auto-releases if pausing fails to cool the tripped sensor |
+| `dgxq doctor` flags container Ollama `vram` (`size_vram=0`) or NVML failure | an Ollama container lost GPU access and is running models on CPU (heating `acpi` while the GPU stays cool). Let active jobs finish, then recreate that Ollama container |
 
 ## Where dgxq is
 

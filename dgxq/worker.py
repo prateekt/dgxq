@@ -279,12 +279,14 @@ class Worker(threading.Thread):
                 and job["attempts"] + 1 < job["max_attempts"])
 
     def _job_containers(self, job_id: int) -> list[str]:
-        """Running containers of the compose stack this job started (never a shared stack it did not start)."""
+        """Running containers of the compose stack dgxq started for this job (never a pre-existing or shared stack)."""
         if os.environ.get("DGXQ_THERMAL_PAUSE_CONTAINERS", "1") == "0":
             return []
         job = self.store.get(job_id) or {}
         stack = job.get("stack")
         if not stack or not stack.get("project"):
+            return []
+        if not stacks.is_owned_by_dgxq(self.home, stack["project"]):
             return []
         return [row["id"] for row in docker.project_containers(stack["project"]) if row.get("running")]
 
@@ -977,7 +979,7 @@ class Worker(threading.Thread):
             if rc is not None:
                 break
             now = time.monotonic()
-            resumed = self.thermal.tick(job_id, proc.pid)
+            resumed = self.thermal.tick(job_id, proc.pid, kind=job.get("kind") or "gpu")
             if resumed:
                 paused_total += resumed  # paused time does not count against the timeout
                 stall_hold = now + (stall_s or 0)

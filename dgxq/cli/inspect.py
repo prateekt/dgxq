@@ -246,13 +246,31 @@ def cmd_status(args) -> int:
         end = time.strftime("%H:%M", time.localtime(booked["end"]))
         when = "RESERVED" if booked["start"] <= time.time() else "RESERVED LATER"
         print(f"{when:<8} for {booked['owner']} {start} to {end}: {booked['reason']}")
+    thermal = data.get("thermal") or {}
+    paused_ids = set(thermal.get("paused_jobs") or [])
+    if thermal.get("start_gate_closed") or paused_ids or thermal.get("hot_sources"):
+        parts = []
+        if thermal.get("gpu_c") is not None:
+            parts.append(f"gpu={thermal['gpu_c']:.0f} C")
+        if thermal.get("acpi_c") is not None:
+            parts.append(f"acpi={thermal['acpi_c']:.0f} C")
+        if not parts and thermal.get("temp_c") is not None:
+            parts.append(f"{thermal['temp_c']:.0f} C")
+        if thermal.get("mode"):
+            parts.append(f"mode={thermal['mode']}")
+        if thermal.get("start_gate_closed"):
+            parts.append("new GPU/bench starts held")
+        if paused_ids:
+            parts.append("paused " + ", ".join(f"#{i}" for i in sorted(paused_ids)))
+        print("THERMAL  " + " | ".join(parts))
     running = data.get("running_all") or ([data["running"]] if data["running"] else [])
     if not running:
         print("RUNNING  none (box is empty)")
     for job in running:
         note = progress.text(job)
+        paused_tag = " [THERMALLY PAUSED]" if job["id"] in paused_ids else ""
         print(f"RUNNING  {describe(job)} running {duration(job['run_s'])} lane={job.get('kind') or 'gpu'}"
-              + (f" [{note}]" if note else "") + limit_text(job))
+              + paused_tag + (f" [{note}]" if note else "") + limit_text(job))
     for job in data["queued"]:
         eta = "" if job.get("eta_s") is None else f" eta ~{duration(job['eta_s'])}"
         effective = job.get("effective_priority")

@@ -93,7 +93,8 @@ class Phase1CorrectnessTest(QueueBase):
             reopened.close()
 
     def test_thermal_guard_tracks_concurrent_jobs_independently(self):
-        g = thermal.ThermalGuard(self.store, Path(self.box.home) / "thermal.jsonl", high=80.0, low=70.0, interval=60.0)
+        g = thermal.ThermalGuard(self.store, Path(self.box.home) / "thermal.jsonl", high=80.0, low=70.0, interval=60.0,
+                                 mode="pause", sustain_s=0.0)
         p1, p2 = 900001, 900002
         with mock.patch.object(sysinfo, "gpu_temp_c", return_value=85.0), \
              mock.patch("dgxq.thermal._signal_group") as sig:
