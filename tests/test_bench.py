@@ -173,6 +173,23 @@ class BenchTest(BenchBase):
         self.assertTrue(bench["valid"], bench["invalid_reasons"])
         self.assertNotIn("gpu_throttled", [c["kind"] for c in bench["contamination"]])
 
+    def test_stack_gpu_process_not_flagged_foreign_during_baseline_unloaded(self):
+        self.set_apps([[8888, "python", 500]])
+        with mock.patch("dgxq.bench.stacks.pids_in_projects",
+                        side_effect=lambda pids, projects: set(pids) if "plato-privacy" in projects else set()):
+            self.start()
+            job_id = self.store.submit(
+                argv=["sleep", "0.4"], label="bench", kind="bench", timed=True,
+                stack={"file": "/tmp/fake.yaml", "project": "plato-privacy"},
+            )
+            with mock.patch("dgxq.worker.stacks.acquire",
+                            return_value={"project": "plato-privacy", "file": "/tmp/fake.yaml",
+                                          "started_now": False, "owned": False, "partial": False, "up_s": 0.0}):
+                job = self.done(job_id)
+        bench = job["metrics"]["bench"]
+        self.assertTrue(bench["valid"], bench["invalid_reasons"])
+        self.assertFalse(bench["phases"]["baseline_unloaded"]["foreign_any"])
+
     def test_swap_growth_requires_pressure_or_hard_limit_and_skips_postflight(self):
         from dgxq.bench import Recorder
         rec = Recorder(Path(self.box.root) / "swap_test.jsonl")

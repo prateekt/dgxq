@@ -328,6 +328,8 @@ class BenchRun:
 
     def start(self) -> None:
         self.started = True
+        with self.recorder._lock:
+            self.recorder.own_projects = allowed_projects([(self.job.get("stack") or {}).get("project")])
         self.recorder.start()
 
     def begin_run(self, pgid: int) -> None:
