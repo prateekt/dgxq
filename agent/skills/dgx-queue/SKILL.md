@@ -309,16 +309,20 @@ dgxq session end <id>                        # release it; then read dgxq report
 id1=$(dgxq submit --bench -l night-a --preset privacy --cwd ~/plato --after-any ... -- python3 ...)
 id2=$(dgxq submit --bench -l night-b --preset privacy --cwd ~/plato --after-any $id1 -- python3 ...)
 dgxq wait $id1 $id2 --slice 600          # poll in slices; exit 75 means still running
+dgxq digest --since 12h --mine           # triage kind rollup + failures (morning scan)
 dgxq logs $id1 --tail 80                 # last lines without streaming the whole log
 dgxq artifacts $id1 --pull ./night-a     # pull or return what you need NOW
 dgxq artifacts $id2 --pull ./night-b
 dgxq forget $id1 $id2                    # free Spark disk; slim metrics stay for show/report
 # or for a large backlog after analysis:
 dgxq forget --mine --older-than 6h --match night
+dgxq disk                                # staging/venvs pressure after fleets
 dgxq cancel --mine --queued --match night  # abort the rest of your backlog
 # when doctor / triage says NVML or partial stack:
 dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml
 # or on the next submit: ... --preset privacy --stack-recreate ...
+# deploy when the box is free (drains; waits for running=0 AND queued=0):
+# deploy/push.sh --activate --when-idle
 ```
 
 ## Where dgxq is

@@ -611,9 +611,12 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "free_mb": report.get("free_mb"),
             "jobs_mb": report["parts_mb"].get("jobs_mb"),
+            "staging_mb": report["parts_mb"].get("staging_mb"),
+            "venvs_mb": report["parts_mb"].get("venvs_mb"),
             "grace_h": disk.artifact_grace_s() / 3600.0,
             "retention_days": disk.log_retention_days(),
             "jobs_max_mb": disk.jobs_max_mb(),
+            "pressure": report.get("pressure"),
             "warning": ("data on the Spark can be deleted; pull or return what you need, "
                         "then dgxq forget your finished jobs"),
         }

@@ -12,7 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# A dgxq client stub. `status` prints the version from the tree it lives in, then RUNNING lines from ~/running.txt.
+# A dgxq client stub. `status` prints the version from the tree it lives in, then RUNNING/QUEUED from ~/running.txt
+# and ~/queued.txt. `status --json`, `drain`, and `resume` support the 0.11 when-idle deploy path.
 CLIENT = r'''#!/usr/bin/env bash
 target="$(readlink "$0" 2>/dev/null || echo "$0")"
 repo="$(cd "$(dirname "$target")/.." && pwd)"
@@ -20,12 +21,60 @@ case "${1:-}" in
   status)
     [ -e "$repo/BROKEN" ] && { echo "connection refused" >&2; exit 69; }
     ver="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$repo/dgxq/__init__.py")"
+    if [ "${2:-}" = "--json" ]; then
+      python3 - "$ver" "$HOME/running.txt" "$HOME/queued.txt" <<'PY'
+import json, sys
+ver, run_path, q_path = sys.argv[1], sys.argv[2], sys.argv[3]
+running = []
+try:
+    text = open(run_path).read()
+except OSError:
+    text = ""
+for line in text.splitlines():
+    if line.startswith("RUNNING") and "#" in line:
+        try:
+            jid = int(line.split("#", 1)[1].split()[0])
+        except (ValueError, IndexError):
+            continue
+        running.append({"id": jid, "state": "running"})
+queued = []
+try:
+    text = open(q_path).read()
+except OSError:
+    text = ""
+for line in text.splitlines():
+    if line.startswith("QUEUED") and "#" in line:
+        try:
+            jid = int(line.split("#", 1)[1].split()[0])
+        except (ValueError, IndexError):
+            continue
+        queued.append({"id": jid, "state": "queued"})
+print(json.dumps({
+    "daemon": {"version": ver, "host": "test", "started_at": 0, "sha": None},
+    "control": open(__import__("os").environ.get("HOME", "") + "/control.txt").read().strip()
+               if __import__("os").path.isfile(__import__("os").environ.get("HOME", "") + "/control.txt")
+               else "open",
+    "running": running[0] if running else None,
+    "running_all": running,
+    "queued": queued,
+    "recent": [],
+}))
+PY
+      exit 0
+    fi
     echo "dgxq $ver on test, up 1s"
     # the real clients print a RUNNING line either way: the job, or "none" (old: GPU slot free, new: box is empty)
     if [ -s "$HOME/running.txt" ]; then cat "$HOME/running.txt"
     elif [ -e "$repo/OLD_CLIENT" ]; then echo "RUNNING  none (GPU slot free)"
     else echo "RUNNING  none (box is empty)"; fi
+    if [ -s "$HOME/queued.txt" ]; then cat "$HOME/queued.txt"; fi
     echo "DONE     #30 something-old (x) run 14s wait 0s exit 0"
+    exit 0 ;;
+  drain)
+    echo draining > "$HOME/control.txt"
+    exit 0 ;;
+  resume)
+    echo open > "$HOME/control.txt"
     exit 0 ;;
   free)
     [ -e "$repo/OLD_CLIENT" ] && { echo "dgxq: error: invalid choice: 'free'" >&2; exit 2; }
@@ -175,8 +224,35 @@ class StageTest(DeployBase):
         (self.home / "running.txt").write_text("RUNNING  #31 privacy-airflow-vision (x) running 8m48s lane=gpu\n")
         out = self.push(self.source_repo("0.2.0"))
         self.assertEqual(out.returncode, 1)
-        self.assertIn("1 job(s) running", out.stderr)
+        self.assertIn("running=1", out.stderr)
         self.assertFalse((self.home / "dgxq.next").exists())
+
+    def test_queued_jobs_block_staging_without_when_idle(self):
+        """RUNNING none while QUEUED>0 is not idle (the 0.10 deploy race)."""
+        self.live_old_tree()
+        (self.home / "queued.txt").write_text("QUEUED   #99 night-bench (x) position 1 waiting 3s\n")
+        out = self.push(self.source_repo("0.2.0"))
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("queued=1", out.stderr)
+        self.assertFalse((self.home / "dgxq.next").exists())
+
+    def test_when_idle_drains_and_waits_for_queued_to_clear(self):
+        self.live_old_tree()
+        (self.home / "queued.txt").write_text("QUEUED   #99 night-bench (x) position 1 waiting 3s\n")
+        repo = self.source_repo("0.2.0")
+        # Clear the queue after the first idle poll so --when-idle can proceed.
+        clear = self.home / "bin" / "clear-queue-soon"
+        write(clear, f'''#!/usr/bin/env bash
+sleep 0.4
+rm -f "{self.home}/queued.txt" "{self.home}/running.txt"
+''', 0o755)
+        env = dict(self.env, DGXQ_WHEN_IDLE_POLL_S="0.2", DGXQ_WHEN_IDLE_TIMEOUT_S="5")
+        subprocess.Popen([str(clear)], env=env)
+        out = subprocess.run([str(repo / "deploy/push.sh"), "--activate", "--when-idle"],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("running=0 queued=0", out.stdout)
+        self.assertIn("0.2.0", self.status_line())
 
     def test_the_old_client_without_a_free_command_is_not_mistaken_for_a_busy_queue(self):
         live = self.live_old_tree()

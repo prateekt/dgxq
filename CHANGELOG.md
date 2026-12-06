@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.11.0
+
+Failures-driven reliability cut
+
+Added
+
+- **Deploy `--when-idle`**: drains first, waits until **running=0 and queued=0** (JSON status when available), re-checks after staging before activate. Closes the 0.10 race where `RUNNING none` with a queued backlog looked idle.
+- **`forget` discards staging** for the job (and incomplete setup venvs on workspace setup failures).
+- **Staging age eviction** (`DGXQ_STAGING_AGE_H`, default = artifact grace) plus existing size cap; **venv TTL default 7d** (was 30d) and **`DGXQ_VENVS_MAX_MB`** LRU eviction (default 4096).
+- **Disk UX**: status/doctor/disk surface staging/venvs pressure; caps include venv TTL / staging age.
+- **Triage kinds**: `workspace_resolution_too_deep`, `workspace_venv_timeout`, `memory_watchdog`, `stack_env_missing`; `disk_full` points at `dgxq disk` / `forget`.
+- **`dgxq digest`**: `triage_kinds` rollup for morning overnight scans.
+
 ## 0.10.0
 
 Disk hygiene with pull-then-forget

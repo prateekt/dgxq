@@ -15,7 +15,7 @@ from test_ergonomics import HttpQueue
 
 class VersionAndCapabilitiesTest(unittest.TestCase):
     def test_version_010_and_disk_capabilities(self):
-        self.assertEqual(__version__, "0.10.0")
+        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:2]), (0, 10))
         for name in ("forget", "disk"):
             self.assertIn(name, CAPABILITIES)
 

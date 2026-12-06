@@ -90,10 +90,9 @@ def deletion_warning(job: dict, *, home: Path | None = None, bytes_on_disk: int 
     size = bytes_on_disk
     if size is None and home is not None:
         size = job_on_disk_bytes(Path(home), job["id"])
-    if size is not None and size <= 0:
-        return None
+    # Always warn for finished jobs; only quote a size when it is meaningful (>= 0.1 MB).
     size_txt = ""
-    if size is not None and size > 0:
+    if size is not None and size >= 100 * 1024:
         size_txt = f" (~{size / (1024 * 1024):.1f} MB on disk)"
     hint_mb = forget_hint_mb()
     expected = ""
@@ -150,6 +149,18 @@ def forget_job(home, store, job_id: int, *, owner: str | None = None, admin: boo
         "already_purged": already,
         "action": "none" if already and not purge_row else ("would_forget" if dry_run else "forgotten"),
     }
+    staged_meta = job.get("staged") if isinstance(job.get("staged"), dict) else None
+    if staged_meta:
+        from . import staging as staging_mod
+        try:
+            staged_path = staging_mod.directory(home, staged_meta)
+            bytes_before += dir_bytes(staged_path)
+        except Exception:
+            staged_path = None
+        result["bytes"] = bytes_before
+        result["bytes_mb"] = round(bytes_before / (1024 * 1024), 3)
+    else:
+        staged_path = None
     if dry_run:
         if purge_row:
             result["action"] = "would_purge_row"
@@ -157,12 +168,28 @@ def forget_job(home, store, job_id: int, *, owner: str | None = None, admin: boo
     if job_dir.is_dir():
         shutil.rmtree(job_dir, ignore_errors=True)
     log_path.unlink(missing_ok=True)
+    if staged_meta:
+        from . import staging as staging_mod
+        staging_mod.discard(home, staged_meta)
+        result["staging_removed"] = True
+        try:
+            store.update(job_id, staged=None)
+        except Exception:
+            pass
     # Drop worktree for this job id if present (same as post-TTL sweep).
     work = home / "work" / str(job_id)
     if work.is_dir():
         from . import workspace
         workspace.remove_work(home, job_id)
         result["worktree_removed"] = True
+    # Incomplete or setup-failed venv for this job (successful shared venvs are left for reuse / TTL).
+    ws = (job.get("metrics") or {}).get("workspace") or {}
+    venv_path = ws.get("venv")
+    if venv_path and (job.get("tag") == "setup_failure"
+                      or str(job.get("reason") or "").startswith("workspace:")):
+        from . import workspace
+        if workspace.discard_incomplete_venv(venv_path):
+            result["venv_removed"] = True
     if purge_row:
         store.delete_job(job_id)
         result["action"] = "purged_row"
@@ -237,6 +264,19 @@ def forget_many(home, store, *, ids: list[int] | None = None, mine: bool = False
     }
 
 
+def _disk_pressure(parts: dict) -> str | None:
+    """One-line hint when staging/venvs dominate state size."""
+    jobs = float(parts.get("jobs_mb") or 0)
+    staging = float(parts.get("staging_mb") or 0)
+    venvs = float(parts.get("venvs_mb") or 0)
+    hints = []
+    if staging >= max(256.0, jobs * 2):
+        hints.append(f"staging {staging:g} MB (cap/age reclaim; forget also drops a job's staged files)")
+    if venvs >= max(1024.0, jobs * 2):
+        hints.append(f"venvs {venvs:g} MB (TTL/cap reclaim unused envs)")
+    return "; ".join(hints) if hints else None
+
+
 def usage_report(home, store, *, owner: str | None = None, admin: bool = False, top_n: int = 15) -> dict:
     """Breakdown of dgxq state directory sizes and largest finished job dirs."""
     home = Path(home)
@@ -280,7 +320,11 @@ def usage_report(home, store, *, owner: str | None = None, admin: bool = False, 
             "forget_hint_mb": forget_hint_mb(),
             "db_retention_days": _env_float("DGXQ_DB_RETENTION_DAYS", 90.0),
             "staging_max_mb": _env_float("DGXQ_STAGING_MAX_MB", 256.0),
+            "staging_age_h": _env_float("DGXQ_STAGING_AGE_H", artifact_grace_s() / 3600.0),
+            "staging_retry_grace_h": _env_float("DGXQ_STAGING_RETRY_GRACE_H", 24.0),
             "worktree_ttl_s": _env_float("DGXQ_WORKTREE_TTL_S", 2 * 86400),
+            "venv_ttl_s": _env_float("DGXQ_VENV_TTL_S", 7 * 86400),
+            "venvs_max_mb": _env_float("DGXQ_VENVS_MAX_MB", 4096.0),
         },
         "largest_jobs": largest[:top_n],
         "forget_hint": (
@@ -290,6 +334,7 @@ def usage_report(home, store, *, owner: str | None = None, admin: bool = False, 
         ),
         "warning": ("data on the Spark can be deleted (grace/caps/forget). "
                     "Pull or return what you need, then forget your own finished jobs."),
+        "pressure": _disk_pressure(parts),
     }
 
 

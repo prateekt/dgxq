@@ -268,11 +268,20 @@ def run(store: Store, home, now: float | None = None) -> dict:
 
     staging_dir = home / "staging"
     if staging_dir.is_dir():
+        # Age-evict finished, unreferenced staging past DGXQ_STAGING_AGE_H (default = artifact grace).
+        # workspace.sweep also ages staging by worktree TTL; this shorter age reclaims sooner under disk pressure.
+        from . import staging as staging_pkg
+        staging_age_h = max(0.0, _days("DGXQ_STAGING_AGE_H", disk_mod.artifact_grace_s() / 3600.0))
+        if staging_age_h > 0:
+            aged = staging_pkg.sweep(home, store, staging_age_h * 3600.0, now)
+            if aged:
+                report["staging_removed"] = report.get("staging_removed", 0) + aged
+                report["staging_aged"] = aged
         staging_cap_mb = _days("DGXQ_STAGING_MAX_MB", 256.0)
         if staging_cap_mb > 0:
             evicted, freed = _evict_staging_to_cap(store, staging_dir, int(staging_cap_mb * 1024 * 1024), now)
             if evicted:
-                report["staging_removed"] += evicted
+                report["staging_removed"] = report.get("staging_removed", 0) + evicted
                 report["staging_evicted_mb"] = round(freed / (1024 * 1024), 2)
 
     backups = home / "backups"

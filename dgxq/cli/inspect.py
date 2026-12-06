@@ -289,6 +289,7 @@ def cmd_status(args) -> int:
     disk_info = data.get("disk") or {}
     if disk_info:
         print(f"DISK     free={disk_info.get('free_mb')} MB jobs={disk_info.get('jobs_mb')} MB "
+              f"staging={disk_info.get('staging_mb')} MB venvs={disk_info.get('venvs_mb')} MB "
               f"grace={disk_info.get('grace_h')}h retention={disk_info.get('retention_days')}d "
               f"cap={disk_info.get('jobs_max_mb')}MB")
         if disk_info.get("warning"):
@@ -314,9 +315,13 @@ def cmd_disk(args) -> int:
     print("  " + "  ".join(f"{k.replace('_mb', '')}={v}" for k, v in parts.items()))
     caps = data.get("caps") or {}
     print(f"  caps: retention={caps.get('log_retention_days')}d "
-          f"grace={caps.get('artifact_grace_h')}h jobs_max={caps.get('jobs_max_mb')}MB")
+          f"grace={caps.get('artifact_grace_h')}h jobs_max={caps.get('jobs_max_mb')}MB "
+          f"venv_ttl={caps.get('venv_ttl_s')}s venvs_max={caps.get('venvs_max_mb')}MB "
+          f"staging_max={caps.get('staging_max_mb')}MB")
     if data.get("warning"):
         print(f"  note: {data['warning']}")
+    if data.get("pressure"):
+        print(f"  pressure: {data['pressure']}")
     largest = data.get("largest_jobs") or []
     if largest:
         print("largest finished job dirs:")
@@ -343,9 +348,13 @@ def cmd_doctor(args) -> int:
     if disk_info:
         parts = disk_info.get("parts_mb") or {}
         print(f"disk: free={disk_info.get('free_mb')} MB  jobs={parts.get('jobs_mb')} MB  "
+              f"staging={parts.get('staging_mb')} MB  venvs={parts.get('venvs_mb')} MB  "
               f"work={parts.get('work_mb')} MB  repos={parts.get('repos_mb')} MB  "
               f"retention={disk_info.get('caps', {}).get('log_retention_days')}d "
-              f"grace={disk_info.get('caps', {}).get('artifact_grace_h')}h")
+              f"grace={disk_info.get('caps', {}).get('artifact_grace_h')}h "
+              f"venv_ttl={disk_info.get('caps', {}).get('venv_ttl_s')}s")
+        if disk_info.get("pressure"):
+            print(f"  pressure: {disk_info['pressure']}")
         if disk_info.get("forget_hint"):
             print(f"  {disk_info['forget_hint']}")
     if data.get("recommendations"):
@@ -461,6 +470,9 @@ def render_digest(d: dict) -> list[str]:
         out.append(f"benchmarks: {b['valid']} of {b['total']} valid")
         for item in b["invalid"]:
             out.append(f"  INVALID #{item['id']} {item.get('label') or ''}: " + "; ".join(item["reasons"]))
+    kinds = d.get("triage_kinds") or {}
+    if kinds:
+        out.append("triage: " + ", ".join(f"{k} x{v}" for k, v in kinds.items()))
     if d["failures"]:
         out.append("failures:")
         for f in d["failures"]:
