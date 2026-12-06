@@ -286,6 +286,13 @@ def cmd_status(args) -> int:
         if job["state"] == "failed" and job.get("reason_tail"):
             last = job["reason_tail"].strip().splitlines()[-1:] or [""]
             print(f"         last output: {last[0][:160]}")
+    disk_info = data.get("disk") or {}
+    if disk_info:
+        print(f"DISK     free={disk_info.get('free_mb')} MB jobs={disk_info.get('jobs_mb')} MB "
+              f"grace={disk_info.get('grace_h')}h retention={disk_info.get('retention_days')}d "
+              f"cap={disk_info.get('jobs_max_mb')}MB")
+        if disk_info.get("warning"):
+            print(f"         {disk_info['warning']}")
     return 0
 
 
@@ -293,6 +300,33 @@ def _mark(ok, advisory: bool = False) -> str:
     if ok:
         return "ok  "
     return "WARN" if advisory else "FAIL"
+
+
+def cmd_disk(args) -> int:
+    require_capabilities({"disk": "dgxq disk"})
+    data = api("GET", "/v1/disk")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    parts = data.get("parts_mb") or {}
+    print(f"dgxq home {data.get('home')}  free={data.get('free_mb')} MB  "
+          f"state={data.get('total_state_mb')} MB")
+    print("  " + "  ".join(f"{k.replace('_mb', '')}={v}" for k, v in parts.items()))
+    caps = data.get("caps") or {}
+    print(f"  caps: retention={caps.get('log_retention_days')}d "
+          f"grace={caps.get('artifact_grace_h')}h jobs_max={caps.get('jobs_max_mb')}MB")
+    if data.get("warning"):
+        print(f"  note: {data['warning']}")
+    largest = data.get("largest_jobs") or []
+    if largest:
+        print("largest finished job dirs:")
+        for row in largest:
+            mine = " (mine)" if row.get("mine") else ""
+            label = row.get("label") or "-"
+            print(f"  #{row['id']} {row['bytes_mb']} MB  {row.get('owner') or '-'}  {label}{mine}")
+    if data.get("forget_hint"):
+        print(data["forget_hint"])
+    return 0
 
 
 def cmd_doctor(args) -> int:
@@ -305,6 +339,15 @@ def cmd_doctor(args) -> int:
     print(f"lanes: gpu={data['lanes']['gpu']} light={data['lanes']['light']} bench={data['lanes']['bench']}")
     if data["pins"]:
         print("pinned: " + ", ".join(f"{p['model']} @ {p['url']}" for p in data["pins"]))
+    disk_info = data.get("disk")
+    if disk_info:
+        parts = disk_info.get("parts_mb") or {}
+        print(f"disk: free={disk_info.get('free_mb')} MB  jobs={parts.get('jobs_mb')} MB  "
+              f"work={parts.get('work_mb')} MB  repos={parts.get('repos_mb')} MB  "
+              f"retention={disk_info.get('caps', {}).get('log_retention_days')}d "
+              f"grace={disk_info.get('caps', {}).get('artifact_grace_h')}h")
+        if disk_info.get("forget_hint"):
+            print(f"  {disk_info['forget_hint']}")
     if data.get("recommendations"):
         print("recommendations:")
         for item in data["recommendations"]:
@@ -367,6 +410,14 @@ def job_outcome(job: dict) -> list[str]:
         tail_lines = (job.get("reason_tail") or "").strip().splitlines()
         if tail_lines:
             lines.append(f"  last output: {tail_lines[-1][:200]}")
+    disk_warn = (metrics.get("disk") or {}).get("warning")
+    if not disk_warn:
+        for note in job.get("notes") or []:
+            if "can be deleted" in note or "already purged" in note:
+                disk_warn = note
+                break
+    if disk_warn:
+        lines.append(f"  disk: {disk_warn}")
     return lines
 
 
