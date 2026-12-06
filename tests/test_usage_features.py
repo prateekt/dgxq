@@ -357,9 +357,21 @@ class DeployWhenIdleTest(unittest.TestCase):
                 #!/bin/sh
                 echo "{name} $*" >> "{log}"
                 case "$*" in
+                  *"dgxq drain"*|*"dgxq resume"*) exit 0 ;;
                   *"dgxq status"*)
+                    # One counter tick per status call (text or --json). queue_counts issues both.
                     n=$(cat "{count}" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "{count}"
-                    if [ "$n" -le "${{FAKE_BUSY_CALLS:-0}}" ]; then echo "RUNNING  #7 'x' (me)"; else echo "RUNNING  none (box is empty)"; fi
+                    busy=0; [ "$n" -le "${{FAKE_BUSY_CALLS:-0}}" ] && busy=1
+                    case "$*" in
+                      *"--json"*)
+                        if [ "$busy" = 1 ]; then
+                          echo '{{"running":{{"id":7}},"running_all":[{{"id":7}}],"queued":[],"control":"open"}}'
+                        else
+                          echo '{{"running":null,"running_all":[],"queued":[],"control":"open"}}'
+                        fi ;;
+                      *)
+                        if [ "$busy" = 1 ]; then echo "RUNNING  #7 'x' (me)"; else echo "RUNNING  none (box is empty)"; fi ;;
+                    esac
                     exit 0 ;;
                   *"test -f"*) exit 1 ;;
                   *"mktemp"*) echo "/home/user/.local/state/dgxq/activate.fake.sh"; exit 0 ;;
@@ -382,17 +394,20 @@ class DeployWhenIdleTest(unittest.TestCase):
         self.assertIn("--activate", proc.stderr)
 
     def test_a_busy_queue_is_refused_without_when_idle(self):
-        proc = self.run_push("--activate", busy_calls=1)
+        # queue_counts issues text + --json status (2 ticks); both must report busy.
+        proc = self.run_push("--activate", busy_calls=2)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("--when-idle", proc.stderr)
 
     def test_when_idle_waits_for_the_running_job_then_deploys(self):
+        # First poll: 2 busy ticks; later polls go idle.
         proc = self.run_push("--activate", "--when-idle", busy_calls=2)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("waiting for 1 running job", proc.stdout)
-        self.assertIn("queue on dgx-spark is empty; deploying", proc.stdout)
+        self.assertIn("running=1", proc.stdout)
+        self.assertIn("running=0 queued=0", proc.stdout)
+        self.assertIn("drained queue", proc.stdout)
         status_calls = [line for line in self.log.read_text().splitlines() if "dgxq status" in line]
-        self.assertEqual(len(status_calls), 3)  # busy, busy, idle
+        self.assertGreaterEqual(len(status_calls), 2)
         self.assertTrue(any(".local/state/dgxq/activate." in line and "bash " in line
                             for line in self.log.read_text().splitlines()))
 

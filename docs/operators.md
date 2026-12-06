@@ -35,7 +35,7 @@ deploy/push.sh --dry-run
 deploy/push.sh --activate --when-idle
 ```
 
-`--when-idle` waits until nothing is running, then swaps the tree, restarts the daemon, verifies the new version, and rolls back on failure.
+`--when-idle` drains the queue first (so nothing new can claim), waits until **running=0 and queued=0**, stages, re-checks, then swaps the tree, restarts the daemon, verifies the new version, and rolls back on failure. A brief “RUNNING none” with jobs still queued is **not** idle.
 
 ## Credentials (never print these)
 
@@ -54,7 +54,11 @@ Rules:
 ## Overnight hygiene
 
 ```bash
+dgxq digest --since 12h --mine              # triage kind rollup + failures
 dgxq cancel --mine --queued --match night   # drop your backlog
+dgxq artifacts ID --pull ./out              # pull what you still need
+dgxq forget --mine --older-than 6h          # free Spark disk (slim metrics stay)
+dgxq disk                                   # jobs vs staging vs venvs pressure
 dgxq stacks down plato-privacy              # if you started a stack and are done
 dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml
 ```

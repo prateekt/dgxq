@@ -5,12 +5,13 @@
 #   deploy/push.sh              stage HEAD at ~/dgxq.next on the Spark. The running daemon is not touched.
 #   deploy/push.sh --activate   stage, then swap it in, restart the service, verify, and roll back on failure
 #   deploy/push.sh --activate --when-idle
-#                               as --activate, but wait for the queue to empty first instead of refusing. The swap
-#                               itself drains the queue, so no job can start while it runs.
+#                               as --activate, but wait until nothing is running or queued. Drains first so new
+#                               jobs cannot claim during the wait/stage gap; activate drains again before swap.
 #   deploy/push.sh --force      skip the idle and drift checks (the daemon restart still never runs under a job)
 #
-# It refuses a dirty tree, a queue with a running job, and Spark files that were edited by hand since the last deploy.
-# The idle check uses `dgxq status`, which every dgxq version has, so it works for the first rollout from 0.1.0.
+# It refuses a dirty tree, a queue with a running or queued job (unless --when-idle / --force), and Spark files that
+# were edited by hand since the last deploy.
+# The idle check uses `dgxq status --json` when available (queued + running), with a text fallback for old clients.
 #
 # Environment: DGXQ_SPARK_HOST (default dgx-spark), DGXQ_REMOTE_DIR (default dgxq), DGXQ_HEALTH_WAIT_S (default 45),
 # DGXQ_HEALTH_POLL_S (default 1), DGXQ_WHEN_IDLE_TIMEOUT_S (default 21600: give up waiting after six hours),
@@ -73,41 +74,68 @@ echo "deploying $sha to $HOST:$REMOTE_DIR"
 if [ "$DRY" = 1 ]; then
   git ls-files | sed 's/^/  would copy: /'
   [ "$ACTIVATE" = 1 ] && echo "  would then run deploy/activate.sh on $HOST (backup, swap, restart, verify, roll back on failure)"
-  [ "$WHEN_IDLE" = 1 ] && echo "  would first wait for the queue to empty (up to ${WHEN_IDLE_TIMEOUT_S}s, polling every ${WHEN_IDLE_POLL_S}s)"
+  [ "$WHEN_IDLE" = 1 ] && echo "  would first drain and wait until running=0 and queued=0 (up to ${WHEN_IDLE_TIMEOUT_S}s, polling every ${WHEN_IDLE_POLL_S}s)"
   exit 0
 fi
 
-# Running jobs on the queue, from `dgxq status`. A running job prints `RUNNING  #<id> ...`; an idle box prints
-# `RUNNING  none (...)`, which is not a job. Exits non-zero (with a message) if the queue cannot be read.
-running_jobs() {
-  local out
+# Queue occupancy from the Spark. Prefers status --json (running_all + queued); falls back to text greps for
+# older clients that lack --json. Prints "running queued" on stdout. Exits 2 if status cannot be read.
+queue_counts() {
+  local out json running queued
   if ! out="$(ssh "$HOST" '~/.local/bin/dgxq status' 2>&1)"; then
     echo "refusing: could not read the queue on $HOST: $(printf '%s' "$out" | head -1). Use --force if the daemon is down." >&2
     return 2
   fi
-  printf '%s\n' "$out" | grep -cE '^RUNNING +#[0-9]' || true
+  json="$(ssh "$HOST" '~/.local/bin/dgxq status --json' 2>/dev/null || true)"
+  if [ -n "$json" ] && printf '%s' "$json" | python3 -c 'import json,sys; json.load(sys.stdin)' >/dev/null 2>&1; then
+    running="$(printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("running_all") or ([d["running"]] if d.get("running") else []); print(len(r))')"
+    queued="$(printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d.get("queued") or []))')"
+  else
+    running="$(printf '%s\n' "$out" | grep -cE '^RUNNING +#[0-9]' || true)"
+    queued="$(printf '%s\n' "$out" | grep -cE '^QUEUED +#' || true)"
+  fi
+  printf '%s %s\n' "${running:-0}" "${queued:-0}"
 }
 
-# 1. Refuse while a job is running, unless forced; with --when-idle, wait for the queue to empty instead.
+drain_remote() {
+  ssh "$HOST" '~/.local/bin/dgxq drain' >/dev/null 2>&1 || true
+}
+
+resume_remote() {
+  ssh "$HOST" '~/.local/bin/dgxq resume' >/dev/null 2>&1 || true
+}
+
+# 1. Refuse while work is active, unless forced; with --when-idle, drain then wait for running=0 and queued=0.
+drained_for_idle=0
 if [ "$FORCE" = 0 ]; then
   if [ "$WHEN_IDLE" = 1 ]; then
+    drain_remote
+    drained_for_idle=1
+    echo "[$(date '+%H:%M:%S')] drained queue; waiting until running=0 and queued=0 on $HOST"
     waited=0
     while true; do
-      running="$(running_jobs)" || exit 1
-      [ "${running:-0}" -eq 0 ] && break
+      counts="$(queue_counts)" || { [ "$drained_for_idle" = 1 ] && resume_remote; exit 1; }
+      running="${counts%% *}"
+      queued="${counts##* }"
+      if [ "${running:-0}" -eq 0 ] && [ "${queued:-0}" -eq 0 ]; then
+        break
+      fi
       if [ "$waited" -ge "$WHEN_IDLE_TIMEOUT_S" ]; then
-        echo "refusing: the queue on $HOST is still busy after ${WHEN_IDLE_TIMEOUT_S}s. Nothing was changed." >&2
+        echo "refusing: the queue on $HOST is still busy after ${WHEN_IDLE_TIMEOUT_S}s (running=${running:-0} queued=${queued:-0}). Nothing was changed." >&2
+        resume_remote
         exit 1
       fi
-      echo "[$(date '+%H:%M:%S')] waiting for $running running job(s) on $HOST to finish before deploying (${waited}s so far)"
+      echo "[$(date '+%H:%M:%S')] waiting for idle on $HOST: running=${running:-0} queued=${queued:-0} (${waited}s so far)"
       sleep "$WHEN_IDLE_POLL_S"
       waited=$((waited + WHEN_IDLE_POLL_S))
     done
-    echo "[$(date '+%H:%M:%S')] queue on $HOST is empty; deploying"
+    echo "[$(date '+%H:%M:%S')] queue on $HOST is empty (running=0 queued=0); deploying"
   else
-    running="$(running_jobs)" || exit 1
-    if [ "${running:-0}" -ne 0 ]; then
-      echo "refusing: $running job(s) running on the DGX queue. Wait for it to finish (or use --activate --when-idle); a restart would end it." >&2
+    counts="$(queue_counts)" || exit 1
+    running="${counts%% *}"
+    queued="${counts##* }"
+    if [ "${running:-0}" -ne 0 ] || [ "${queued:-0}" -ne 0 ]; then
+      echo "refusing: queue not idle on $HOST (running=${running:-0} queued=${queued:-0}). Wait, or use --activate --when-idle; a restart would end a runner." >&2
       exit 1
     fi
   fi
@@ -121,6 +149,7 @@ if ssh "$HOST" "test -f \"\$HOME/$REMOTE_DIR/MANIFEST.sha256\""; then
     if [ "$FORCE" = 0 ]; then
       echo "refusing: files on the Spark differ from the last deploy (hand edits?). Inspect them, or pass --force:" >&2
       printf '%s\n' "$drift" | sed 's/^/  /' >&2
+      [ "$drained_for_idle" = 1 ] && resume_remote
       exit 1
     fi
     echo "warning: --force is deploying over files on the Spark that differ from the last deploy:" >&2
@@ -130,7 +159,15 @@ fi
 
 # 3. Stage exactly the committed tree beside the live one.
 manifest="$(mktemp)"
-trap 'rm -f "$manifest"' EXIT
+cleanup_stage() {
+  rm -f "$manifest"
+  # If we drained for --when-idle but activate never runs (stage-only) or fails before activate's own drain,
+  # resume so the queue is not left draining. Activate resumes after a successful/failed swap itself.
+  if [ "$drained_for_idle" = 1 ] && [ "$ACTIVATE" = 0 ]; then
+    resume_remote
+  fi
+}
+trap cleanup_stage EXIT
 if command -v sha256sum >/dev/null 2>&1; then
   git ls-files -z | xargs -0 sha256sum > "$manifest"
 else
@@ -141,6 +178,18 @@ git archive --format=tar HEAD | ssh "$HOST" "cd \"\$HOME/$REMOTE_DIR.next\" && t
 scp -q "$manifest" "$HOST:$REMOTE_DIR.next/MANIFEST.sha256"
 ssh "$HOST" "printf '%s\n' \"$sha\" > \"\$HOME/$REMOTE_DIR.next/VERSION\""
 
+# Re-check after staging: a job must not have claimed during the archive/scp window.
+if [ "$FORCE" = 0 ]; then
+  counts="$(queue_counts)" || { [ "$drained_for_idle" = 1 ] && resume_remote; exit 1; }
+  running="${counts%% *}"
+  queued="${counts##* }"
+  if [ "${running:-0}" -ne 0 ] || [ "${queued:-0}" -ne 0 ]; then
+    echo "refusing: queued work claimed during the deploy staging window (running=${running:-0} queued=${queued:-0}). Retry --activate --when-idle." >&2
+    [ "$drained_for_idle" = 1 ] && resume_remote
+    exit 1
+  fi
+fi
+
 if [ "$ACTIVATE" = 0 ]; then
   echo "staged $sha at $HOST:$REMOTE_DIR.next. The running daemon was not touched."
   echo "to go live: deploy/push.sh --activate"
@@ -148,6 +197,8 @@ if [ "$ACTIVATE" = 0 ]; then
 fi
 
 # 4. Activate: the script ships with this commit and runs on the Spark (it must not depend on the tree it replaces).
+# Activate drains again and resumes on exit; clear our drain flag so the EXIT trap does not double-resume early.
+drained_for_idle=0
 remote_script="$(ssh "$HOST" 'umask 077 && mkdir -p "$HOME/.local/state/dgxq" && chmod 700 "$HOME/.local/state/dgxq" && mktemp "$HOME/.local/state/dgxq/activate.XXXXXX.sh"')"
 if [ -z "$remote_script" ]; then
   echo "refusing: failed to allocate temporary activate script on $HOST" >&2

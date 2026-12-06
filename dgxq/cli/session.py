@@ -226,6 +226,9 @@ def cmd_session_end(args) -> int:
                 if note:
                     print(f"dgxq: note: {note}", file=sys.stderr)
                 print(f"dgxq: results and metrics: `dgxq report {args.id}`", file=sys.stderr)
+                from .. import disk as disk_mod
+                for line in disk_mod.footer_lines(current):
+                    print(line, file=sys.stderr)
             return 0
         time.sleep(delay)
         delay = min(1.0, delay * 1.4)

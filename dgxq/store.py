@@ -628,6 +628,21 @@ class Store:
         with self._lock:
             return self.view(self._db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
 
+    def delete_job(self, job_id: int) -> bool:
+        """Remove a job row and its session steps. Used by forget --purge-row. Returns True if a row was deleted."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("DELETE FROM session_steps WHERE job_id=?", (job_id,))
+                cur = self._db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+                self._db.execute("DELETE FROM kv WHERE key=?", (f"session_end:{job_id}",))
+                self._db.execute("COMMIT")
+                return cur.rowcount == 1
+            except Exception:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
+
     def running(self):
         with self._lock:
             rows = self._db.execute("SELECT * FROM jobs WHERE state='running' ORDER BY id").fetchall()

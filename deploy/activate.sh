@@ -111,7 +111,7 @@ if "$dgxq_bin" status >/dev/null 2>&1 </dev/null; then
     fi
   fi
   n="$(running_jobs)"
-  [ "${n:-0}" -eq 0 ] || refuse "$n job(s) running. Deploy when the queue is idle."
+  [ "${n:-0}" -eq 0 ] || refuse "$n job(s) running (queued work may have claimed during the deploy window). Retry when the queue is idle."
 else
   say "the current daemon is not answering; continuing, since nothing it ran can still be tracked"
 fi

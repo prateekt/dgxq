@@ -109,10 +109,12 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
         if job.get("started_at") and job.get("queued_at"):
             max_wait = max(max_wait, job["started_at"] - job["queued_at"])
         if state in ("failed", "lost"):
+            primary = triage.primary(job) or {}
             failures.append({"id": job["id"], "label": job.get("label"), "owner": job["owner"], "state": state,
                              "exit_code": job.get("exit_code"), "reason": job.get("reason"),
                              "last_line": _last_line(job.get("reason_tail")),
-                             "why": (triage.primary(job) or {}).get("summary")})
+                             "why": primary.get("summary"),
+                             "triage_kind": primary.get("kind")})
         metrics = job.get("metrics") or {}
         bench = metrics.get("bench")
         if bench:
@@ -146,14 +148,25 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
         else:
             activity[kind] = activity.get(kind, 0) + 1
 
+    triage_kinds: dict[str, int] = {}
+    for row in failures:
+        kind = row.get("triage_kind") or "unknown"
+        triage_kinds[kind] = triage_kinds.get(kind, 0) + 1
+    # Also roll up setup-ish event kinds that often explain overnight cascades.
+    for kind in ("stack_failed", "workspace_failed", "dependency_blocked"):
+        if kind in attention:
+            triage_kinds[f"event:{kind}"] = attention[kind]["count"]
+
+    attention_rows = sorted(attention.values(), key=lambda r: (r["severity"] != "alert", -r["last_ts"]))
     return {
         "since": since_ts, "until": now, "window_s": round(now - since_ts, 1), "owner": owner,
         "totals": {"jobs": len(jobs), **by_state, "run_s": round(run_total, 1), "max_queue_wait_s": round(max_wait, 1)},
         "by_owner": by_owner,
         "failures": failures[-20:],
+        "triage_kinds": dict(sorted(triage_kinds.items(), key=lambda kv: (-kv[1], kv[0]))),
         "benches": {**benches, "invalid": invalid_benches[-10:]},
         "energy": {"measured_wh": round(energy_wh, 2), "jobs": energy_jobs},
-        "attention": sorted(attention.values(), key=lambda r: (r["severity"] != "alert", -r["last_ts"])),
+        "attention": attention_rows,
         "activity": activity,
         "holds": holds[-10:],
         "now": {"running": [j["id"] for j in store.running()], "queued": len(store.queued()), "hold": store.hold(now)},

@@ -20,8 +20,8 @@ from urllib.parse import parse_qs, urlparse
 
 from . import CAPABILITIES, __version__, build_sha
 from .store import TERMINAL, Store
-from . import (amend, auth, authlimit, capture, docker, durable, ergonomics, models, notify, ollama, preflight, reaper,
-               reservations, sdnotify, sessions, stacks, staging, usage, webhook, workspace)
+from . import (amend, auth, authlimit, capture, disk, docker, durable, ergonomics, models, notify, ollama, preflight,
+               reaper, reservations, sdnotify, sessions, stacks, staging, usage, webhook, workspace)
 from .recovery import open_store
 from .reaper import Janitor
 from .worker import Worker, log
@@ -606,6 +606,21 @@ class Handler(BaseHTTPRequestHandler):
     def who(self) -> tuple[str, bool]:
         return self._who or ("unauthenticated", False)
 
+    def _disk_summary(self, store) -> dict:
+        report = disk.usage_report(self.ctx.home or home_dir(), store)
+        return {
+            "free_mb": report.get("free_mb"),
+            "jobs_mb": report["parts_mb"].get("jobs_mb"),
+            "staging_mb": report["parts_mb"].get("staging_mb"),
+            "venvs_mb": report["parts_mb"].get("venvs_mb"),
+            "grace_h": disk.artifact_grace_s() / 3600.0,
+            "retention_days": disk.log_retention_days(),
+            "jobs_max_mb": disk.jobs_max_mb(),
+            "pressure": report.get("pressure"),
+            "warning": ("data on the Spark can be deleted; pull or return what you need, "
+                        "then dgxq forget your finished jobs"),
+        }
+
     def _stage(self, store, home, body: dict, files) -> dict | None:
         """Store the files this submit brings, or copy an earlier job's files for a retry. Points a checkout-local
         upload at its staging directory. The returned record is kept on the job."""
@@ -761,6 +776,7 @@ class Handler(BaseHTTPRequestHandler):
                                "host": socket.gethostname(),
                                "bind": self.ctx.bind, "started_at": self.ctx.started_at,
                                "stage_max_mb": staging.limit_bytes() // (1024 * 1024)},
+                    "disk": self._disk_summary(store),
                 })
             if method == "POST" and path == "/v1/jobs":
                 body = self.read_json(limit=staging.body_limit())
@@ -1012,6 +1028,41 @@ class Handler(BaseHTTPRequestHandler):
                     self.ctx.worker.wake_session(job_id)
                 self.ctx.worker.wake.set()
                 return self.send_json(200, {"cancelled": results})
+            if method == "GET" and path == "/v1/disk":
+                name, admin = self.who()
+                return self.send_json(200, disk.usage_report(
+                    self.ctx.home or home_dir(), store, owner=None if admin else name, admin=admin))
+            if method == "POST" and path == "/v1/jobs/forget":
+                name, admin = self.who()
+                body = self.read_json() or {}
+                ids = body.get("ids")
+                mine = bool(body.get("mine"))
+                older_than_s = body.get("older_than_s")
+                if older_than_s is not None:
+                    if not _is_finite_number(older_than_s) or float(older_than_s) < 0:
+                        raise ValueError("older_than_s must be a non-negative number")
+                    older_than_s = float(older_than_s)
+                match_label = body.get("match")
+                if match_label is not None and not isinstance(match_label, str):
+                    raise ValueError("match must be a string")
+                if ids is not None:
+                    if not isinstance(ids, list) or not all(
+                            isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids):
+                        raise ValueError("ids must be a list of positive job ids")
+                if not mine and not ids:
+                    raise ValueError("give ids, or set mine with optional older_than_s / match")
+                try:
+                    result = disk.forget_many(
+                        self.ctx.home or home_dir(), store,
+                        ids=ids, mine=mine, owner=name, admin=admin,
+                        older_than_s=older_than_s, match=match_label,
+                        purge_row=bool(body.get("purge_row")),
+                        force=bool(body.get("force")),
+                        dry_run=bool(body.get("dry_run")),
+                    )
+                except ValueError as exc:
+                    return self.send_json(400, {"error": str(exc)})
+                return self.send_json(200, result)
             if method == "GET" and path == "/v1/digest":
                 who_name, who_admin = self.who()
                 text = query.get("since", [""])[0]
@@ -1080,7 +1131,8 @@ class Handler(BaseHTTPRequestHandler):
                 if match.group(2) == "/retry" and method == "POST":
                     return self._handle_retry(store, job)
                 if match.group(2) is None and method == "GET":
-                    return self.send_json(200, _redact_job(job))
+                    return self.send_json(200, _redact_job(
+                        disk.attach_disk_fields(job, self.ctx.home or home_dir())))
                 if match.group(2) == "/artifacts" and method == "GET":
                     name, admin = self.who()
                     if not admin and job.get("owner") != name:

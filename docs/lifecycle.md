@@ -68,6 +68,24 @@ dgxq artifacts 42 --cat containers/api.log
 dgxq artifacts 42 --pull ./out   # copy everything down
 ```
 
+Job dirs and logs on the Spark are **temporary**. Retention (default **2 days**), a short grace window (default **12 hours** before age eviction), size caps, and `dgxq forget` will delete them. Pull or return what you need **before** that window closes.
+
+```bash
+dgxq forget 42                 # remove jobs/42 and logs/42.log; keep slim metrics for show/report
+dgxq forget --mine --older-than 6h
+dgxq disk                      # see what is using space
+```
+
+```mermaid
+flowchart LR
+  done[Job finished] --> warn[Warn: data can be deleted]
+  warn --> pull[artifacts --pull / show / report]
+  pull --> forget[dgxq forget]
+  forget --> slim[DB row kept]
+  pull -->|missed the window| auto[Housekeeping]
+  auto --> gone[job dir gone]
+```
+
 ## Multi-step work
 
 Containers do not stay up after a normal job. For several turns against the same stack:

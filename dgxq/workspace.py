@@ -342,6 +342,23 @@ def ensure_venv(home, requirements: Path, cwd: Path | None = None) -> tuple[Path
     return venv, True
 
 
+def discard_incomplete_venv(venv_path) -> bool:
+    """Remove a venv directory that never got a .dgxq-ok marker (crashed/partial setup). Leaves good shared envs."""
+    path = Path(venv_path)
+    if not path.is_dir() or path.name == "" or ".." in path.parts:
+        return False
+    if not path.parent.name == "venvs":
+        return False
+    marker = path / ".dgxq-ok"
+    if marker.exists():
+        return False
+    with _lock(path):
+        if marker.exists():
+            return False
+        shutil.rmtree(path, ignore_errors=True)
+    return True
+
+
 def local_mirror(home, checkout: dict) -> Path:
     """The mirror for a --checkout-local upload: the commit comes from the bundle the submit brought, not a URL.
     Objects accumulate in the mirror across uploads, and are removed with the mirror."""
@@ -524,16 +541,62 @@ def remove_work(home, job_id: int) -> bool:
     return True
 
 
+def _venv_dir_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            try:
+                total += (Path(root) / name).lstat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _evict_venvs_to_cap(venv_root: Path, cap_bytes: int, now: float) -> int:
+    """Remove least-recently-used complete venvs until under cap_bytes. Incomplete envs go first."""
+    if cap_bytes <= 0 or not venv_root.is_dir():
+        return 0
+    entries: list[tuple[int, float, Path]] = []  # (prio, mtime, path); prio 0 = incomplete first
+    total = 0
+    for path in venv_root.iterdir():
+        if not path.is_dir():
+            continue
+        size = _venv_dir_bytes(path)
+        total += size
+        marker = path / ".dgxq-ok"
+        try:
+            mtime = marker.stat().st_mtime if marker.exists() else path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        prio = 0 if not marker.exists() else 1
+        entries.append((prio, mtime, path))
+    if total <= cap_bytes:
+        return 0
+    entries.sort(key=lambda item: (item[0], item[1]))  # incomplete first, then oldest mtime
+    removed = 0
+    for _prio, _mtime, path in entries:
+        if total <= cap_bytes:
+            break
+        size = _venv_dir_bytes(path)
+        with _lock(path):
+            shutil.rmtree(path, ignore_errors=True)
+        total -= size
+        removed += 1
+    return removed
+
+
 def sweep(home, store, now: float | None = None) -> dict:
-    """Delete worktrees of jobs that ended more than DGXQ_WORKTREE_TTL_S ago (default 7 days), worktrees whose job no
-    longer exists, and venvs unused for DGXQ_VENV_TTL_S (default 30 days). A running job's worktree is never touched."""
+    """Delete worktrees of jobs that ended more than DGXQ_WORKTREE_TTL_S ago (default 2 days), worktrees whose job no
+    longer exists, and venvs unused for DGXQ_VENV_TTL_S (default 7 days). A running job's worktree is never touched."""
     now = time.time() if now is None else now
     home = Path(home)
-    ttl = _float_env("DGXQ_WORKTREE_TTL_S", 7 * 86400)
-    venv_ttl = _float_env("DGXQ_VENV_TTL_S", 30 * 86400)
+    ttl = _float_env("DGXQ_WORKTREE_TTL_S", 2 * 86400)
+    venv_ttl = _float_env("DGXQ_VENV_TTL_S", 7 * 86400)
     report = {"worktrees_removed": 0, "venvs_removed": 0}
     report["staging_removed"] = staging.sweep(home, store, ttl, now)
-    report["local_refs_removed"] = prune_local_refs(home, store, now, _float_env("DGXQ_LOCAL_MIRROR_TTL_S", 7 * 86400))
+    report["local_refs_removed"] = prune_local_refs(home, store, now, _float_env("DGXQ_LOCAL_MIRROR_TTL_S", 2 * 86400))
     work_root = home / "work"
     if work_root.is_dir():
         for path in work_root.iterdir():
@@ -568,4 +631,9 @@ def sweep(home, store, now: float | None = None) -> dict:
                         report["venvs_removed"] += 1
                 except FileNotFoundError:
                     pass
+        cap_mb = _float_env("DGXQ_VENVS_MAX_MB", 4096.0)
+        if cap_mb > 0:
+            evicted = _evict_venvs_to_cap(venv_root, int(cap_mb * 1024 * 1024), now)
+            report["venvs_evicted"] = evicted
+            report["venvs_removed"] += evicted
     return report

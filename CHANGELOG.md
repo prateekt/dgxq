@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.11.0
+
+Failures-driven reliability cut
+
+Added
+
+- **Deploy `--when-idle`**: drains first, waits until **running=0 and queued=0** (JSON status when available), re-checks after staging before activate. Closes the 0.10 race where `RUNNING none` with a queued backlog looked idle.
+- **`forget` discards staging** for the job (and incomplete setup venvs on workspace setup failures).
+- **Staging age eviction** (`DGXQ_STAGING_AGE_H`, default = artifact grace) plus existing size cap; **venv TTL default 7d** (was 30d) and **`DGXQ_VENVS_MAX_MB`** LRU eviction (default 4096).
+- **Disk UX**: status/doctor/disk surface staging/venvs pressure; caps include venv TTL / staging age.
+- **Triage kinds**: `workspace_resolution_too_deep`, `workspace_venv_timeout`, `memory_watchdog`, `stack_env_missing`; `disk_full` points at `dgxq disk` / `forget`.
+- **`dgxq digest`**: `triage_kinds` rollup for morning overnight scans.
+
+## 0.10.0
+
+Disk hygiene with pull-then-forget
+
+Added
+
+- **`dgxq forget ID [ID ...]`** and **`dgxq forget --mine [--older-than DURATION] [--match LABEL]`**: remove bulky `jobs/<id>/` and `logs/<id>.log` for finished jobs you own; keep the slim DB row (state, metrics, power, bench verdict) so `show` / `report` / `history` still work. `--purge-row` deletes history too; `--dry-run` / `--json` list bytes; `--force` if a queued `--after` waiter still depends on the job. API: `POST /v1/jobs/forget`. Capability: `forget`.
+- **`dgxq disk [--json]`** and disk fields on `/v1/status`, `/v1/doctor`, and finished-job `show`/`notes`: sizes of state dirs, free disk, retention/grace/caps, largest finished job dirs (yours first), and a forget hint. Capability: `disk`.
+- **Finished-job footers** on `run` / `wait` / `session end`: every terminal job warns that Spark data can be deleted; large jobs (`DGXQ_FORGET_HINT_MB`, default 100) emphasize cleanup.
+
+Changed
+
+- Default artifact retention **`DGXQ_LOG_RETENTION_DAYS=2`** (was 14); **`DGXQ_JOBS_MAX_MB=512`** (was 1024); new **`DGXQ_ARTIFACT_GRACE_H=12`** (age eviction skips jobs younger than grace; size-cap eviction still prefers largest past-grace dirs first). Worktree / local-mirror TTL default **2 days**.
+- Agent skill and rules: hard rules to **pull or return, then forget your own finished jobs**.
+
 ## 0.9.0
 
 Agent Stack Lifecycle and Overnight Batch Ergonomics

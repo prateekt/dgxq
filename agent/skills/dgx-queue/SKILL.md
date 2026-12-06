@@ -19,6 +19,8 @@ Plain-language guides (for humans): `docs/` in the dgxq repo (`README.md`, `conc
 6. If `dgxq` is missing, the daemon is unreachable, or the daemon is older than your flags (exit 78), stop and tell the user. Never fall back to running the work directly, and never switch a `--bench` to `--timed` without the user's say-so.
 7. Never print, paste, or commit credentials (see Credentials).
 8. Never run verification, destructive, or kill tests on the Spark unless the user says it is time, and never while a benchmark is running.
+9. **Job dirs and logs on the Spark are temporary and will be deleted** (age retention, size caps, or `forget`). Before you finish a turn after a job ends, **pull or return** every artifact and result you still need (`dgxq artifacts <id> --pull DIR` / `--cat PATH`, or put `show`/`report` numbers in the user reply). Never plan to “come back later” for files on the Spark.
+10. **Clean up your own finished jobs.** After you have pulled/returned what you need, run `dgxq forget <id>` (or `dgxq forget --mine --older-than 6h` for a backlog). Leaving job dirs for automatic housekeeping is not the agent default—especially after overnight fleets.
 
 ## Picture first
 
@@ -38,7 +40,8 @@ flowchart TD
   start[status --brief] --> submit[submit or run]
   submit --> wait[wait id id --slice S]
   wait -->|exit 75| wait
-  wait --> show[show / report / artifacts]
+  wait --> show[show / report / artifacts --pull]
+  show --> forget[forget id]
   show -->|NVML or partial stack| recreate[stacks recreate PROJECT --file COMPOSE]
   recreate --> submit
   show -->|abort backlog| cancel[cancel --mine --queued]
@@ -86,6 +89,8 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq session list [-n N] [--json]` / `dgxq session show <id> [--json]` | inspect open or recent sessions and their steps |
 | `dgxq cancel <id> [id ...]` | cancel one or more queued or running jobs |
 | `dgxq cancel --mine --queued [--match LABEL]` | cancel your queued backlog (optional label/command substring match); does not touch running jobs |
+| `dgxq forget <id> [id ...] [--dry-run] [--purge-row] [--force] [--json]` | delete bulky `jobs/<id>/` and `logs/<id>.log` for **finished** jobs you own; keeps the slim DB row (metrics, power, bench verdict) so `show`/`report`/`history` still work. `--purge-row` also deletes history. `--force` if a queued `--after` waiter still depends on it |
+| `dgxq forget --mine [--older-than 6h\|2d] [--match LABEL] [--dry-run] [--purge-row] [--json]` | batch-forget your own finished jobs (use after overnight fleets once you have pulled what you need) |
 | `dgxq extend [<id>] --by DURATION \| --to DURATION [--max-wait DURATION] [--reason TEXT] [--json]` | ask for more time for a queued or running job. `--by 2h` adds, `--to 10h` sets the total (safe to repeat). Without an id it uses `$DGXQ_JOB_ID`, so a job can ask for its own time. A running job's limit can only grow; the worker reads it within a second |
 | `dgxq priority <id> <N> \| --by N [--reason TEXT] [--json]` | change the priority of a job that is still queued. `--by 2` moves it up from where it is. Prints the new queue position |
 | `dgxq list [--state S] [--match TEXT] [-n N] [--json]` | recent and current jobs |
@@ -100,7 +105,8 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq status [--json] [--brief]` | the running job, the queue, recent jobs, the daemon version. `--brief` is one line and its exit code is the free/busy code |
 | `dgxq free [--json]` | is the GPU free? Exit codes below |
 | `dgxq wait-free [--timeout S] [--interval S] [-q]` | block until free (exit 0), or exit 124 on timeout |
-| `dgxq doctor [--json]` | GPU health, foreign GPU users, memory, swap, disk, Ollama residency, queue lanes, pins. Exits 1 when the box is not ready |
+| `dgxq doctor [--json]` | GPU health, foreign GPU users, memory, swap, disk (jobs/work/repos sizes + retention/grace), Ollama residency, queue lanes, pins. Exits 1 when the box is not ready |
+| `dgxq disk [--json]` | Spark disk breakdown for dgxq state (`jobs/`, `logs/`, `staging/`, `work/`, `repos/`, …), free space, caps, and largest finished job dirs (yours first) with a forget hint |
 | `dgxq events [--limit N] [--all] [--json]` | recent unloads, alerts (`residue_left`, `unload_failed`, `thermal_pause`, `job_lost`, `lane_stuck`), adoption, retention. `--all` adds the routine `job_finished` and `queue_empty` lines |
 | `dgxq last [-n N] [--all] [--json]` | what happened to my last finished job: outcome, run and wait time, power, bench verdict, and for a failure the reason and last output line. Exit 66 when there is none |
 | `dgxq digest [--since 90m\|8h\|2d\|last] [--mark] [--mine] [--json]` | what happened while you were away: counts by outcome and owner, failures, benchmark validity, measured energy, alerts and holds. `--mark` remembers now so `--since last` starts there next time |
@@ -204,9 +210,11 @@ Free/busy exit codes (`free`, `wait-free`, `status --brief`): 0 free, 20 busy (a
 - Exit code of `run`, `wait`: 0 done. A failed job returns the job's own exit code (or 1). 124 timed out, 125 lost (host reset, or a `--bench` run that a daemon restart interrupted; other jobs survive a daemon restart), 130 cancelled.
 - Client codes: 2 usage, 66 no such job, 69 daemon unreachable, 70 daemon error, 75 rate limited or over quota, 77 token missing or not allowed, 78 daemon older than this client.
 - A failed job prints `why:` and `try:` lines when the log makes the cause plain (a missing package, a missing file, out of memory, a port in use, a full disk, a service that is down, a partial stack, NVML/CPU fallback, a setup that died within seconds). It is in `show --json` / `last --json` as `triage: [{kind, summary, hint}]`, and in `dgxq digest`. Fix that cause. Do not just resubmit.
-- `dgxq show <id>`: read `state`, `reason`, and `metrics`. For a bench, read `valid` and the reasons before reporting. Power fields: `avg_power_w`, `max_power_w`, `avg_busy_power_w`.
+- `dgxq show <id>`: read `state`, `reason`, and `metrics`. For a bench, read `valid` and the reasons before reporting. Power fields: `avg_power_w`, `max_power_w`, `avg_busy_power_w`. Finished jobs include a disk warning / `notes` that data can be deleted—pull then `forget`.
+- Every finished `run` / `wait` / `session end` prints a footer: pull or return what you need (`artifacts --pull`), then `dgxq forget <id>`.
 - Report, with every local benchmark: tokens per second, busy watts, and tokens per second per watt. Keep queue wait separate from run time. For a 122B model, record stack up unloaded, model resident idle, and the decode.
 - For a benchmark, pass `--require-input` for every dataset and `--expect-count` for the size of the full set. Never report a subset as the result.
+- After you have the numbers and files you need, `dgxq forget <id>` so overnight fleets do not fill the shared disk.
 
 ## Reliability for long or unattended work
 
@@ -267,6 +275,7 @@ dgxq session end <id>                        # release it; then read dgxq report
 - A person can `dgxq hold --for 2h --reason "demo"`. While held, nothing new starts and your submits are kept. You do not release someone else's hold. If the user asks you to take the box, use `dgxq hold --for <duration> --reason <why>` and `dgxq hold --release` when finished.
 - Be gentle with `pin`. A pinned model uses RAM that other jobs need.
 - GB10 has no system power rail and refuses `nvidia-smi -pl`. dgxq never changes a power cap, and neither should you. Record the refusal if it appears.
+- Cancel only your jobs; **forget** only your finished jobs. Prefer freeing disk with `dgxq forget` when your analysis is done—do not leave TB of overnight artifacts for the janitor.
 
 ## Troubleshooting
 
@@ -291,6 +300,7 @@ dgxq session end <id>                        # release it; then read dgxq report
 | `THERMAL` hold or `[THERMALLY PAUSED]` in `dgxq status` | run `dgxq doctor` to see separate `gpu=` (high 85 C) vs `acpi=` (high 98 C) readings and `mode`. Default `DGXQ_THERMAL_MODE=gate` holds new GPU/bench starts only and never pauses running or `--no-gpu` jobs; opt-in `pause` auto-releases if pausing fails to cool the tripped sensor |
 | `dgxq doctor` flags container Ollama `vram` (`size_vram=0`) or NVML failure | an Ollama container lost GPU access and is running models on CPU. Jobs with `--needs-stack` fail fast as `setup_failure` with triage `nvml_container`. Recreate: `dgxq stacks recreate PROJECT --file COMPOSE` (or submit with `--stack-recreate`). Do not invent a light `compose down` job |
 | `setup_failure` / triage `stack_partial` | a partly-up compose stack was refused. Recreate it, or pass `--stack-recreate` on the next submit. `--allow-partial-stack` is the escape hatch only |
+| `artifact path not found` / empty `artifacts` | the job dir was already forgotten or reclaimed by age/size caps; nothing to recover on the Spark. Pull earlier next time; `show`/`report` may still have slim metrics |
 
 ## Overnight batch recipe
 
@@ -299,11 +309,20 @@ dgxq session end <id>                        # release it; then read dgxq report
 id1=$(dgxq submit --bench -l night-a --preset privacy --cwd ~/plato --after-any ... -- python3 ...)
 id2=$(dgxq submit --bench -l night-b --preset privacy --cwd ~/plato --after-any $id1 -- python3 ...)
 dgxq wait $id1 $id2 --slice 600          # poll in slices; exit 75 means still running
+dgxq digest --since 12h --mine           # triage kind rollup + failures (morning scan)
 dgxq logs $id1 --tail 80                 # last lines without streaming the whole log
+dgxq artifacts $id1 --pull ./night-a     # pull or return what you need NOW
+dgxq artifacts $id2 --pull ./night-b
+dgxq forget $id1 $id2                    # free Spark disk; slim metrics stay for show/report
+# or for a large backlog after analysis:
+dgxq forget --mine --older-than 6h --match night
+dgxq disk                                # staging/venvs pressure after fleets
 dgxq cancel --mine --queued --match night  # abort the rest of your backlog
 # when doctor / triage says NVML or partial stack:
 dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml
 # or on the next submit: ... --preset privacy --stack-recreate ...
+# deploy when the box is free (drains; waits for running=0 AND queued=0):
+# deploy/push.sh --activate --when-idle
 ```
 
 ## Where dgxq is
