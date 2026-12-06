@@ -73,7 +73,7 @@ RETRYABLE_FIELDS = frozenset({
 })
 NON_RETRYABLE_FIELDS = frozenset({
     "env", "owner", "idem_key", "check_only", "after_ids", "after_any_ids", "session",
-    "retry_of", "_files", "submit_spec",
+    "retry_of", "_files", "submit_spec", "override_breaker",
 })
 
 
@@ -509,6 +509,7 @@ def validate_submission(body: dict, admin: bool = True) -> dict:
         if normalized not in ollama.endpoints():
             raise ValueError("ollama_url must be one of the daemon's configured Ollama endpoints")
         clean["ollama_url"] = normalized
+    clean["override_breaker"] = bool(body.get("override_breaker"))
     return clean
 
 
@@ -649,12 +650,24 @@ class Handler(BaseHTTPRequestHandler):
     def submit_job(self, body: dict, notes: list | None = None, max_held_sessions: int | None = None) -> None:
         """Idempotent, quota- and rate-limited submission. The same idem_key from the same owner returns the job it
         already made, so a retried request cannot queue a duplicate."""
+        from . import breaker as _breaker
         store = self.ctx.store
         home = self.ctx.worker.home
         owner = body.get("owner")
+        override_breaker = bool(body.pop("override_breaker", False))
         quota = int(_env("DGXQ_MAX_QUEUED_PER_OWNER", 50))
         rate = int(_env("DGXQ_MAX_SUBMITS_PER_MIN", 60))
         files = body.pop("_files", None)
+        # Label breaker: refuse blind same-label resubmits of the same triage streak.
+        if not body.get("check_only") and not body.get("dry_run"):
+            refusal = _breaker.check(store, owner, body.get("label"), override=override_breaker)
+            if refusal:
+                store.add_event(
+                    "warn", "label_breaker",
+                    f"refused submit of '{body.get('label')}' for {owner}: {refusal['breaker']['kind']} "
+                    f"x{refusal['breaker']['count']} (last #{refusal['breaker']['last_id']})",
+                    {"owner": owner, "label": body.get("label"), **refusal["breaker"]})
+                return self.send_json(409, refusal)
         body["submit_spec"] = _build_submit_spec(body)
         try:
             staged = self._stage(store, home, body, files)
@@ -986,6 +999,8 @@ class Handler(BaseHTTPRequestHandler):
                     info = stacks.acquire(self.ctx.home or home_dir(), store, 0, stack_spec, None)
                 except stacks.StackError as exc:
                     return self.send_json(422, {"error": f"stack recreate failed: {exc}"})
+                from . import breaker as _breaker
+                _breaker.clear_stack_broken(store, project)
                 store.add_event("info", "stack_recreate", f"stack {project} recreated",
                                 {"project": project, "up_s": info.get("up_s")})
                 return self.send_json(200, {"project": project, "action": "recreated", **info})
@@ -1063,6 +1078,103 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.send_json(400, {"error": str(exc)})
                 return self.send_json(200, result)
+            if method == "POST" and path == "/v1/jobs/retry":
+                # Bulk retry: {mine: true, failed: true, match, since_s, dry_run, override_breaker}
+                # Retries the latest failed job per label (avoids re-queueing every overnight attempt).
+                from . import breaker as _breaker
+                name, admin = self.who()
+                body = self.read_json() or {}
+                if not body.get("mine") or not body.get("failed"):
+                    raise ValueError("bulk retry needs mine=true and failed=true "
+                                     "(use POST /v1/jobs/{id}/retry for one id)")
+                since_s = body.get("since_s", 12 * 3600.0)
+                if not _is_finite_number(since_s) or float(since_s) <= 0:
+                    raise ValueError("since_s must be a positive number of seconds")
+                since_s = float(since_s)
+                match = (body.get("match") or "").lower()
+                dry_run = bool(body.get("dry_run"))
+                override_breaker = bool(body.get("override_breaker"))
+                now = store.clock()
+                latest_by_label: dict[str, dict] = {}
+                for job in store.ended_since(now - since_s):
+                    if job.get("state") != "failed" or job.get("session"):
+                        continue
+                    if job.get("owner") != name:
+                        continue
+                    if match and match not in (job.get("label") or "").lower() \
+                            and match not in " ".join(job.get("argv") or []).lower():
+                        continue
+                    key = job.get("label") or f"__id_{job['id']}"
+                    prev = latest_by_label.get(key)
+                    if prev is None or job["id"] > prev["id"]:
+                        latest_by_label[key] = job
+                candidates = sorted(latest_by_label.values(), key=lambda j: j["id"])
+                results = []
+                if dry_run:
+                    for job in candidates:
+                        results.append({"id": job["id"], "label": job.get("label"), "action": "would_retry"})
+                    return self.send_json(200, {"retried": results, "count": len(results), "dry_run": True})
+                for old in candidates:
+                    try:
+                        refusal = _breaker.check(store, old.get("owner"), old.get("label"),
+                                                 override=override_breaker)
+                        if refusal:
+                            results.append({"id": old["id"], "label": old.get("label"),
+                                            "error": refusal["error"], "breaker": refusal.get("breaker")})
+                            continue
+                        raw: dict = {}
+                        spec = old.get("submit_spec") if isinstance(old.get("submit_spec"), dict) else {}
+                        positive_optional = {"lease_s", "max_wait", "stall_timeout", "timeout"}
+                        empty_as_none = {"checkout", "stack", "collect", "require_manifest", "keep_warm",
+                                         "allow_noisy", "bench_fail_fast"}
+                        for field in RETRYABLE_FIELDS:
+                            val = old.get(field)
+                            if val is None and field in spec:
+                                val = spec[field]
+                            if field == "max_attempts" and not old.get("resumable"):
+                                continue
+                            if field == "crash_loop_guard":
+                                raw[field] = True if val is None else bool(val)
+                            elif field in positive_optional:
+                                if val is not None and float(val) > 0:
+                                    raw[field] = val
+                            elif field in empty_as_none:
+                                if val:
+                                    raw[field] = val
+                            elif val is not None:
+                                raw[field] = val
+                        old_env = old.get("env") if isinstance(old.get("env"), dict) else {}
+                        missing = sorted(k for k, v in old_env.items() if _is_secret_env(k, str(v)))
+                        if missing:
+                            results.append({"id": old["id"], "label": old.get("label"),
+                                            "error": f"needs secret env re-supply: {', '.join(missing)}"})
+                            continue
+                        raw["env"] = {k: v for k, v in old_env.items() if not _is_secret_env(k, str(v))}
+                        raw["retry_of"] = old["id"]
+                        raw["owner"] = name
+                        # Drop after chains so bulk retry does not rebuild cascade cancels.
+                        raw.pop("after_ids", None)
+                        raw.pop("after_any_ids", None)
+                        clean = validate_submission(raw, admin=admin)
+                        clean["override_breaker"] = override_breaker
+                        clean.pop("override_breaker", None)
+                        clean.pop("_files", None)
+                        clean["submit_spec"] = _build_submit_spec(clean)
+                        job_id, prior, err_kind = store.submit_checked(
+                            idem_window_s=IDEM_WINDOW_S,
+                            max_queued=int(_env("DGXQ_MAX_QUEUED_PER_OWNER", 50)),
+                            rate_limit=int(_env("DGXQ_MAX_SUBMITS_PER_MIN", 60)),
+                            rate_window_s=60.0, **clean)
+                        if err_kind:
+                            results.append({"id": old["id"], "error": err_kind})
+                            continue
+                        new_id = prior["id"] if prior else job_id
+                        results.append({"id": old["id"], "label": old.get("label"), "new_id": new_id,
+                                        "action": "retried", "replayed": prior is not None})
+                    except Exception as exc:
+                        results.append({"id": old["id"], "error": str(exc)})
+                self.ctx.worker.wake.set()
+                return self.send_json(200, {"retried": results, "count": len(results), "dry_run": False})
             if method == "GET" and path == "/v1/digest":
                 who_name, who_admin = self.who()
                 text = query.get("since", [""])[0]
@@ -1356,12 +1468,15 @@ class Handler(BaseHTTPRequestHandler):
             "bench_cool_below_c", "bench_fail_fast", "crash_loop_guard", "after_ids",
             "after_any_ids", "stack", "notify", "max_wait", "lease_s", "cwd", "argv",
             "project", "model", "ollama_url", "keep_warm", "resumable", "max_attempts",
+            "override_breaker",
         )
         for key in override_keys:
             if key in ov and ov[key] is not None:
                 raw[key] = ov[key]
         if ov.get("unset_stack"):
             raw.pop("stack", None)
+        if ov.get("override_breaker"):
+            raw["override_breaker"] = True
 
         raw["retry_of"] = job_id
         raw["owner"] = (ov.get("owner") or old.get("owner") or name) if admin else name

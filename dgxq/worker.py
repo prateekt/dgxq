@@ -22,8 +22,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import (capture, common, docker, ergonomics, models, notify, preflight, progress, provenance, reservations,
-               runtimes, sessions, stacks, stages, staging, workspace)
+from . import (breaker, capture, common, docker, ergonomics, models, notify, preflight, progress, provenance,
+               reservations, runtimes, sessions, stacks, stages, staging, workspace)
 from .bootguard import BootGuard
 from .thermal import ThermalGuard
 from . import ollama, power, reaper, sysinfo
@@ -388,6 +388,14 @@ class Worker(threading.Thread):
                         self.store.add_event("warn", "dependency_blocked", f"job {job['id']}: {why}")
                         continue
                     if state == "waiting":
+                        continue
+                stack = job.get("stack") or {}
+                project = stack.get("project") if isinstance(stack, dict) else None
+                if project:
+                    broken_by = breaker.stack_broken_by(self.store, project)
+                    if broken_by is not None:
+                        why = f"stack_cascade: {project} failed on job {broken_by}"
+                        self.store.request_cancel(job["id"], force=True, reason=why)
                         continue
                 if kind in ("bench", "gpu") and boot_quarantined:
                     continue  # crash loop: GPU and bench wait for `dgxq ack-boot`; light work still runs
@@ -878,8 +886,12 @@ class Worker(threading.Thread):
             self.store.finish(job_id, "failed", None, reason, reason_tail=str(exc)[-2000:],
                               ended_at=self.store.clock())
             self.store.add_event("warn", "stack_failed", f"job {job_id}: {reason}"[:300], {"job": job_id})
+            project = job["stack"]["project"]
+            breaker.mark_stack_broken(self.store, project, job_id)
+            breaker.cancel_queued_for_stack(self.store, project, job_id)
             log(f"job {job_id} {reason}")
             return None
+        breaker.clear_stack_broken(self.store, info["project"])
         phases["stack_s"] = info["up_s"]
         if info.get("partial"):
             down = info.get("partial_down") or []
@@ -1035,14 +1047,20 @@ class Worker(threading.Thread):
         start = (snap or {}).get("ram_mb")
         kept = bool(job["model"]) and (bool(job["keep_warm"]) or any(
             reaper.is_pinned(self.store, url, job["model"]) for url in ollama.endpoints(job.get("ollama_url"))))
+        # After a stack teardown in the same cleanup path, take one extra sample so residue is not
+        # judged while containers are still dying.
+        if job.get("stack") and actions.get("stack"):
+            time.sleep(0.5)
         end = sysinfo.mem_available_mb()
+        settle_s = reaper.residue_settle_s(job)
         if start is not None and end is not None and alone and not kept:
-            settle_until = time.monotonic() + reaper.residue_settle_s()
+            settle_until = time.monotonic() + settle_s
             while start - end > reaper.residual_ram_mb() and time.monotonic() < settle_until:
                 time.sleep(0.25)  # the kernel can take a few seconds to hand memory back after an unload
                 end = sysinfo.mem_available_mb() or end
         if start is not None and end is not None:
-            residue["ram"] = {"start_mb": round(start), "end_mb": round(end), "delta_mb": round(start - end)}
+            residue["ram"] = {"start_mb": round(start), "end_mb": round(end), "delta_mb": round(start - end),
+                             "settle_s": settle_s}
             if alone and not kept and start - end > reaper.residual_ram_mb():
                 problems.append(f"{start - end:.0f} MB less RAM available than before the job")
         if alone:
@@ -1054,7 +1072,10 @@ class Worker(threading.Thread):
                                             for h in stray]
                 problems.append("GPU process(es) not from any job: " + ", ".join(runtimes.describe(h) for h in stray))
         if actions.get("unload_failed"):
-            problems.append("could not unload " + ", ".join(m["model"] for m in actions["unload_failed"]))
+            failed = ", ".join(m["model"] for m in actions["unload_failed"])
+            problems.append("could not unload " + failed)
+            residue["unload_hint"] = ("container Ollama may still be stopping; check `dgxq models` and "
+                                      "`dgxq stacks`, then unload or recreate the stack")
         if problems:
             residue["problems"] = problems
             self.store.add_event("alert", "residue_left", f"job {job['id']} left residue: " + "; ".join(problems),
@@ -1179,13 +1200,15 @@ class Worker(threading.Thread):
         crash_warned: set[str] = set()
         log_path = self.log_path(job_id)
         max_log = _env_float("DGXQ_LOG_MAX_MB", 512) * 1024 * 1024
-        run_floor = _env_float("DGXQ_RUN_MEM_FLOOR_MB", 0)
-        run_floor_hold_s = max(0.0, _env_float("DGXQ_RUN_MEM_FLOOR_HOLD_S", 3.0))
+        run_floor = common.run_mem_floor_mb()
+        run_floor_hold_s = common.run_mem_floor_hold_s(job)
+        run_floor_grace_s = common.run_mem_floor_grace_s()
         started = time.monotonic()
         progress_state = {"path": self.job_dir(job_id) / "progress.json", "mtime": None, "wrote": 0.0}
         stall_hold = started  # no stall check before this time: a thermal resume restarts the idle clock
         log_seen, log_changed = None, started  # idle time is measured on the monotonic clock, not file mtimes
         low_mem_since: float | None = None
+        mem_pressure_warned = False
         stop_reason = None
         rc = None
         try:
@@ -1235,11 +1258,23 @@ class Worker(threading.Thread):
                 if stop_reason is None and run_floor > 0:
                     avail = sysinfo.mem_available_mb()
                     if avail is not None and avail < run_floor:
-                        if low_mem_since is None:
+                        in_grace = (now - started) < run_floor_grace_s
+                        if in_grace:
+                            low_mem_since = None
+                            if not mem_pressure_warned:
+                                mem_pressure_warned = True
+                                self.store.add_event(
+                                    "warn", "memory_pressure",
+                                    f"job {job_id}: {avail:.0f} MB available below floor {run_floor:.0f} MB "
+                                    f"during startup grace ({run_floor_grace_s:g}s)",
+                                    {"job": job_id, "available_mb": avail, "floor_mb": run_floor})
+                        elif low_mem_since is None:
                             low_mem_since = now
                         elif now - low_mem_since >= run_floor_hold_s:
-                            info["memory_watchdog"] = {"available_mb": avail, "floor_mb": run_floor}
-                            stop_reason = ("failed", f"memory watchdog: {avail:.0f} MB available, floor {run_floor:.0f} MB")
+                            info["memory_watchdog"] = {"available_mb": avail, "floor_mb": run_floor,
+                                                       "hold_s": run_floor_hold_s, "grace_s": run_floor_grace_s}
+                            stop_reason = ("failed",
+                                           f"memory watchdog: {avail:.0f} MB available, floor {run_floor:.0f} MB")
                     else:
                         low_mem_since = None
                 if stop_reason:

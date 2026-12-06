@@ -45,9 +45,42 @@ def residual_ram_mb() -> float:
     return max(0.0, _env_float("DGXQ_RESIDUAL_RAM_MB", 4096.0))
 
 
-def residue_settle_s() -> float:
-    """How long to let the kernel give memory back after an unload before judging RAM."""
+def residue_settle_s(job: dict | None = None) -> float:
+    """How long to let the kernel give memory back after an unload before judging RAM.
+
+    Stack jobs use a longer settle by default: containers and container-Ollama take longer to release RSS.
+    """
+    if job and job.get("stack"):
+        return max(0.0, _env_float("DGXQ_STACK_RESIDUE_SETTLE_S", 30.0))
     return max(0.0, _env_float("DGXQ_RESIDUE_SETTLE_S", 10.0))
+
+
+def unload_attempts() -> int:
+    """Outer unload attempts in the reaper (each attempt already retries inside ollama.unload)."""
+    return max(1, int(_env_float("DGXQ_UNLOAD_ATTEMPTS", 3)))
+
+
+def unload_backoff_s() -> float:
+    return max(0.0, _env_float("DGXQ_UNLOAD_BACKOFF_S", 2.0))
+
+
+def unload_with_retries(store, url: str, name: str, job_id: int, *, phase: str = "after") -> tuple[bool, int]:
+    """Try unload up to unload_attempts times with backoff. Returns (ok, attempts_used).
+
+    Each outer attempt uses a single Ollama call (retries=1) so the backoff here is what the operator tunes,
+    instead of nesting ollama.unload's own retry loop three times.
+    """
+    attempts = unload_attempts()
+    pause = unload_backoff_s()
+    for i in range(attempts):
+        if ollama.unload(url, name, retries=1, pause=0.1):
+            return True, i + 1
+        if i + 1 < attempts and pause > 0:
+            time.sleep(pause)
+    store.add_event("alert", "unload_failed",
+                    f"Could not unload {name} at {url} {phase} job {job_id} after {attempts} attempt(s)",
+                    {"job": job_id, "model": name, "url": url, "attempts": attempts})
+    return False, attempts
 
 
 def clean_slate_enabled() -> bool:
@@ -267,13 +300,12 @@ def clean_slate(store, job, now=None) -> dict:
                 continue
             if _owned(name, owned) or is_pinned(store, url, name) or keep_warm_active(store, url, name, now):
                 continue
-            if ollama.unload(url, name):
-                actions["unloaded"].append({"url": url, "model": name})
+            ok, _attempts = unload_with_retries(store, url, name, job["id"], phase="before")
+            entry = {"url": url, "model": name}
+            if ok:
+                actions["unloaded"].append(entry)
             else:
-                actions["unload_failed"].append({"url": url, "model": name})
-                store.add_event("alert", "unload_failed",
-                                f"Could not unload {name} at {url} before job {job['id']}",
-                                {"job": job["id"], "model": name, "url": url})
+                actions["unload_failed"].append(entry)
     return actions
 
 
@@ -437,13 +469,12 @@ def reap(store, job, snap, now=None, group=True) -> dict:
             if others and not declared:
                 actions["deferred"].append({"url": url, "model": name})
                 continue
-            if ollama.unload(url, name):
-                actions["unloaded"].append({"url": url, "model": name})
+            ok, _attempts = unload_with_retries(store, url, name, job["id"], phase="after")
+            entry = {"url": url, "model": name}
+            if ok:
+                actions["unloaded"].append(entry)
             else:
-                actions["unload_failed"].append({"url": url, "model": name})
-                store.add_event("alert", "unload_failed",
-                                f"Could not unload {name} at {url} after job {job['id']}",
-                                {"job": job["id"], "model": name, "url": url})
+                actions["unload_failed"].append(entry)
     if (snap or {}).get("docker") and job.get("started_at"):
         _reap_containers(store, job, snap, others, actions)
     return actions

@@ -467,9 +467,22 @@ def render_digest(d: dict) -> list[str]:
         out.append(f"measured energy: {d['energy']['measured_wh']:g} Wh across {d['energy']['jobs']} sampled jobs")
     b = d["benches"]
     if b["total"]:
-        out.append(f"benchmarks: {b['valid']} of {b['total']} valid")
-        for item in b["invalid"]:
-            out.append(f"  INVALID #{item['id']} {item.get('label') or ''}: " + "; ".join(item["reasons"]))
+        never_ran = b.get("never_ran") or 0
+        ran_invalid = b.get("ran_invalid") or 0
+        line = f"benchmarks: {b['valid']} of {b['total']} valid"
+        if never_ran or ran_invalid:
+            line += f"; {never_ran} never ran (failed/setup); {ran_invalid} ran but invalid"
+        out.append(line)
+        # List ran-but-invalid first (real bench misses); collapse never-ran under failures.
+        for item in (b.get("ran_invalid_list") or [])[:5]:
+            out.append(f"  INVALID (ran) #{item['id']} {item.get('label') or ''}: " + "; ".join(item["reasons"]))
+        if never_ran and not (b.get("ran_invalid_list") or []):
+            # Only show a sample of never-ran when there are no ran-invalid to highlight.
+            for item in (b.get("never_ran_list") or b.get("invalid") or [])[:3]:
+                out.append(f"  INVALID (never ran) #{item['id']} {item.get('label') or ''}: "
+                           + "; ".join(item["reasons"]))
+        elif never_ran:
+            out.append(f"  ({never_ran} more invalid because the job never completed a measured run — see failures)")
     kinds = d.get("triage_kinds") or {}
     if kinds:
         out.append("triage: " + ", ".join(f"{k} x{v}" for k, v in kinds.items()))
@@ -486,9 +499,12 @@ def render_digest(d: dict) -> list[str]:
                 out.append(f"      last output: {f['last_line'][:140]}")
             if f.get("why"):
                 out.append(f"      why: {f['why']}")
+    for hint in d.get("hints") or []:
+        out.append(f"hint: {hint}")
     if d["attention"]:
         out.append("needs a look:")
         for a in d["attention"]:
+            # dependency_blocked is rolled up; message already says the count.
             out.append(f"  {a['severity']:<5} {a['kind']} x{a['count']}, latest {_clock(a['last_ts'])}: {a['last_message']}")
     for h in d["holds"]:
         out.append(f"  hold {_clock(h['ts'])}: {h['message']}")

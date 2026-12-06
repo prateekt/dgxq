@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.12.0
+
+Stop overnight job/bench waste
+
+Overnight fleets were burning the GPU on doomed work: the same app/stack failure resubmitted in a loop, hard `--after` chains cancelling hundreds of dependents, hair-trigger RAM kills mid-retrieval, and digests that made every failed `--bench` look like a separate validity bug.
+
+Added
+
+- **Label circuit breaker** (`label-breaker`): refuse new submits of the same owner+label when that label failed 3× with the same triage kind in 2h. Clear on a later `done` for the label, or pass `--override-breaker` once. Event: `label_breaker`.
+- **Stack cascade**: on `stack_failed`, mark the project broken, cancel every queued job that needs it (`stack_cascade: PROJECT failed on job N`), and skip starting further jobs until a successful acquire or `dgxq stacks recreate`.
+- **Memory watchdog grace**: default hold **15s** (was 3); startup grace **120s** (warn-only `memory_pressure`); stack jobs hold **≥30s**. Sessions use the same policy.
+- **Unload retries / stack residue settle**: reaper unload retries with backoff; stack jobs settle **30s** (`DGXQ_STACK_RESIDUE_SETTLE_S`) plus a post-teardown sample before `residue_left`.
+- **`dgxq retry --mine --failed [--match] [--since]`** (`bulk-retry`): latest failed job per label in the window; drops `--after` chains; respects the breaker unless `--override-breaker`. API: `POST /v1/jobs/retry`.
+- **Digest**: `valid X of Y; Z never ran; W ran but invalid`; hints for cascade / breaker / bulk retry; quieter `dependency_blocked` rollup.
+- **Triage**: `schema_mapper`, `stack_cascade`; clearer `memory_watchdog` hint.
+
 ## 0.11.0
 
 Failures-driven reliability cut

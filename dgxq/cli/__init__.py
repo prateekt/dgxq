@@ -224,6 +224,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="bench only: fail at once if the box is not quiet, instead of waiting for it")
         p.add_argument("--no-crash-loop-guard", action="store_true", dest="no_crash_loop_guard",
                        help="do not auto-fail the job if a container it starts enters a crash-restart loop")
+        p.add_argument("--override-breaker", action="store_true", dest="override_breaker",
+                       help="submit even if this label's circuit breaker tripped (same owner+label+triage "
+                            "failed 3× in 2h); fix the root cause first when you can")
         p.add_argument("command", nargs=argparse.REMAINDER, help="-- command and arguments")
         return p
 
@@ -360,7 +363,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_login)
 
     p = sub.add_parser("retry", help="resubmit an earlier job (clones flags + non-secret env; supports overrides)")
-    p.add_argument("id", type=int, help="the job to repeat")
+    p.add_argument("id", type=int, nargs="?", default=None, help="the job to repeat")
+    p.add_argument("--mine", action="store_true", help="with --failed: retry my recent failed jobs (latest per label)")
+    p.add_argument("--failed", action="store_true", help="with --mine: select failed jobs in the window")
+    p.add_argument("--match", help="with --mine --failed: only labels/commands containing this text")
+    p.add_argument("--since", type=parse_duration, default=None,
+                   help="with --mine --failed: look back this far (default 12h)")
     p.add_argument("-e", "--env", action="append", default=[], metavar="KEY=VALUE",
                    help="add/override env vars (required for secret-named vars the original job had)")
     p.add_argument("--unset-env", action="append", default=[], dest="unset_env", metavar="NAME",
@@ -386,6 +394,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="abort bench early if contamination hits mid-run")
     p.add_argument("--no-crash-loop-guard", action="store_true", default=False,
                    help="disable the crash-loop guard on this retry")
+    p.add_argument("--override-breaker", action="store_true", dest="override_breaker",
+                   help="retry even if the label circuit breaker is tripped")
     p.add_argument("--no-check", action="store_true", help="skip preflight checks")
     p.add_argument("--dry-run", action="store_true", help="run preflight on the retry spec without queuing")
     p.add_argument("--json", action="store_true", help="print the new job record as JSON")

@@ -24,9 +24,15 @@ TAIL_RULES = [
                              r"(?:bash|sh|zsh): (?:line \d+: )?([^\s:]+): (?:command not found|No such file or directory)"),
      "file or command not found: {0}",
      ""),  # the hint depends on the path; classify() fills it in
-    ("permission", re.compile(r"PermissionError: \[Errno 13\][^\n]*?'?([^'\n]*)'?$|Permission denied", re.M),
+    ("permission", re.compile(
+        r"PermissionError: \[Errno (?:1|13)\]|Operation not permitted|Permission denied", re.M),
      "permission denied",
      "the file is not readable or executable by the user the queue runs as"),
+    ("schema_mapper", re.compile(
+        r"sqlalchemy\.exc\.(?:InvalidRequestError|NoReferencedTableError)|"
+        r"One or more mappers failed to initialize|Foreign key associated with column", re.I),
+     "database schema / SQLAlchemy mapper init failed",
+     "migrate or restore the DB before ingest; do not keep resubmitting the same label"),
     ("port_in_use", re.compile(r"Address already in use|\[Errno 98\]"),
      "a port is already in use",
      "another process on the Spark holds it; `dgxq models` and `docker ps` show what is running"),
@@ -77,7 +83,16 @@ REASON_RULES = [
      "slim the requirements, raise DGXQ_SETUP_TIMEOUT_S on the daemon, or use a prebuilt environment"),
     ("memory_watchdog", re.compile(r"^memory watchdog:", re.I),
      "the job was stopped because available RAM dipped below the run floor",
-     "free resident models (`dgxq models`), lower concurrency, or wait for a quieter box; load dips can trip the floor"),
+     "free resident models (`dgxq models`) or wait for a quieter box; stack RSS and brief dips are normal—"
+     "grace is DGXQ_RUN_MEM_FLOOR_GRACE_S (default 120s) and hold DGXQ_RUN_MEM_FLOOR_HOLD_S (15s, ≥30s with a stack)"),
+    ("schema_mapper", re.compile(
+        r"sqlalchemy\.exc\.(?:InvalidRequestError|NoReferencedTableError)|"
+        r"One or more mappers failed to initialize|Foreign key associated with column", re.I),
+     "database schema / SQLAlchemy mapper init failed",
+     "migrate or restore the DB before ingest; do not keep resubmitting the same label"),
+    ("stack_cascade", re.compile(r"^stack_cascade:", re.I),
+     "cancelled because the compose stack failed on another job",
+     "fix the stack (`dgxq stacks recreate PROJECT --file COMPOSE`) then retry; use --after-any for soft fleets"),
     ("workspace", re.compile(r"^workspace: "), "the checkout could not be made",
      "see the reason for which ref, repository or requirements failed"),
     ("stack", re.compile(r"^stack: "), "the compose stack could not be brought up",

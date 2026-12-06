@@ -130,7 +130,8 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq why-busy [--json]` | names who holds the GPU: the process, the container (with its compose project) or directory it runs in, its parent, and how long it has run. Exit 0 none, 21 foreign use, 23 unreadable. Read it when a bench says `box not quiet`. It never signals anything |
 | `dgxq watch [--interval 5] [--once]` | a live status view for a terminal (`--once` prints one frame). Exits on Ctrl-C |
 | `dgxq login [--status] [--stdin] [--remove]` | store this machine's queue token in the macOS Keychain. The token is never printed. `--stdin` reads it from a pipe. `--status` says whether one is stored |
-| `dgxq retry <id> [-e KEY=VALUE]... [--unset-env NAME] [-l LABEL] [--timeout D] [--after ID] [--after-any ID] [--needs-stack FILE] [--bench-cool-below C] [--dry-run] [--json] [--wait]` | resubmit an earlier job. Daemons with `retry-v2` clone every submitted flag and non-secret env vars server-side; secret-named vars (`TOKEN`/`SECRET`/`KEY`/...) still need `-e` or `--unset-env`. The new job records `retry_of` |
+| `dgxq retry <id> [-e KEY=VALUE]... [--unset-env NAME] [-l LABEL] [--timeout D] [--after ID] [--after-any ID] [--needs-stack FILE] [--bench-cool-below C] [--override-breaker] [--dry-run] [--json] [--wait]` | resubmit an earlier job. Daemons with `retry-v2` clone every submitted flag and non-secret env vars server-side; secret-named vars (`TOKEN`/`SECRET`/`KEY`/...) still need `-e` or `--unset-env`. The new job records `retry_of` |
+| `dgxq retry --mine --failed [--match TEXT] [--since 12h] [--override-breaker] [--dry-run] [--json]` | after fixing the root cause: retry the **latest failed job per label** in the window (drops hard `--after` chains). Cap `bulk-retry`. Do **not** bulk-retry while the same triage streak is still broken unless `--override-breaker` |
 | `dgxq hold --for DURATION --reason TEXT` / `dgxq hold --release` | person takes the box (admin). Do not use unless the user asked |
 | `dgxq pause` / `dgxq resume` / `dgxq drain --wait` / `dgxq stop-all` / `dgxq ack-boot` | operator queue controls. Do not use unless the user asked |
 | `dgxq owner add\|list\|revoke` | admin owner tokens. Do not use unless operating the daemon |
@@ -162,8 +163,9 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `--require-manifest MANIFEST` | refuse the job unless every relative file the JSON manifest names exists under `--manifest-root` (default: the job directory). A bom-eval manifest uses `sets[].files[].path`; a set with `source=fixture` is skipped. A missing file is a 422 before the job queues |
 | `--manifest-root DIR` | with `--require-manifest`: the directory those relative paths are read from |
 | `--expect-count N` | bench only: `result.json` in `$DGXQ_JOB_DIR` must report N items, or the bench is invalid |
-| `--after ID[,ID]` | start only after these jobs finish successfully. It is cancelled if one fails |
+| `--after ID[,ID]` | start only after these jobs finish successfully. It is cancelled if one fails. **Overnight fleets: prefer `--after-any`** unless a hard gate is intentional — one root failure otherwise cancels the whole chain |
 | `--after-any ID` | start after these jobs reach any terminal state (done/failed/cancelled); not cascade-cancelled on failure |
+| `--override-breaker` | submit/retry even if this owner+label hit the circuit breaker (3 same-triage failures in 2h). Fix the cause first when you can |
 | `--idem KEY` | a retried submit returns the same job instead of a duplicate |
 | `--lease S`, `--max-wait S` | cancel if nobody heartbeats for S seconds, or if still queued after S seconds |
 | `--notify` | send the webhook when this job ends, whatever the outcome (the daemon needs `DGXQ_WEBHOOK_URL`). It is on by default for every bench and for any job with a timeout over 10 minutes. `--no-notify` turns it off |
@@ -304,23 +306,22 @@ dgxq session end <id>                        # release it; then read dgxq report
 
 ## Overnight batch recipe
 
+Most overnight “invalid benches” are **failed jobs** (app/schema/`/tmp`/certs) or cascade cancels — not power sampling lying. Do not keep resubmitting the same broken label: the **label breaker** refuses after 3 same-triage failures in 2h. A broken compose stack cancels other queued jobs for that project (`stack_cascade`).
+
 ```bash
-# submit a chain (soft order: later jobs start after earlier ones finish any way)
+# soft order only: --after-any so one failure does not cancel the fleet
 id1=$(dgxq submit --bench -l night-a --preset privacy --cwd ~/plato --after-any ... -- python3 ...)
 id2=$(dgxq submit --bench -l night-b --preset privacy --cwd ~/plato --after-any $id1 -- python3 ...)
 dgxq wait $id1 $id2 --slice 600          # poll in slices; exit 75 means still running
-dgxq digest --since 12h --mine           # triage kind rollup + failures (morning scan)
-dgxq logs $id1 --tail 80                 # last lines without streaming the whole log
+dgxq digest --since 12h --mine           # never-ran vs ran-invalid; triage rollup; hints
+# Fix the root cause (schema, paths, certs, stack) BEFORE retrying.
+dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml   # if stack_failed / stack_cascade
+dgxq retry --mine --failed --match night --dry-run   # see what would queue
+dgxq retry --mine --failed --match night             # latest failed per label; needs override-breaker if tripped
 dgxq artifacts $id1 --pull ./night-a     # pull or return what you need NOW
-dgxq artifacts $id2 --pull ./night-b
-dgxq forget $id1 $id2                    # free Spark disk; slim metrics stay for show/report
-# or for a large backlog after analysis:
 dgxq forget --mine --older-than 6h --match night
-dgxq disk                                # staging/venvs pressure after fleets
+dgxq disk
 dgxq cancel --mine --queued --match night  # abort the rest of your backlog
-# when doctor / triage says NVML or partial stack:
-dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml
-# or on the next submit: ... --preset privacy --stack-recreate ...
 # deploy when the box is free (drains; waits for running=0 AND queued=0):
 # deploy/push.sh --activate --when-idle
 ```

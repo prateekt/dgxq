@@ -123,3 +123,23 @@ def in_container(pid: int) -> bool:
     except OSError:
         return False
     return bool(CONTAINER_CGROUP_RE.search(text))
+
+
+def run_mem_floor_mb() -> float:
+    return max(0.0, env_float("DGXQ_RUN_MEM_FLOOR_MB", 0))
+
+
+def run_mem_floor_hold_s(job: dict | None = None) -> float:
+    """Seconds available RAM must stay below the floor before the watchdog kills.
+
+    Stack jobs hold at least 30s: brief dips during rerank/HTTP under a privacy stack are normal.
+    """
+    hold = max(0.0, env_float("DGXQ_RUN_MEM_FLOOR_HOLD_S", 15.0))
+    if job and job.get("stack"):
+        hold = max(hold, 30.0)
+    return hold
+
+
+def run_mem_floor_grace_s() -> float:
+    """After run start, dips below the floor only warn; no kill until grace expires."""
+    return max(0.0, env_float("DGXQ_RUN_MEM_FLOOR_GRACE_S", 120.0))

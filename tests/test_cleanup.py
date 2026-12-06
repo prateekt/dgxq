@@ -233,7 +233,11 @@ class AdmissionTest(OllamaBase):
         self.assertIn("memory admission", job["reason"])
 
     def test_memory_watchdog_kills_job_when_memory_drops(self):
-        self.box.set_env({"DGXQ_RUN_MEM_FLOOR_MB": "4000"})
+        self.box.set_env({
+            "DGXQ_RUN_MEM_FLOOR_MB": "4000",
+            "DGXQ_RUN_MEM_FLOOR_GRACE_S": "0",
+            "DGXQ_RUN_MEM_FLOOR_HOLD_S": "0.2",
+        })
         self.start()
         job_id = self.submit(["sleep", "30"])
         wait_for(lambda: self.store.get(job_id)["state"] == "running")

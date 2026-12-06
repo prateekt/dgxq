@@ -88,6 +88,8 @@ def _needs(args, kind: str) -> dict:
         needs["manifest"] = "--require-manifest"
     if getattr(args, "no_crash_loop_guard", False):
         needs["crash-loop-guard"] = "--no-crash-loop-guard"
+    if getattr(args, "override_breaker", False):
+        needs["label-breaker"] = "--override-breaker"
     return needs
 
 
@@ -318,6 +320,7 @@ def cmd_submit(args, wait: bool = False) -> int:
         "bench_fail_fast": bool(args.bench_fail_fast),
         "bench_cool_below_c": getattr(args, "bench_cool_below", None),
         "crash_loop_guard": not getattr(args, "no_crash_loop_guard", False),
+        "override_breaker": bool(getattr(args, "override_breaker", False)),
     }
     if files:
         body["files"] = [{"name": f["name"], "data": base64.b64encode(f["data"]).decode("ascii"),
@@ -747,11 +750,53 @@ def _parse_env_pairs(items: list[str] | None) -> dict[str, str]:
 
 def cmd_retry(args) -> int:
     """Resubmit an earlier job. Daemons with `retry-v2` clone every submitted flag and non-secret env var
-    server-side (still requiring -e or --unset-env for secret-named vars) and accept per-retry overrides."""
+    server-side (still requiring -e or --unset-env for secret-named vars) and accept per-retry overrides.
+
+    With `--mine --failed`, retries the latest failed job per label in the window (capability `bulk-retry`).
+    """
     daemon = api("GET", "/v1/status")["daemon"]
     caps = set(daemon.get("capabilities") or [])
     if "retry" not in caps:
         require_capabilities({"retry": "dgxq retry"})
+
+    mine = bool(getattr(args, "mine", False))
+    failed = bool(getattr(args, "failed", False))
+    if mine or failed:
+        if not mine or not failed:
+            die("--mine and --failed go together (retry my recent failures)", EX_USAGE)
+        if args.id is not None:
+            die("give a job id, or --mine --failed (not both)", EX_USAGE)
+        require_capabilities({"bulk-retry": "dgxq retry --mine --failed"})
+        body: dict = {
+            "mine": True,
+            "failed": True,
+            "dry_run": bool(getattr(args, "dry_run", False)),
+            "override_breaker": bool(getattr(args, "override_breaker", False)),
+            "since_s": float(getattr(args, "since", None) or 12 * 3600.0),
+        }
+        if getattr(args, "match", None):
+            body["match"] = args.match
+        result = api("POST", "/v1/jobs/retry", body)
+        rows = result.get("retried") or []
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            if not rows:
+                print("no matching failed jobs")
+            for row in rows:
+                label = f" {row['label']}" if row.get("label") else ""
+                if row.get("error"):
+                    print(f"#{row['id']}{label}: error: {row['error']}")
+                elif row.get("action") == "would_retry":
+                    print(f"#{row['id']}{label}: would retry")
+                else:
+                    print(f"#{row['id']}{label}: retried as #{row.get('new_id')}")
+            if body.get("dry_run"):
+                print(f"dry-run: {result.get('count', 0)} job(s)")
+        return 0 if all(not r.get("error") for r in rows) else 1
+
+    if args.id is None:
+        die("give a job id, or --mine --failed", EX_USAGE)
 
     given = _parse_env_pairs(args.env)
     unset_env = list(getattr(args, "unset_env", None) or [])
@@ -800,6 +845,8 @@ def cmd_retry(args) -> int:
             overrides["bench_fail_fast"] = True
         if getattr(args, "no_crash_loop_guard", False):
             overrides["crash_loop_guard"] = False
+        if getattr(args, "override_breaker", False):
+            overrides["override_breaker"] = True
         if getattr(args, "no_check", False):
             overrides["check"] = False
         if getattr(args, "dry_run", False):

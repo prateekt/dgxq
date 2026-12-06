@@ -94,8 +94,8 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
     jobs = [j for j in store.ended_since(since_ts) if owner is None or j["owner"] == owner]
     by_state = {s: 0 for s in TERMINAL}
     by_owner: dict = {}
-    failures, invalid_benches = [], []
-    benches = {"total": 0, "valid": 0}
+    failures, never_ran_benches, ran_invalid_benches = [], [], []
+    benches = {"total": 0, "valid": 0, "never_ran": 0, "ran_invalid": 0}
     energy_wh, energy_jobs, run_total, max_wait = 0.0, 0, 0.0, 0.0
     for job in jobs:
         state = job["state"]
@@ -122,8 +122,17 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
             if bench.get("valid"):
                 benches["valid"] += 1
             else:
-                invalid_benches.append({"id": job["id"], "label": job.get("label"),
-                                        "reasons": [str(r)[:160] for r in (bench.get("invalid_reasons") or [])][:3]})
+                reasons = [str(r)[:160] for r in (bench.get("invalid_reasons") or [])][:3]
+                item = {"id": job["id"], "label": job.get("label"), "reasons": reasons, "state": state}
+                # Never-ran: failed/lost/cancelled before a measured run, or no power samples at all.
+                samples = ((bench.get("run") or {}).get("samples") if isinstance(bench.get("run"), dict) else None)
+                no_samples = not samples or "no run samples" in (bench.get("invalid_reasons") or [])
+                if state != "done" or no_samples:
+                    benches["never_ran"] += 1
+                    never_ran_benches.append(item)
+                else:
+                    benches["ran_invalid"] += 1
+                    ran_invalid_benches.append(item)
         power = metrics.get("power") or {}
         if power.get("avg_power_w") is not None and run_s:
             energy_wh += power["avg_power_w"] * run_s / 3600
@@ -153,9 +162,19 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
         kind = row.get("triage_kind") or "unknown"
         triage_kinds[kind] = triage_kinds.get(kind, 0) + 1
     # Also roll up setup-ish event kinds that often explain overnight cascades.
-    for kind in ("stack_failed", "workspace_failed", "dependency_blocked"):
+    for kind in ("stack_failed", "workspace_failed", "dependency_blocked", "stack_cascade", "label_breaker"):
         if kind in attention:
             triage_kinds[f"event:{kind}"] = attention[kind]["count"]
+
+    # Quieter cascade noise: one hint instead of treating each dependency_blocked as a separate story.
+    hints = []
+    dep = attention.get("dependency_blocked")
+    if dep and dep["count"] >= 3:
+        hints.append(f"{dep['count']} dependency_blocked cancels — prefer --after-any for soft overnight fleets")
+    if by_state.get("failed", 0) >= 3:
+        hints.append("fix the root cause, then `dgxq retry --mine --failed --match LABEL` (not blind resubmit)")
+    if attention.get("label_breaker"):
+        hints.append("label breaker tripped — fix the cause or pass --override-breaker once")
 
     attention_rows = sorted(attention.values(), key=lambda r: (r["severity"] != "alert", -r["last_ts"]))
     return {
@@ -164,9 +183,15 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
         "by_owner": by_owner,
         "failures": failures[-20:],
         "triage_kinds": dict(sorted(triage_kinds.items(), key=lambda kv: (-kv[1], kv[0]))),
-        "benches": {**benches, "invalid": invalid_benches[-10:]},
+        "benches": {
+            **benches,
+            "invalid": (ran_invalid_benches + never_ran_benches)[-10:],
+            "never_ran_list": never_ran_benches[-10:],
+            "ran_invalid_list": ran_invalid_benches[-10:],
+        },
         "energy": {"measured_wh": round(energy_wh, 2), "jobs": energy_jobs},
         "attention": attention_rows,
+        "hints": hints,
         "activity": activity,
         "holds": holds[-10:],
         "now": {"running": [j["id"] for j in store.running()], "queued": len(store.queued()), "hold": store.hold(now)},

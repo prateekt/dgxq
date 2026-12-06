@@ -550,8 +550,11 @@ class Store:
         except Exception:
             pass
 
-    def request_cancel(self, job_id, owner=None, force=False):
-        """Return the resulting state. Raises PermissionError when another owner's job is cancelled without force."""
+    def request_cancel(self, job_id, owner=None, force=False, reason: str | None = None):
+        """Return the resulting state. Raises PermissionError when another owner's job is cancelled without force.
+
+        When `reason` is given for a queued cancel, it becomes the job's reason text.
+        """
         cancelled_now = False
         with self._lock:
             row = self._db.execute("SELECT state, owner FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -560,9 +563,15 @@ class Store:
             if owner is not None and not force and row["owner"] != owner:
                 raise PermissionError(f"job {job_id} belongs to {row['owner'] or 'admin'}; use --force to cancel it")
             if row["state"] == "queued":
-                cur = self._db.execute(
-                    "UPDATE jobs SET state='cancelled', reason=COALESCE(reason,'cancelled while queued'),"
-                    " ended_at=? WHERE id=? AND state='queued'", (self.clock(), job_id))
+                why = reason if reason else None
+                if why:
+                    cur = self._db.execute(
+                        "UPDATE jobs SET state='cancelled', reason=?, ended_at=? WHERE id=? AND state='queued'",
+                        (why, self.clock(), job_id))
+                else:
+                    cur = self._db.execute(
+                        "UPDATE jobs SET state='cancelled', reason=COALESCE(reason,'cancelled while queued'),"
+                        " ended_at=? WHERE id=? AND state='queued'", (self.clock(), job_id))
                 if cur.rowcount == 1:
                     cancelled_now = True
                 else:
@@ -572,7 +581,10 @@ class Store:
                         return "cancelling"
                     return row["state"] if row else None
             elif row["state"] == "running":
-                self._db.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
+                if reason:
+                    self._db.execute("UPDATE jobs SET cancel_requested=1, reason=? WHERE id=?", (reason, job_id))
+                else:
+                    self._db.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
                 return "cancelling"
             else:
                 return row["state"]

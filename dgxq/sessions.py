@@ -241,9 +241,12 @@ def _run_step(worker, job: dict, step: dict, job_dir: Path, env: dict, default_c
     step_deadline = min(ttl_deadline, t0 + float(step_limit))
     stall_s = job.get("stall_timeout")
     max_log = _env_float("DGXQ_LOG_MAX_MB", 512) * 1024 * 1024
-    run_floor = _env_float("DGXQ_RUN_MEM_FLOOR_MB", 0)
-    run_floor_hold_s = max(0.0, _env_float("DGXQ_RUN_MEM_FLOOR_HOLD_S", 3.0))
+    from . import common as _common
+    run_floor = _common.run_mem_floor_mb()
+    run_floor_hold_s = _common.run_mem_floor_hold_s(job)
+    run_floor_grace_s = _common.run_mem_floor_grace_s()
     low_mem_since: float | None = None
+    mem_pressure_warned = False
     log_seen = None
     log_changed = t0
     stall_hold = t0
@@ -304,7 +307,17 @@ def _run_step(worker, job: dict, step: dict, job_dir: Path, env: dict, default_c
             if run_floor > 0:
                 avail = sysinfo.mem_available_mb()
                 if avail is not None and avail < run_floor:
-                    if low_mem_since is None:
+                    in_grace = (now_m - t0) < run_floor_grace_s
+                    if in_grace:
+                        low_mem_since = None
+                        if not mem_pressure_warned:
+                            mem_pressure_warned = True
+                            worker.store.add_event(
+                                "warn", "memory_pressure",
+                                f"session #{job_id} step {seq}: {avail:.0f} MB available below floor "
+                                f"{run_floor:.0f} MB during startup grace",
+                                {"job": job_id, "step": step_id, "available_mb": avail, "floor_mb": run_floor})
+                    elif low_mem_since is None:
                         low_mem_since = now_m
                     elif now_m - low_mem_since >= run_floor_hold_s:
                         worker.thermal.release(job_id)

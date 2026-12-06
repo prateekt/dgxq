@@ -619,7 +619,12 @@ class CoverageDeepDiveTest(QueueBase):
         self.assertEqual(done_step["state"], "failed")
         self.assertIn("log size cap", done_step["reason"])
         # Memory watchdog trips when available RAM drops below DGXQ_RUN_MEM_FLOOR_MB
-        self.box.set_env({"DGXQ_LOG_MAX_MB": "64", "DGXQ_RUN_MEM_FLOOR_MB": "999999"})
+        self.box.set_env({
+            "DGXQ_LOG_MAX_MB": "64",
+            "DGXQ_RUN_MEM_FLOOR_MB": "999999",
+            "DGXQ_RUN_MEM_FLOOR_GRACE_S": "0",
+            "DGXQ_RUN_MEM_FLOOR_HOLD_S": "0.2",
+        })
         step2, _, st2 = self.store.add_session_step_if_open(sess_id, ["sleep", "10"], admin=True)
         self.assertEqual(st2, 201)
         self.worker.session_wake.set()

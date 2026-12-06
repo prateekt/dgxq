@@ -15,10 +15,11 @@ from test_ergonomics import HttpQueue
 
 
 class VersionTest(unittest.TestCase):
-    def test_version_011(self):
-        self.assertEqual(__version__, "0.11.0")
+    def test_v11_capabilities_remain(self):
+        # Version moves forward; 0.11 features must stay advertised.
         for name in ("forget", "disk"):
             self.assertIn(name, CAPABILITIES)
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:2]), (0, 11))
 
 
 class ForgetStagingTest(QueueBase):
