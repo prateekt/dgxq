@@ -201,7 +201,9 @@ PY
   fi
   "$dgxq_bin" free >/dev/null 2>&1 </dev/null
   rc=$?
-  case "$rc" in 0|20|21|22|23|24) return 0 ;; *) return 1 ;; esac
+  # 25 = draining/paused (admit blocked). Activate often runs while still draining and resumes after
+  # health is confirmed — treat 25 as a live daemon, not a failed start (0.14 sticky-drain fix).
+  case "$rc" in 0|20|21|22|23|24|25) return 0 ;; *) return 1 ;; esac
 }
 expect_sha=""
 if [ -n "${SHA:-}" ] && [ "$SHA" != "unknown" ]; then expect_sha="$SHA"; fi

@@ -378,12 +378,14 @@ class Phase5DeployHardeningTest(DeployBase):
     def test_activate_accepts_reserved_exit_24_as_healthy(self):
         self.live_old_tree()
         repo = self.source_repo("0.5.0")
-        # Override fake client `free` to exit 24 (reserved).
-        client_24 = CLIENT.replace("    exit 0 ;;", "    exit 24 ;;", 1)
-        # Replace only the free branch exit 0:
+        # Override fake client `free` to exit 24 (reserved), including the draining→25 branch.
         client_24 = CLIENT.replace(
-            '[ -e "$repo/OLD_CLIENT" ] && { echo "dgxq: error: invalid choice: \'free\'" >&2; exit 2; }\n    exit 0 ;;',
-            '[ -e "$repo/OLD_CLIENT" ] && { echo "dgxq: error: invalid choice: \'free\'" >&2; exit 2; }\n    exit 24 ;;',
+            '[ -e "$repo/OLD_CLIENT" ] && { echo "dgxq: error: invalid choice: \'free\'" >&2; exit 2; }\n'
+            '    # 0.14: draining/paused returns 25; activate must still treat the daemon as healthy.\n'
+            '    if [ -f "$HOME/control.txt" ] && grep -Eq \'^(draining|paused)$\' "$HOME/control.txt"; then exit 25; fi\n'
+            '    exit 0 ;;',
+            '[ -e "$repo/OLD_CLIENT" ] && { echo "dgxq: error: invalid choice: \'free\'" >&2; exit 2; }\n'
+            '    exit 24 ;;',
         )
         write(repo / "bin/dgxq", client_24, 0o755)
         subprocess.run(["git", "add", "-A"], cwd=repo, check=True)

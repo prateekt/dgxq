@@ -78,6 +78,8 @@ PY
     exit 0 ;;
   free)
     [ -e "$repo/OLD_CLIENT" ] && { echo "dgxq: error: invalid choice: 'free'" >&2; exit 2; }
+    # 0.14: draining/paused returns 25; activate must still treat the daemon as healthy.
+    if [ -f "$HOME/control.txt" ] && grep -Eq '^(draining|paused)$' "$HOME/control.txt"; then exit 25; fi
     exit 0 ;;
 esac
 exit 2
