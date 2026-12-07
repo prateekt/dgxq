@@ -102,12 +102,20 @@ if [ -f "$next/MANIFEST.sha256" ]; then
 fi
 
 # 1. Drain (closing the TOCTOU window where a job starts mid-swap) and never restart under a running job.
+# Ownership of resume: if control is already draining (e.g. push.sh --when-idle drained first), we still claim
+# drained_by_us so a healthy activate always resumes. Leaving drained is only for failed rollback verify.
 if "$dgxq_bin" status >/dev/null 2>&1 </dev/null; then
   prev_control="$("$dgxq_bin" status --json 2>/dev/null </dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("control",""))' 2>/dev/null || true)"
-  if [ "$prev_control" = "open" ]; then
-    if "$dgxq_bin" drain >/dev/null 2>&1 </dev/null; then
+  if [ "$prev_control" = "open" ] || [ "$prev_control" = "draining" ] || [ "${DGXQ_DEPLOY_DRAINED:-0}" = "1" ]; then
+    if [ "$prev_control" = "open" ]; then
+      if "$dgxq_bin" drain >/dev/null 2>&1 </dev/null; then
+        drained_by_us=1
+        say "drained queue for swap"
+      fi
+    else
+      # Already draining (when-idle) or deploy told us it drained: own the resume on success.
       drained_by_us=1
-      say "drained queue for swap"
+      say "queue already draining; will resume after a healthy swap"
     fi
   fi
   n="$(running_jobs)"

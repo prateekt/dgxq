@@ -775,11 +775,14 @@ class Handler(BaseHTTPRequestHandler):
                     "light": [j for j in running_redacted if j["kind"] == "light"],
                     "bench": next((j for j in running_redacted if j["kind"] == "bench"), None),
                 }
+                from . import breaker as _breaker
                 return self.send_json(200, {
                     "running": next(iter(running_redacted), None),
                     "running_all": running_redacted,
                     "lanes": lanes,
                     "control": store.control_state(),
+                    "control_meta": store.control_meta(),
+                    "stack_broken": _breaker.list_stack_broken(store),
                     "hold": store.hold(),
                     "reservations": reservations.listing(store),
                     "queued": [_redact_job(j) for j in self._queued_with_eta(running)],
@@ -800,7 +803,7 @@ class Handler(BaseHTTPRequestHandler):
                 refusal = preflight.bench_gate(clean)  # always, not only with --check: a bench must name its code
                 if refusal:
                     return self.send_json(422, {"error": "bench refused: " + refusal, "problems": [refusal]})
-                notes = preflight.advise(clean)
+                notes = preflight.advise(clean, control=store.control_state())
                 if body.get("check") or body.get("dry_run"):
                     problems = preflight.check(clean, store=store)
                     if body.get("dry_run"):
@@ -829,16 +832,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(201, {"name": body.get("name"), "token": token,
                                                 "note": "shown once; store it where the owner keeps its secrets"})
             if method == "POST" and path == "/v1/control":
-                _, admin = self.who()
+                name, admin = self.who()
                 if not admin:
                     return self.send_json(403, {"error": "queue control needs the admin token"})
-                action = self.read_json().get("action")
+                body = self.read_json()
+                action = body.get("action")
                 target = {"pause": "paused", "drain": "draining", "resume": "open"}.get(action)
                 if target is None:
                     raise ValueError("action must be pause, drain or resume")
-                result = store.set_control(target)
+                result = store.set_control(
+                    target,
+                    actor=name or "admin",
+                    source=str(body.get("source") or "api"),
+                    reason=(str(body["reason"]) if body.get("reason") else None),
+                )
                 self.ctx.worker.wake.set()
-                return self.send_json(200, {"control": result})
+                return self.send_json(200, {"control": result, "meta": store.control_meta()})
             if method == "GET" and path == "/v1/why-busy":
                 from . import whybusy
                 return self.send_json(200, whybusy.report(store))
@@ -968,9 +977,22 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 except stacks.StackError as exc:
                     return self.send_json(409, {"error": str(exc)})
+                from . import breaker as _breaker
+                _breaker.clear_stack_broken(store, project)
                 store.add_event("info", "stack_down", f"stack {project}: {result.get('action')}",
                                 {"project": project, **{k: result[k] for k in result if k != "project"}})
                 return self.send_json(200, result)
+            if method == "POST" and path == "/v1/stacks/unblock":
+                body = self.read_json()
+                project = str(body.get("project") or "")
+                if not stacks.PROJECT_OK.match(project):
+                    raise ValueError("project must be a compose project name")
+                from . import breaker as _breaker
+                was = _breaker.stack_broken_by(store, project)
+                _breaker.clear_stack_broken(store, project)
+                store.add_event("info", "stack_unblock", f"stack {project} cascade cleared",
+                                {"project": project, "was_job": was})
+                return self.send_json(200, {"project": project, "action": "unblocked", "was_job": was})
             if method == "POST" and path == "/v1/stacks/build":
                 # Build/pull images without claiming the GPU lane (callers should use light jobs / operators).
                 body = self.read_json()
@@ -987,6 +1009,8 @@ class Handler(BaseHTTPRequestHandler):
                     info = stacks.build(project, file, env_file=body.get("env_file"), timeout=timeout)
                 except stacks.StackError as exc:
                     return self.send_json(422, {"error": f"stack build failed: {exc}"})
+                from . import breaker as _breaker
+                _breaker.clear_stack_broken(store, project)
                 store.add_event("info", "stack_build", f"stack {project} built",
                                 {"project": project, "build_s": info.get("build_s")})
                 return self.send_json(200, info)
@@ -1504,7 +1528,7 @@ class Handler(BaseHTTPRequestHandler):
         refusal = preflight.bench_gate(clean)
         if refusal:
             return self.send_json(422, {"error": "bench refused: " + refusal, "problems": [refusal]})
-        notes = preflight.advise(clean)
+        notes = preflight.advise(clean, control=store.control_state())
         do_check = True if "check" not in ov else bool(ov.get("check"))
         dry_run = bool(ov.get("dry_run"))
         if do_check or dry_run:

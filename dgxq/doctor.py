@@ -154,7 +154,42 @@ def report(store, home, worker=None, janitor=None) -> dict:
                                  temp_c=th["temp_c"], gpu_c=th["gpu_c"], acpi_c=th["acpi_c"],
                                  mode=mode, hot_sources=th["hot_sources"]))
     control = store.control_state()
-    checks.append(_check("control", control == "open", f"queue {control}"))
+    meta = store.control_meta() if hasattr(store, "control_meta") else {}
+    stuck_s = float(os.environ.get("DGXQ_DRAIN_STUCK_S", "600") or 600)
+    control_ok = control == "open"
+    control_detail = f"queue {control}"
+    if control == "draining" and not store.running():
+        age = None
+        try:
+            age = time.time() - float(meta.get("ts") or 0)
+        except (TypeError, ValueError):
+            age = None
+        # Deploy lockdir means activate is in progress — not stuck.
+        home_path = Path(home) if home else Path.home()
+        state_dir = Path(os.environ.get("DGXQ_STATE_DIR") or (home_path / ".local" / "state" / "dgxq"))
+        lock_busy = (state_dir / "deploy.lock.d").exists()
+        if age is not None and age >= stuck_s and not lock_busy:
+            control_ok = False
+            control_detail = (f"queue draining with nothing running for {age:.0f}s "
+                              f"(stuck; run `dgxq resume` or finish deploy)")
+            if not any(e.get("kind") == "control_stuck_draining"
+                       for e in (store.events(since=time.time() - 300, limit=20) or [])):
+                store.add_event("warn", "control_stuck_draining", control_detail,
+                                {"age_s": age, "meta": meta})
+        elif control != "open":
+            control_ok = False
+            control_detail = f"queue {control}" + (f" ({meta.get('reason')})" if meta.get("reason") else "")
+    elif control != "open":
+        control_ok = False
+        control_detail = f"queue {control}" + (f" ({meta.get('reason')})" if meta.get("reason") else "")
+    checks.append(_check("control", control_ok, control_detail))
+    from . import breaker as _breaker
+    for broken in _breaker.list_stack_broken(store):
+        checks.append(_check(
+            f"stack_broken:{broken['project']}", False,
+            f"{broken['project']} blocked by #{broken['job_id']} — "
+            f"`dgxq stacks unblock {broken['project']}` then fix/recreate",
+            project=broken["project"], job_id=broken["job_id"]))
     if janitor is not None:
         checks.append(_check("janitor", janitor.last_error is None,
                              janitor.last_error or "last sweep ok"))

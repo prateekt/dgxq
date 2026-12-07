@@ -127,22 +127,71 @@ def stack_broken_key(project: str) -> str:
     return f"stack_broken:{project}"
 
 
+def stack_broken_ttl_s() -> float:
+    return max(60.0, common.env_float("DGXQ_STACK_BROKEN_TTL_S", 3600.0))
+
+
 def mark_stack_broken(store, project: str, job_id: int) -> None:
-    store.kv_set(stack_broken_key(project), str(job_id))
+    import json
+    import time
+    store.kv_set(stack_broken_key(project), json.dumps({"job_id": int(job_id), "ts": time.time()}))
 
 
 def clear_stack_broken(store, project: str) -> None:
     store.kv_del(stack_broken_key(project))
 
 
-def stack_broken_by(store, project: str) -> int | None:
-    raw = store.kv_get(stack_broken_key(project))
+def _parse_broken(raw) -> tuple[int | None, float | None]:
+    """Return (job_id, ts). Accepts legacy bare id strings and JSON {job_id, ts}."""
     if raw is None:
-        return None
+        return None, None
     try:
-        return int(raw)
+        import json
+        data = json.loads(raw)
+        if isinstance(data, dict) and "job_id" in data:
+            return int(data["job_id"]), float(data.get("ts") or 0)
+        if isinstance(data, (int, float)):
+            return int(data), None
     except (TypeError, ValueError):
+        pass
+    try:
+        return int(raw), None
+    except (TypeError, ValueError):
+        return None, None
+
+
+def stack_broken_by(store, project: str, *, now: float | None = None) -> int | None:
+    """Job id that marked the project broken, or None if absent/expired."""
+    import time
+    raw = store.kv_get(stack_broken_key(project))
+    job_id, ts = _parse_broken(raw)
+    if job_id is None:
         return None
+    now = time.time() if now is None else now
+    if ts is not None and now - ts > stack_broken_ttl_s():
+        clear_stack_broken(store, project)
+        return None
+    # Legacy bare ids: treat as fresh enough to keep, but expire after TTL from "now" on first read
+    # by rewriting with ts so they do not stick forever (#1047).
+    if ts is None:
+        mark_stack_broken(store, project, job_id)
+    return job_id
+
+
+def list_stack_broken(store, *, now: float | None = None) -> list[dict]:
+    """Broken compose projects still blocking admits: [{project, job_id, age_s}, ...]."""
+    import time
+    now = time.time() if now is None else now
+    out = []
+    for key, raw in (store.kv_prefix("stack_broken:") or {}).items():
+        project = key.split(":", 1)[-1]
+        job_id = stack_broken_by(store, project, now=now)
+        if job_id is None:
+            continue
+        _, ts = _parse_broken(store.kv_get(stack_broken_key(project)))
+        age = (now - ts) if ts else None
+        out.append({"project": project, "job_id": job_id, "age_s": round(age, 1) if age is not None else None})
+    return sorted(out, key=lambda r: r["project"])
 
 
 def cancel_queued_for_stack(store, project: str, failed_job_id: int) -> list[int]:

@@ -253,6 +253,18 @@ rm -f "{self.home}/queued.txt" "{self.home}/running.txt"
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("running=0 queued=0", out.stdout)
         self.assertIn("0.2.0", self.status_line())
+        # Sticky-drain fix: when-idle leaves control draining before activate; healthy swap must resume.
+        control = (self.home / "control.txt").read_text().strip() if (self.home / "control.txt").exists() else "open"
+        self.assertEqual(control, "open", out.stdout + out.stderr)
+
+    def test_when_idle_resumes_if_control_already_draining(self):
+        """push drains first; activate must claim resume even when prev_control is already draining."""
+        self.live_old_tree()
+        (self.home / "control.txt").write_text("draining\n")
+        out = self.push(self.source_repo("0.2.0"), "--activate", "--when-idle")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual((self.home / "control.txt").read_text().strip(), "open")
+        self.assertIn("0.2.0", self.status_line())
 
     def test_the_old_client_without_a_free_command_is_not_mistaken_for_a_busy_queue(self):
         live = self.live_old_tree()

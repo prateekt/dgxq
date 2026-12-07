@@ -239,6 +239,23 @@ def cmd_status(args) -> int:
     sha = daemon.get("sha")
     sha_tag = f" ({sha})" if sha and sha != "unknown" else ""
     print(f"dgxq {daemon['version']}{sha_tag} on {daemon['host']}, up {duration(time.time() - daemon['started_at'])}")
+    control = data.get("control") or "open"
+    meta = data.get("control_meta") or {}
+    ctrl_extra = []
+    if meta.get("reason"):
+        ctrl_extra.append(str(meta["reason"])[:80])
+    if meta.get("actor") or meta.get("source"):
+        ctrl_extra.append(f"by {meta.get('actor') or meta.get('source')}")
+    if meta.get("ts"):
+        try:
+            ctrl_extra.append(f"{duration(time.time() - float(meta['ts']))} ago")
+        except (TypeError, ValueError):
+            pass
+    print(f"CONTROL  {control}" + (f" ({'; '.join(ctrl_extra)})" if ctrl_extra else ""))
+    for broken in data.get("stack_broken") or []:
+        age = f", {duration(broken['age_s'])} ago" if broken.get("age_s") is not None else ""
+        print(f"BROKEN   stack {broken['project']} blocked by #{broken['job_id']}{age} "
+              f"(dgxq stacks unblock {broken['project']})")
     held = data.get("hold")
     if held:
         print(f"HOLD     {held['reason']} (until {time.strftime('%H:%M', time.localtime(held['until']))}, "
@@ -687,6 +704,9 @@ def cmd_stacks(args) -> int:
         if args.env_file:
             body["env_file"] = args.env_file
         result = api("POST", "/v1/stacks/down", body)
+    elif action == "unblock":
+        require_capabilities({"stack-unblock": "dgxq stacks unblock"})
+        result = api("POST", "/v1/stacks/unblock", {"project": args.project})
     elif action == "build":
         if not args.file:
             die("dgxq stacks build needs --file COMPOSE_PATH on the Spark")

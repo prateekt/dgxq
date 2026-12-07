@@ -15,7 +15,8 @@ from test_stacks import StackBase, stack
 
 class VersionTest(unittest.TestCase):
     def test_version_013(self):
-        self.assertEqual(__version__, "0.13.0")
+        # Capabilities from 0.13 stay advertised; exact version is asserted by the current release test.
+        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:2]), (0, 13))
         for name in ("stack-no-build", "checkpoint", "bulk-retry", "label-breaker"):
             self.assertIn(name, CAPABILITIES)
 

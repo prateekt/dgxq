@@ -1270,6 +1270,9 @@ NOTE_HARD_AFTER = (
     "hard `--after` waits for success and cancels this job if the dependency fails or is cancelled — overnight "
     "fleets then burn hours of queue wait (#1011 waited 5h then cancelled). Prefer `--after-any` for soft order; "
     "use hard `--after` only when a strict success gate is intentional.")
+NOTE_CONTROL_BLOCKED = (
+    "queue control is not open: this job will queue but will not start until an operator runs `dgxq resume` "
+    "(deploy drain / pause). `status --brief` should show DRAINING or PAUSED, not free.")
 
 
 def _job_text(job: dict) -> str:
@@ -1303,11 +1306,13 @@ def _sleep_seconds(text: str) -> float:
     return longest
 
 
-def advise(job: dict) -> list[str]:
+def advise(job: dict, *, control: str | None = None) -> list[str]:
     """Notes for a job that is about to be queued. A session's own steps are not known yet, so it gets none."""
     if job.get("session"):
         return []
     notes = []
+    if control in ("draining", "paused"):
+        notes.append(NOTE_CONTROL_BLOCKED)
     if job.get("after_ids") and (job.get("kind") or "gpu") in ("gpu", "bench"):
         notes.append(NOTE_HARD_AFTER)
     if job.get("kind") == "bench":

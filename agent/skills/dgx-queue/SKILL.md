@@ -102,7 +102,7 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 
 | Command | What it does |
 |---|---|
-| `dgxq status [--json] [--brief]` | the running job, the queue, recent jobs, the daemon version. `--brief` is one line and its exit code is the free/busy code |
+| `dgxq status [--json] [--brief]` | the running job, the queue, recent jobs, the daemon version, **CONTROL** (open/draining/paused), and sticky stack breaks. `--brief` is one line and its exit code is the free/busy code — **never treat brief "free" as admits-ok if it says DRAINING/PAUSED** |
 | `dgxq free [--json]` | is the GPU free? Exit codes below |
 | `dgxq wait-free [--timeout S] [--interval S] [-q]` | block until free (exit 0), or exit 124 on timeout |
 | `dgxq doctor [--json]` | GPU health, foreign GPU users, memory, swap, disk (jobs/work/repos sizes + retention/grace), Ollama residency, queue lanes, pins. Exits 1 when the box is not ready |
@@ -126,6 +126,7 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq stacks [list] [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
 | `dgxq stacks down PROJECT [--force] [--file COMPOSE]` | tear down a compose project and clear dgxq stack state. Refuses while a running job holds it unless `--force` |
 | `dgxq stacks build PROJECT --file COMPOSE [--timeout S]` | build/pull compose images **off the GPU lane** (operators / light work). Use this when acquire says images are missing — never let a cold build hold gpu/bench |
+| `dgxq stacks unblock PROJECT` | clear sticky `stack_cascade` so new jobs for that compose project can start again (after fixing the stack) |
 | `dgxq stacks recreate PROJECT --file COMPOSE [--wait S] [--force]` | `down` then `up -d --wait --no-build` for a broken/partial stack (refresh NVIDIA mounts after NVML failure) |
 | `dgxq pins` / `pin <model>` / `unpin <model>` | list pinned models (`pin`/`unpin` require the admin token) |
 | `dgxq why-busy [--json]` | names who holds the GPU: the process, the container (with its compose project) or directory it runs in, its parent, and how long it has run. Exit 0 none, 21 foreign use, 23 unreadable. Read it when a bench says `box not quiet`. It never signals anything |
@@ -289,7 +290,8 @@ dgxq session end <id>                        # release it; then read dgxq report
 | exit 69 | daemon unreachable. Check tailnet, then `ssh dgx-spark systemctl --user status dgxq`. Tell the user. Do not run directly |
 | exit 77 | token missing or not allowed. See Credentials. Do not print it |
 | exit 75 | rate limited or over quota. Wait and retry, or cancel your own queued jobs |
-| job stays `queued` | `dgxq status` shows why: held, paused or draining, a bench ahead, thermal guard, or a crash-loop quarantine (needs the user: `ack-boot`) |
+| job stays `queued` | `dgxq status` / `--brief`: held, **DRAINING/PAUSED (admit blocked)**, a bench ahead, thermal guard, sticky `BROKEN stack …`, or a crash-loop quarantine (needs the user: `ack-boot`). If doctor says stuck draining, a person must `dgxq resume` |
+| instant `stack_cascade` cancel | sticky break from an older stack failure — `dgxq stacks unblock PROJECT` then recreate/fix; do not blind-resubmit |
 | bench `valid: false` | read the reasons in `dgxq show`. Fix the cause (foreign GPU user, throttle, swap) and rerun. Do not report it |
 | `residue_left` alert | `dgxq events`. Report it to the user with the job id |
 | job `lost` (125) | host reset, or a `--bench` run interrupted by a daemon restart (other jobs are adopted and carry on). Resubmit, or use `--resumable` for long jobs |
@@ -311,12 +313,17 @@ dgxq session end <id>                        # release it; then read dgxq report
 Most overnight “invalid benches” are **failed jobs** (app/schema/`/tmp`/certs) or cascade cancels — not power sampling lying. Do not keep resubmitting the same broken label: the **label breaker** refuses after 3 same-triage failures in 2h. A broken compose stack cancels other queued jobs for that project (`stack_cascade`).
 
 ```bash
-# soft order only: --after-any so one failure does not cancel the fleet
-id1=$(dgxq submit --bench -l night-a --preset privacy --cwd ~/plato --after-any ... -- python3 ...)
-id2=$(dgxq submit --bench -l night-b --preset privacy --cwd ~/plato --after-any $id1 -- python3 ...)
+dgxq status --brief && dgxq doctor --json   # must NOT say DRAINING/PAUSED; doctor control must be open
+# Pre-build images OFF the GPU lane before the fleet:
+dgxq stacks build plato-privacy --file docker-compose.privacy.yaml
+# soft order only: --after-any so one failure does not cancel the fleet; add --max-wait on long queues
+id1=$(dgxq submit --bench -l night-a --preset privacy --cwd ~/plato --after-any ... --max-wait 7200 -- python3 ...)
+id2=$(dgxq submit --bench -l night-b --preset privacy --cwd ~/plato --after-any $id1 --max-wait 7200 -- python3 ...)
+# Inside long BOM loops: dgxq progress / --checkpoint so silent hours are visible
 dgxq wait $id1 $id2 --slice 600          # poll in slices; exit 75 means still running
 dgxq digest --since 12h --mine           # never-ran vs ran-invalid; triage rollup; hints
 # Fix the root cause (schema, paths, certs, stack) BEFORE retrying.
+dgxq stacks unblock plato-privacy        # if sticky stack_cascade still blocks new submits
 dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml   # if stack_failed / stack_cascade
 dgxq retry --mine --failed --match night --dry-run   # see what would queue
 dgxq retry --mine --failed --match night             # latest failed per label; needs override-breaker if tripped
@@ -324,7 +331,7 @@ dgxq artifacts $id1 --pull ./night-a     # pull or return what you need NOW
 dgxq forget --mine --older-than 6h --match night
 dgxq disk
 dgxq cancel --mine --queued --match night  # abort the rest of your backlog
-# deploy when the box is free (drains; waits for running=0 AND queued=0):
+# deploy when the box is free (drains; waits for running=0 AND queued=0; must leave control open):
 # deploy/push.sh --activate --when-idle
 ```
 

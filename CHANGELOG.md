@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.14.0
+
+MVP queue readiness: drain + sticky cascade + visibility
+
+A `--when-idle` deploy left the queue drained for hours after a healthy activate (`status --brief` still said free). Sticky `stack_broken` cancelled new privacy submits long after the original failure. MVP `result.json` shapes and blank setup reasons still wasted triage time.
+
+Fixed
+
+- **Sticky drain**: `activate.sh` claims resume when control is already `draining` (or `DGXQ_DEPLOY_DRAINED=1` from `push.sh --when-idle`). Healthy activate always `resume`s.
+- **`status --brief` / freeness**: draining and paused outrank free (`DRAINING (admit blocked)`); exit 25.
+- **Control attribution**: `set_control` events carry `{actor,source,reason,ts}`; human status prints `CONTROL`.
+- **Empty-drain watchdog**: doctor fails when draining with nothing running past `DGXQ_DRAIN_STUCK_S` (default 600) and emits `control_stuck_draining`.
+- **Sticky stack_cascade**: broken flag stores `{job_id,ts}`, TTL `DGXQ_STACK_BROKEN_TTL_S` (default 3600), cleared on down/build/recreate/acquire; `dgxq stacks unblock PROJECT`; status/doctor list broken projects.
+- **expect-count**: coerce digit strings; skip null; `len(items)` for dicts (#963 residual).
+- **Empty reasons**: `finish` promotes last `reason_tail` line; submit note when control ≠ open.
+
 ## 0.13.0
 
 Stop losing hours on long runs (zero waste from queue design)

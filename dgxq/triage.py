@@ -93,7 +93,8 @@ REASON_RULES = [
      "migrate or restore the DB before ingest; do not keep resubmitting the same label"),
     ("stack_cascade", re.compile(r"^stack_cascade:", re.I),
      "cancelled because the compose stack failed on another job",
-     "fix the stack (`dgxq stacks recreate PROJECT --file COMPOSE`) then retry; use --after-any for soft fleets"),
+     "clear the sticky break with `dgxq stacks unblock PROJECT` (or recreate/build), fix the stack, then retry; "
+     "use --after-any for soft fleets"),
     ("workspace", re.compile(r"^workspace: "), "the checkout could not be made",
      "see the reason for which ref, repository or requirements failed"),
     ("stack_images_missing", re.compile(
@@ -114,9 +115,15 @@ REASON_RULES = [
     ("session_ttl", re.compile(r"session TTL reached", re.I),
      "the session reached its lifetime limit",
      "start a new session with a longer --ttl, or extract artifacts before the limit"),
+    ("missing_package", re.compile(
+        r"(?:ModuleNotFoundError: No module named|ImportError: No module named) '?([\w.\-]+)", re.I),
+     "missing Python package {0}",
+     "the Python that ran the job does not have it. Use --checkout REPO@REF --requirements FILE so a virtualenv "
+     "with your packages is built once and reused"),
     ("timeout", re.compile(r"timed out|timeout", re.I), "it ran past its time limit",
      "raise --timeout, or use `dgxq progress` and `--stall-timeout` so a slow job can be told from a stuck one"),
-    ("stalled", re.compile(r"stall|no output", re.I), "it stopped writing output",
+    # Word-boundary: bare "stall" falsely matches "installed" inside ModuleNotFound lines (#1037 promotion).
+    ("stalled", re.compile(r"\bstalled:|no output for\b", re.I), "it stopped writing output",
      "it hung; the log's last lines show where"),
     ("lost", re.compile(r"lost|daemon restart|reboot", re.I), "the job was lost to a restart",
      "add --resumable to jobs that can safely run again"),
@@ -151,9 +158,13 @@ def classify(job: dict) -> dict | None:
     tail = (job.get("reason_tail") or "")[-3000:]
     fast = job.get("tag") == "setup_failure"
     for kind, pattern, summary, hint in REASON_RULES:
-        if reason and pattern.search(reason):
+        found = pattern.search(reason) if reason else None
+        if found:
             if kind == "workspace" and re.search(r"Authentication failed|Repository not found", reason):
                 hint = _AUTH_HINT
+            groups = [g for g in found.groups() if g]
+            if groups and "{0}" in summary:
+                summary = summary.format(groups[0].strip()[:80])
             return {"kind": kind, "summary": summary, "hint": hint, "fast": fast}
     for kind, pattern, summary, hint in TAIL_RULES:
         found = pattern.search(tail)

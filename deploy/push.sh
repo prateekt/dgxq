@@ -197,17 +197,32 @@ if [ "$ACTIVATE" = 0 ]; then
 fi
 
 # 4. Activate: the script ships with this commit and runs on the Spark (it must not depend on the tree it replaces).
-# Activate drains again and resumes on exit; clear our drain flag so the EXIT trap does not double-resume early.
-drained_for_idle=0
+# Activate claims resume when control is already draining (when-idle). Pass DGXQ_DEPLOY_DRAINED so activate owns
+# resume even if status briefly looks open between polls. Clear our flag only after activate is invoked so the
+# EXIT trap does not double-resume during the swap; if activate fails before claiming, we resume below.
+deploy_drained_flag=0
+if [ "$drained_for_idle" = 1 ]; then
+  deploy_drained_flag=1
+fi
 remote_script="$(ssh "$HOST" 'umask 077 && mkdir -p "$HOME/.local/state/dgxq" && chmod 700 "$HOME/.local/state/dgxq" && mktemp "$HOME/.local/state/dgxq/activate.XXXXXX.sh"')"
 if [ -z "$remote_script" ]; then
   echo "refusing: failed to allocate temporary activate script on $HOST" >&2
+  [ "$drained_for_idle" = 1 ] && resume_remote
   exit 1
 fi
 scp -q "$repo/deploy/activate.sh" "$HOST:$remote_script"
 set +e
-ssh "$HOST" "REMOTE_DIR=\"$REMOTE_DIR\" SHA=\"$sha\" HEALTH_WAIT_S=\"$HEALTH_WAIT_S\" HEALTH_POLL_S=\"$HEALTH_POLL_S\" bash \"$remote_script\""
+ssh "$HOST" "REMOTE_DIR=\"$REMOTE_DIR\" SHA=\"$sha\" HEALTH_WAIT_S=\"$HEALTH_WAIT_S\" HEALTH_POLL_S=\"$HEALTH_POLL_S\" DGXQ_DEPLOY_DRAINED=\"$deploy_drained_flag\" bash \"$remote_script\""
 rc=$?
 set -e
 ssh "$HOST" "rm -f \"$remote_script\"" || true
+# Activate owns resume on success. If it failed without resuming, open the queue again for when-idle deploys.
+if [ "$drained_for_idle" = 1 ]; then
+  drained_for_idle=0
+  if [ "$rc" -ne 0 ]; then
+    # Best-effort: activate may have LEFT DRAINED on purpose after a bad rollback; still try resume when
+    # the daemon answers and control is draining with no running work (sticky-drain incident 2026-12-07).
+    resume_remote || true
+  fi
+fi
 exit "$rc"

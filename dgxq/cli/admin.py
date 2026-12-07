@@ -154,7 +154,10 @@ def cmd_pin(args) -> int:
 
 
 def cmd_control(args) -> int:
-    result = api("POST", "/v1/control", {"action": args.action})
+    body = {"action": args.action, "source": "cli"}
+    if getattr(args, "reason", None):
+        body["reason"] = args.reason
+    result = api("POST", "/v1/control", body)
     state = result["control"]
     print(f"queue {state}" + (" (running jobs finish; nothing new starts)" if state == "draining" else ""))
     if args.action == "drain" and args.wait:

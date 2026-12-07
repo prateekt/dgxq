@@ -1,6 +1,7 @@
 """Is the DGX free? One answer for agents and people: a state, an exit code, a one-line brief, and wait-for-free.
 
 Precedence, first match wins:
+  draining/paused  queue control blocks admits (may look GPU-free).
   held     a person set a hold (dgxq hold). Nothing new starts, whatever the GPU is doing.
   reserved someone booked the GPU for now (dgxq reserve). Only that owner's gpu and bench jobs start.
   busy     a gpu or bench job from the queue is running.
@@ -24,10 +25,12 @@ EXIT_FOREIGN = 21
 EXIT_UNKNOWN = 23
 EXIT_HELD = 22
 EXIT_RESERVED = 24
+EXIT_CONTROL = 25  # paused or draining: GPU may look free but admits are blocked
 EXIT_WAIT_TIMEOUT = 124
 
 EXIT_CODES = {"free": EXIT_FREE, "busy": EXIT_BUSY, "foreign": EXIT_FOREIGN,
-              "unknown": EXIT_UNKNOWN, "held": EXIT_HELD, "reserved": EXIT_RESERVED}
+              "unknown": EXIT_UNKNOWN, "held": EXIT_HELD, "reserved": EXIT_RESERVED,
+              "draining": EXIT_CONTROL, "paused": EXIT_CONTROL}
 
 
 def report(store, now: float | None = None) -> dict:
@@ -37,6 +40,8 @@ def report(store, now: float | None = None) -> dict:
     light_jobs = [j for j in running if (j.get("kind") or "gpu") == "light"]
     queued = store.queued()
     hold = store.hold(now)
+    control = store.control_state()
+    control_meta = store.control_meta() if hasattr(store, "control_meta") else {}
 
     apps, foreign_raw = runtimes.classify_gpu_users(store)
     foreign = [
@@ -47,7 +52,10 @@ def report(store, now: float | None = None) -> dict:
 
     reservation = reservations.active(store, now)
     coming = reservations.upcoming(store, now)
-    if hold is not None:
+    # Control drains/pauses outrank "free" so agents never see free while admits are blocked.
+    if control in ("draining", "paused"):
+        state = "draining" if control == "draining" else "paused"
+    elif hold is not None:
         state = "held"
     elif reservation is not None:
         state = "reserved"
@@ -67,7 +75,9 @@ def report(store, now: float | None = None) -> dict:
     } for j in gpu_jobs]
     result = {
         "state": state,
-        "exit_code": EXIT_CODES[state],
+        "exit_code": EXIT_CODES.get(state, EXIT_UNKNOWN),
+        "control": control,
+        "control_meta": control_meta,
         "hold": hold,
         "reservation": reservation,
         "next_reservation": coming,
@@ -87,7 +97,11 @@ def brief(rep: dict, now: float | None = None) -> str:
     now = time.time() if now is None else now
     parts = []
     state = rep["state"]
-    if state == "free":
+    if state == "draining":
+        parts.append("DRAINING (admit blocked)")
+    elif state == "paused":
+        parts.append("PAUSED (admit blocked)")
+    elif state == "free":
         parts.append("free")
     elif state == "held":
         held = rep["hold"]
@@ -99,7 +113,7 @@ def brief(rep: dict, now: float | None = None) -> str:
                      f" ({_age(booked['end'] - now)} left): {booked['reason']}")
     elif state == "busy":
         job = rep["gpu_jobs"][0]
-        more = f" +{len(rep['gpu_jobs']) - 1} more" if len(rep["gpu_jobs"]) > 1 else ""
+        more = f" +{len(rep['gpu_jobs']) - 1} more" if len(rep['gpu_jobs']) > 1 else ""
         if job.get("session"):
             sess = job["session"]
             steps = sess.get("steps", 0)

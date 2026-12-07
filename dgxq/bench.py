@@ -682,14 +682,18 @@ class BenchRun:
         keys = sorted(str(k) for k in data.keys())
         for name in ("count", "observed_count", "n", "total"):
             value = data.get(name)
-            if isinstance(value, bool):
+            if value is None or isinstance(value, bool):
                 continue
             if isinstance(value, int):
                 return value, keys
             if isinstance(value, float) and value == int(value):
                 return int(value), keys
+            if isinstance(value, str):
+                text = value.strip()
+                if text.isdigit() or (text.startswith("-") and text[1:].isdigit()):
+                    return int(text), keys
         items = data.get("items")
-        if isinstance(items, list):
+        if isinstance(items, (list, dict)):
             return len(items), keys
         return None, keys
 

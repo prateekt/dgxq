@@ -508,10 +508,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_reserve)
 
-    p = sub.add_parser("stacks", help="compose stacks: list, tear down, recreate, or build images")
-    p.add_argument("action", nargs="?", choices=("list", "down", "recreate", "build"), default="list",
-                   help="list (default), down PROJECT, recreate PROJECT, or build PROJECT images")
-    p.add_argument("project", nargs="?", help="compose project name for down/recreate/build")
+    p = sub.add_parser("stacks", help="compose stacks: list, tear down, recreate, build, or unblock cascade")
+    p.add_argument("action", nargs="?", choices=("list", "down", "recreate", "build", "unblock"), default="list",
+                   help="list (default), down/recreate/build/unblock PROJECT")
+    p.add_argument("project", nargs="?", help="compose project name for down/recreate/build/unblock")
     p.add_argument("--file", help="compose file on the Spark (required for recreate/build; optional for down)")
     p.add_argument("--env-file", dest="env_file", help="compose --env-file")
     p.add_argument("--wait", type=float, default=300.0, help="recreate: seconds to wait for healthy (default 300)")
@@ -601,6 +601,7 @@ def build_parser() -> argparse.ArgumentParser:
                          ("drain", "stop starting new jobs, finish what runs (use --wait before a deploy)"),
                          ("resume", "start new jobs again")):
         p = sub.add_parser(action, help=text)
+        p.add_argument("--reason", help="why (recorded on the control event for agents/operators)")
         p.set_defaults(func=cmd_control, action=action)
         if action == "drain":
             p.add_argument("--wait", action="store_true", help="block until nothing is running")

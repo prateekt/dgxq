@@ -7,6 +7,7 @@ adding the new columns, so an existing queue.db keeps its history.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -16,6 +17,23 @@ from . import fairness, progress, triage
 
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
+
+_REASON_TAIL_HINT = re.compile(
+    r"(Error|Exception|Traceback|ImportError|ModuleNotFound|No module named|error:|FATAL|"
+    r"failed|Cannot|unable to|No such|not found|Permission denied)",
+    re.I,
+)
+
+
+def _reason_from_tail(reason_tail: str) -> str | None:
+    """Pick a useful failure line from the log tail for empty-reason jobs (#1037)."""
+    lines = [ln.strip() for ln in str(reason_tail).strip().splitlines() if ln.strip()]
+    if not lines:
+        return None
+    for line in reversed(lines):
+        if _REASON_TAIL_HINT.search(line):
+            return line[:240]
+    return lines[-1][:240]
 SCHEMA_VERSION = 15
 
 JOB_COLUMNS = {
@@ -205,12 +223,33 @@ class Store:
     def control_state(self) -> str:
         return self.kv_get("control", "open")
 
-    def set_control(self, state: str) -> str:
+    def set_control(self, state: str, *, actor: str | None = None, source: str | None = None,
+                    reason: str | None = None) -> str:
         if state not in self.CONTROL_STATES:
             raise ValueError(f"control must be one of {', '.join(self.CONTROL_STATES)}")
+        now = self.clock()
         self.kv_set("control", state)
-        self.add_event("info", "control", f"queue control set to {state}")
+        meta = {"state": state, "ts": now}
+        if actor:
+            meta["actor"] = actor
+        if source:
+            meta["source"] = source
+        if reason:
+            meta["reason"] = reason
+        self.kv_set("control_meta", json.dumps(meta))
+        self.add_event("info", "control", f"queue control set to {state}", meta)
         return state
+
+    def control_meta(self) -> dict:
+        """Last control change attribution, or {}."""
+        raw = self.kv_get("control_meta")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     # -- hold: a person has the box. No new starts until it expires or is released. Queueing still works. --
 
@@ -499,6 +538,10 @@ class Store:
                     self.kv_set("deferred_job_ids", json.dumps(ids))
 
     def finish(self, job_id, state, exit_code, reason=None, reason_tail=None, ended_at=None):
+        # Promote a useful log line into reason when the worker left reason blank (#1037 setup spam).
+        # Prefer a triage-looking error line over a trailing progress/status line (avoids false "stalled").
+        if not (reason or "").strip() and reason_tail and state in ("failed", "lost", "cancelled"):
+            reason = _reason_from_tail(reason_tail)
         marks = ",".join("?" for _ in TERMINAL)
         with self._lock:
             cur = self._db.execute(
