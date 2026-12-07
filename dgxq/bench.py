@@ -667,6 +667,11 @@ class BenchRun:
         return self.report
 
     def _result_count_info(self) -> tuple[object, list[str] | None]:
+        """Read how many items the job finished from result.json.
+
+        Accepts common shapes so a multi-hour success is not marked INVALID over a key alias
+        (e.g. observed_count instead of count — overnight #963).
+        """
         path = self.job_dir / "result.json"
         try:
             data = json.loads(path.read_text())
@@ -674,7 +679,19 @@ class BenchRun:
             return None, None
         if not isinstance(data, dict):
             return None, None
-        return data.get("count"), sorted(str(k) for k in data.keys())
+        keys = sorted(str(k) for k in data.keys())
+        for name in ("count", "observed_count", "n", "total"):
+            value = data.get(name)
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int):
+                return value, keys
+            if isinstance(value, float) and value == int(value):
+                return int(value), keys
+        items = data.get("items")
+        if isinstance(items, list):
+            return len(items), keys
+        return None, keys
 
     def _result_count(self):
         return self._result_count_info()[0]

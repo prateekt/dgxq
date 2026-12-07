@@ -971,6 +971,25 @@ class Handler(BaseHTTPRequestHandler):
                 store.add_event("info", "stack_down", f"stack {project}: {result.get('action')}",
                                 {"project": project, **{k: result[k] for k in result if k != "project"}})
                 return self.send_json(200, result)
+            if method == "POST" and path == "/v1/stacks/build":
+                # Build/pull images without claiming the GPU lane (callers should use light jobs / operators).
+                body = self.read_json()
+                project = str(body.get("project") or "")
+                if not stacks.PROJECT_OK.match(project):
+                    raise ValueError("project must be a compose project name")
+                file = body.get("file")
+                if not isinstance(file, str) or not file:
+                    raise ValueError("build needs file (compose path on the Spark)")
+                timeout = float(body.get("timeout") or 3600.0)
+                if timeout < 60 or timeout > 6 * 3600:
+                    raise ValueError("timeout must be between 60 and 21600 seconds")
+                try:
+                    info = stacks.build(project, file, env_file=body.get("env_file"), timeout=timeout)
+                except stacks.StackError as exc:
+                    return self.send_json(422, {"error": f"stack build failed: {exc}"})
+                store.add_event("info", "stack_build", f"stack {project} built",
+                                {"project": project, "build_s": info.get("build_s")})
+                return self.send_json(200, info)
             if method == "POST" and path == "/v1/stacks/recreate":
                 body = self.read_json()
                 project = str(body.get("project") or "")
@@ -988,10 +1007,11 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 except stacks.StackError as exc:
                     return self.send_json(409, {"error": str(exc)})
-                # Bring it back up as a managed stack (no job holder yet).
+                # Bring it back up as a managed stack (no job holder yet). Default --no-build.
                 wait = float(body.get("wait") or stacks.WAIT_DEFAULT_S)
                 stack_spec = {"file": file, "project": project, "wait": wait,
-                              "recreate": False, "allow_partial": False}
+                              "recreate": False, "allow_partial": False,
+                              "build": bool(body.get("build"))}
                 if body.get("env_file"):
                     stack_spec["env_file"] = body["env_file"]
                 # Use a synthetic job id of 0 so holders exclude nothing meaningful; acquire needs an id.

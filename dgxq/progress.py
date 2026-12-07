@@ -52,6 +52,35 @@ def write(path, percent=None, message=None, done=None, total=None) -> None:
     os.replace(tmp, target)
 
 
+def write_checkpoint(path, updates: dict) -> dict:
+    """Merge updates into checkpoint.json (durable across --resumable requeues). Returns the full record."""
+    target = Path(path)
+    existing: dict = {}
+    try:
+        raw = json.loads(target.read_text())
+        if isinstance(raw, dict):
+            existing = raw
+    except (OSError, ValueError):
+        pass
+    existing.update({str(k): v for k, v in updates.items()})
+    if "resume" not in existing:
+        existing["resume"] = True
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(existing))
+    os.replace(tmp, target)
+    return existing
+
+
+def read_checkpoint(path) -> dict | None:
+    """Parsed checkpoint.json, or None when absent/unreadable."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def remaining_s(job: dict, now: float) -> float | None:
     """Seconds left by a straight line from the reported percent, or None when it would be a guess."""
     report = job.get("progress") or {}

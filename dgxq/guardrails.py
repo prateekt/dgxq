@@ -20,7 +20,9 @@ RECOMMENDATIONS = [
     {
         "id": "mem-floors",
         "text": "Set memory floors in ~/.config/dgxq/env so a job is refused, not started, when RAM is short: "
-                "DGXQ_MEM_FLOOR_MB (admission) and DGXQ_RUN_MEM_FLOOR_MB (run-time watchdog). Both are 0 by default.",
+                "DGXQ_MEM_FLOOR_MB=4096 (admission) and DGXQ_RUN_MEM_FLOOR_MB=2048 (run-time watchdog). "
+                "Do not set the run floor to 4096 with privacy stacks — stack RSS + rerank dips will kill mid-job; "
+                "0.13 also subtracts DGXQ_STACK_MEM_SLACK_MB (default 1024) under --needs-stack.",
         "command": "echo 'DGXQ_MEM_FLOOR_MB=4096' >> ~/.config/dgxq/env && echo 'DGXQ_RUN_MEM_FLOOR_MB=2048' >> ~/.config/dgxq/env",
     },
     {

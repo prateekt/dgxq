@@ -413,6 +413,11 @@ def job_outcome(job: dict) -> list[str]:
             lines.append("  bench: INVALID")
             for reason in (bench.get("invalid_reasons") or [])[:4]:
                 lines.append(f"    - {str(reason)[:200]}")
+            # Partial result.json still records how far the run got (hours of work stay visible).
+            if bench.get("observed_count") is not None:
+                expect = bench.get("expect_count")
+                extra = f" (expected {expect})" if expect is not None else ""
+                lines.append(f"  observed_count: {bench['observed_count']}{extra}")
     if job["state"] != "done":
         if job.get("reason"):
             lines.append(f"  reason: {str(job['reason'])[:240]}")
@@ -682,6 +687,14 @@ def cmd_stacks(args) -> int:
         if args.env_file:
             body["env_file"] = args.env_file
         result = api("POST", "/v1/stacks/down", body)
+    elif action == "build":
+        if not args.file:
+            die("dgxq stacks build needs --file COMPOSE_PATH on the Spark")
+        require_capabilities({"stack-no-build": "dgxq stacks build"})
+        body = {"project": args.project, "file": args.file, "timeout": getattr(args, "timeout", 3600.0)}
+        if args.env_file:
+            body["env_file"] = args.env_file
+        result = api("POST", "/v1/stacks/build", body)
     else:  # recreate
         if not args.file:
             die("dgxq stacks recreate needs --file COMPOSE_PATH on the Spark")
@@ -693,10 +706,16 @@ def cmd_stacks(args) -> int:
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        print(f"{result.get('project')}: {result.get('action')}"
-              + (f" in {result.get('up_s')}s" if result.get("up_s") is not None else ""))
+        extra = ""
+        if result.get("up_s") is not None:
+            extra = f" in {result.get('up_s')}s"
+        elif result.get("build_s") is not None:
+            extra = f" in {result.get('build_s')}s"
+        print(f"{result.get('project')}: {result.get('action')}{extra}")
         if result.get("why"):
             print(f"  {result['why']}")
+        if result.get("still_missing"):
+            print(f"  still missing: {', '.join(result['still_missing'][:8])}")
     return 0 if result.get("action") not in ("failed",) else 1
 
 

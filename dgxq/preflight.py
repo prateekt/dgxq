@@ -131,6 +131,24 @@ def check(job: dict, store=None) -> list[str]:
         file = file if file.is_absolute() else base / file
         if not file.is_file():
             problems.append(f"the compose file {stack['file']} does not exist")
+        else:
+            # Refuse before queueing when images are absent and the job will not build on the GPU lane.
+            if not stack.get("build"):
+                try:
+                    from . import stacks as stacks_mod
+                    env_path = None
+                    if stack.get("env_file"):
+                        ef = Path(os.path.expanduser(stack["env_file"]))
+                        env_path = str(ef if ef.is_absolute() else base / ef)
+                    missing = stacks_mod.missing_images(stack["project"], str(file), env_path)
+                    if missing:
+                        problems.append(
+                            f"stack {stack['project']} needs images not on the box "
+                            f"({', '.join(missing[:4])}{'…' if len(missing) > 4 else ''}); "
+                            f"run `dgxq stacks build {stack['project']} --file {file}` first "
+                            f"(or pass --stack-build)")
+                except Exception:
+                    pass
         if stack.get("env_file"):
             ef = Path(os.path.expanduser(stack["env_file"]))
             ef = ef if ef.is_absolute() else base / ef
@@ -1248,6 +1266,10 @@ NOTE_SLEEP = (
     "this job just waits: a sleep that long holds a queue slot and ends, taking its containers with it, the moment "
     "anyone cancels it or a deploy needs the queue. Use `dgxq session start --hold --reason TEXT` instead: "
     "it is released by you, shows who holds it and why, and records every step with its time and power.")
+NOTE_HARD_AFTER = (
+    "hard `--after` waits for success and cancels this job if the dependency fails or is cancelled — overnight "
+    "fleets then burn hours of queue wait (#1011 waited 5h then cancelled). Prefer `--after-any` for soft order; "
+    "use hard `--after` only when a strict success gate is intentional.")
 
 
 def _job_text(job: dict) -> str:
@@ -1283,12 +1305,16 @@ def _sleep_seconds(text: str) -> float:
 
 def advise(job: dict) -> list[str]:
     """Notes for a job that is about to be queued. A session's own steps are not known yet, so it gets none."""
-    if job.get("session") or job.get("kind") == "bench":
-        return []
-    text = _job_text(job)
-    if not text:
+    if job.get("session"):
         return []
     notes = []
+    if job.get("after_ids") and (job.get("kind") or "gpu") in ("gpu", "bench"):
+        notes.append(NOTE_HARD_AFTER)
+    if job.get("kind") == "bench":
+        return notes
+    text = _job_text(job)
+    if not text:
+        return notes
     if _sleep_seconds(text) >= LONG_SLEEP_S:
         notes.append(NOTE_SLEEP)
     if _STARTS_CONTAINERS.search(text) and not job.get("stack") and not job.get("collect"):

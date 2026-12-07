@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.13.0
+
+Stop losing hours on long runs (zero waste from queue design)
+
+Overnight fleets were still burning exclusive-lane time on image builds, hard `--after` chains that waited hours then cancelled, multi-hour benches marked INVALID over a `result.json` key alias, and long GPU work with no checkpoint path after cancel.
+
+Added
+
+- **`--expect-count` aliases**: `count`, `observed_count`, `n`, `total`, or `len(items)` — a done run with `observed_count` is no longer INVALID over a key name (#963).
+- **Stack acquire `--no-build` by default** (`stack-no-build`): missing images fail fast with triage `stack_images_missing` and a hint to `dgxq stacks build PROJECT --file COMPOSE` (off the GPU lane). Opt-in `--stack-build` on submit. Preflight refuses before queueing when images are absent.
+- **Hard `--after` note** on gpu/bench submit: prefer `--after-any` for overnight fleets; hard `--after` stays a strict success gate (semantics unchanged).
+- **Checkpoint contract** (`checkpoint`): `$DGXQ_CHECKPOINT` / `checkpoint.json`, `dgxq progress --checkpoint KEY=VALUE`, triage/show surface when a mid-run death left a checkpoint. Benches may write partial `result.json`; cancel/fail still finalizes metrics with `observed_count` and marks invalid for the terminal state.
+- **Stack-aware run memory floor**: under `--needs-stack`, effective floor = `min(configured, max(2048, configured - DGXQ_STACK_MEM_SLACK_MB))` (slack default 1024). Guardrails recommend admission 4096 / run 2048.
+
 ## 0.12.0
 
 Stop overnight job/bench waste

@@ -8,6 +8,7 @@ result fixes the right thing instead of re-reading 200 lines. It never guesses: 
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 # (kind, pattern over the log tail, summary, hint). First match wins, so specific patterns come first.
 TAIL_RULES = [
@@ -95,8 +96,13 @@ REASON_RULES = [
      "fix the stack (`dgxq stacks recreate PROJECT --file COMPOSE`) then retry; use --after-any for soft fleets"),
     ("workspace", re.compile(r"^workspace: "), "the checkout could not be made",
      "see the reason for which ref, repository or requirements failed"),
+    ("stack_images_missing", re.compile(
+        r"^stack:.*(?:needs images that are not on the box|images missing or need a build)", re.I),
+     "compose images are missing; the GPU lane will not build them",
+     "run `dgxq stacks build PROJECT --file COMPOSE` (light/off-GPU), then retry; only use `--stack-build` if you must build during up"),
     ("stack", re.compile(r"^stack: "), "the compose stack could not be brought up",
-     "see the reason; `dgxq stacks recreate PROJECT --file COMPOSE` or `docker compose -f FILE config` on the file shows mistakes"),
+     "see the reason; if images are missing use `dgxq stacks build PROJECT --file COMPOSE` (not the GPU lane); "
+     "otherwise `dgxq stacks recreate PROJECT --file COMPOSE` or `docker compose -f FILE config`"),
     ("refused_memory", re.compile(r"^memory admission|^model .* needs \d+ MB"), "not enough memory to start",
      "`dgxq models` shows what holds memory; `dgxq fit MODEL` says what fits"),
     ("refused_disk", re.compile(r"^disk admission"), "not enough disk space to start",
@@ -169,12 +175,36 @@ def classify(job: dict) -> dict | None:
     return None
 
 
+def checkpoint_note(job: dict) -> dict | None:
+    """When a mid-run death left checkpoint.json, tell agents how to resume without restarting from zero."""
+    if job.get("state") not in ("failed", "lost", "cancelled"):
+        return None
+    job_dir = job.get("job_dir")
+    if not job_dir:
+        return None
+    from . import progress as progress_mod
+    data = progress_mod.read_checkpoint(Path(job_dir) / "checkpoint.json")
+    if not data:
+        return None
+    keys = ", ".join(sorted(str(k) for k in data.keys())[:8])
+    return {
+        "kind": "checkpoint",
+        "summary": f"checkpoint.json present ({keys})",
+        "hint": "rerun with --resumable; the app should read $DGXQ_CHECKPOINT / checkpoint.json "
+                "(same job dir keeps the file across requeues)",
+    }
+
+
 def items(job: dict) -> list[dict]:
-    """Zero or one structured triage object as a list (stable for JSON consumers / agents)."""
+    """Structured triage objects (stable for JSON consumers / agents)."""
+    out = []
     found = classify(job)
-    if not found:
-        return []
-    return [{"kind": found["kind"], "summary": found["summary"], "hint": found["hint"]}]
+    if found:
+        out.append({"kind": found["kind"], "summary": found["summary"], "hint": found["hint"]})
+    ckpt = checkpoint_note(job)
+    if ckpt:
+        out.append(ckpt)
+    return out
 
 
 def primary(job: dict) -> dict | None:
@@ -184,11 +214,14 @@ def primary(job: dict) -> dict | None:
         return found[0] if found else None
     if isinstance(found, dict):
         return found
-    return classify(job)
+    found = classify(job)
+    if found:
+        return found
+    return checkpoint_note(job)
 
 
 def attach(job: dict) -> dict:
-    """Return a shallow copy of job with triage attached when the job failed."""
+    """Return a shallow copy of job with triage attached when useful."""
     out = dict(job)
     found = items(job)
     if found:
@@ -197,13 +230,18 @@ def attach(job: dict) -> dict:
 
 
 def lines(job: dict) -> list[str]:
-    """Two short lines for a result: why, and what to try."""
-    found = primary(job)
-    if not found:
+    """Short lines for a result: why, and what to try (including checkpoint resume hints)."""
+    entries = job.get("triage") if isinstance(job.get("triage"), list) else items(job)
+    if not entries:
         return []
-    fast = found.get("fast")
-    if fast is None:
-        fast = job.get("tag") == "setup_failure"
-    why = found["summary"] + (" (a setup failure: it died within seconds)" if fast and found["kind"] != "setup"
-                              else "")
-    return [f"why: {why}", f"try: {found['hint']}"]
+    out = []
+    for found in entries:
+        fast = found.get("fast")
+        if fast is None:
+            fast = job.get("tag") == "setup_failure"
+        why = found["summary"] + (" (a setup failure: it died within seconds)"
+                                  if fast and found.get("kind") != "setup" else "")
+        prefix = "why" if found.get("kind") != "checkpoint" else "checkpoint"
+        out.append(f"{prefix}: {why}")
+        out.append(f"try: {found['hint']}")
+    return out

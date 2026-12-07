@@ -710,6 +710,7 @@ class Worker(threading.Thread):
             env["DGXQ_STAGED"] = str(staged_dir)
         env["DGXQ_STAGE_FILE"] = str(job_dir / "stages.jsonl")
         env["DGXQ_PROGRESS"] = str(job_dir / "progress.json")
+        env["DGXQ_CHECKPOINT"] = str(job_dir / "checkpoint.json")
         env["DGXQ_ATTEMPT"] = str(job["attempts"] + 1)
         log_path = self.log_path(job_id)
         exit_path = job_dir / "exit.json"
@@ -1200,7 +1201,7 @@ class Worker(threading.Thread):
         crash_warned: set[str] = set()
         log_path = self.log_path(job_id)
         max_log = _env_float("DGXQ_LOG_MAX_MB", 512) * 1024 * 1024
-        run_floor = common.run_mem_floor_mb()
+        run_floor = common.run_mem_floor_mb(job)
         run_floor_hold_s = common.run_mem_floor_hold_s(job)
         run_floor_grace_s = common.run_mem_floor_grace_s()
         started = time.monotonic()

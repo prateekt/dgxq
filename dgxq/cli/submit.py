@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+from pathlib import Path
 
 from .. import presets, progress, staging, triage
 from . import local_checkout
@@ -70,6 +71,8 @@ def _needs(args, kind: str) -> dict:
         needs["stack-recreate"] = "--stack-recreate"
     if getattr(args, "allow_partial_stack", False):
         needs["stack-lifecycle"] = "--allow-partial-stack"
+    if getattr(args, "stack_build", False):
+        needs["stack-no-build"] = "--stack-build"
     if getattr(args, "collect", None):
         needs["collect"] = "--collect"
     if args.check or args.dry_run:
@@ -706,14 +709,41 @@ def cmd_priority(args) -> int:
 def cmd_progress(args) -> int:
     """Tell the queue how far this job is. Like `stage`, it does nothing outside a job, so a script can call it
     unconditionally and run unchanged on a laptop."""
+    checkpoints = list(getattr(args, "checkpoint", None) or [])
+    if checkpoints:
+        ckpt_path = os.environ.get("DGXQ_CHECKPOINT")
+        if not ckpt_path:
+            # Fall back next to progress file's job dir when tests pass --file.
+            prog = args.file or os.environ.get("DGXQ_PROGRESS")
+            if prog:
+                ckpt_path = str(Path(prog).with_name("checkpoint.json"))
+        if not ckpt_path:
+            print("dgxq progress: not inside a dgxq job (DGXQ_CHECKPOINT is not set); nothing recorded",
+                  file=sys.stderr)
+            return 0
+        updates = {}
+        for item in checkpoints:
+            key, sep, value = item.partition("=")
+            if not sep or not key:
+                die(f"bad --checkpoint value {item!r}, expected KEY=VALUE")
+            updates[key] = value
+        try:
+            progress.write_checkpoint(ckpt_path, updates)
+        except OSError as exc:
+            print(f"dgxq progress: cannot write checkpoint {ckpt_path}: {exc}", file=sys.stderr)
+            return 1
+        if args.percent is None and args.done is None and not args.message:
+            return 0
     path = args.file or os.environ.get("DGXQ_PROGRESS")
     if not path:
         print("dgxq progress: not inside a dgxq job (DGXQ_PROGRESS is not set); nothing recorded", file=sys.stderr)
         return 0
-    if args.percent is None and args.done is None and not args.message:
-        die("give a percent, --done and --total, or --message")
+    if args.percent is None and args.done is None and not args.message and not checkpoints:
+        die("give a percent, --done and --total, --message, or --checkpoint KEY=VALUE")
     if (args.done is None) != (args.total is None):
         die("--done and --total go together")
+    if args.percent is None and args.done is None and not args.message:
+        return 0
     try:
         progress.write(path, percent=args.percent, message=args.message, done=args.done, total=args.total)
     except OSError as exc:

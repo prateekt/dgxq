@@ -138,7 +138,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="bench only: wait before baselines until GPU temp is at or below C degrees "
                             "(timeout DGXQ_BENCH_COOL_TIMEOUT_S, default 180s)")
         p.add_argument("--expect-count", type=int, default=None,
-                       help="bench only: result.json in $DGXQ_JOB_DIR must report this count, or the bench is invalid")
+                       help="bench only: result.json in $DGXQ_JOB_DIR must report this count "
+                            "(count/observed_count/n/total or len(items)), or the bench is invalid")
         p.add_argument("--require-input", action="append", metavar="PATH[:SHA256]",
                        help="refuse the job unless this file exists (and matches the sha256 when given); repeatable")
         p.add_argument("--require-manifest", metavar="MANIFEST",
@@ -168,6 +169,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--stack-project", metavar="NAME", help="the compose project name for --needs-stack")
         p.add_argument("--stack-wait", type=float, default=None, metavar="S",
                        help="seconds to wait for the stack to be healthy (default 300; a preset may set it)")
+        p.add_argument("--stack-build", action="store_true", default=False, dest="stack_build",
+                       help="with --needs-stack: allow compose to build/pull images during acquire "
+                            "(default refuses and points at `dgxq stacks build` so builds stay off the GPU lane)")
         p.add_argument("--stack-recreate", action="store_true", default=False,
                        help="tear the compose project down and bring it up fresh before the job "
                             "(clears partial/broken stacks and refreshes NVIDIA mounts)")
@@ -490,6 +494,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-m", "--message", help="what it is doing, up to 120 characters")
     p.add_argument("--done", type=float, help="items finished (with --total, gives the percent)")
     p.add_argument("--total", type=float)
+    p.add_argument("--checkpoint", action="append", default=[], metavar="KEY=VALUE",
+                   help="merge KEY=VALUE into $DGXQ_CHECKPOINT (checkpoint.json); durable across --resumable requeues")
     p.add_argument("--file", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_progress)
 
@@ -502,13 +508,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_reserve)
 
-    p = sub.add_parser("stacks", help="compose stacks: list, tear down, or recreate")
-    p.add_argument("action", nargs="?", choices=("list", "down", "recreate"), default="list",
-                   help="list (default), down PROJECT, or recreate PROJECT")
-    p.add_argument("project", nargs="?", help="compose project name for down/recreate")
-    p.add_argument("--file", help="compose file on the Spark (required for recreate; optional for down)")
+    p = sub.add_parser("stacks", help="compose stacks: list, tear down, recreate, or build images")
+    p.add_argument("action", nargs="?", choices=("list", "down", "recreate", "build"), default="list",
+                   help="list (default), down PROJECT, recreate PROJECT, or build PROJECT images")
+    p.add_argument("project", nargs="?", help="compose project name for down/recreate/build")
+    p.add_argument("--file", help="compose file on the Spark (required for recreate/build; optional for down)")
     p.add_argument("--env-file", dest="env_file", help="compose --env-file")
     p.add_argument("--wait", type=float, default=300.0, help="recreate: seconds to wait for healthy (default 300)")
+    p.add_argument("--timeout", type=float, default=3600.0,
+                   help="build: seconds allowed for compose build/pull (default 3600)")
     p.add_argument("--force", action="store_true", help="tear down even if a running job holds the stack")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_stacks)

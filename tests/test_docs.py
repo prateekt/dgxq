@@ -16,7 +16,7 @@ FENCE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
 SPAN = re.compile(r"`([^`\n]+)`")
 
 # Flags in the docs that belong to other tools, not dgxq.
-FOREIGN_FLAGS = {"--noconftest", "--user"}  # pytest, systemctl
+FOREIGN_FLAGS = {"--noconftest", "--user", "--no-build", "--ignore-buildable"}  # pytest, systemctl, docker compose
 
 
 def _all_flags(p) -> set[str]:

@@ -293,6 +293,14 @@ def stop(ids) -> bool:
     return rc == 0
 
 
+def image_present(name: str) -> bool:
+    """True when `docker image inspect NAME` succeeds."""
+    if not name:
+        return False
+    rc, _ = _run(["image", "inspect", name], timeout=15.0)
+    return rc == 0
+
+
 def compose_base(project, compose_file, env_file=None) -> list[str]:
     """`compose -p P -f FILE [--env-file E]`: the env file supplies the variables a checkout's .env would have."""
     args = ["compose", "-p", project, "-f", compose_file]

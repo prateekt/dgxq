@@ -14,7 +14,8 @@ from support.base import QueueBase
 
 class VersionTest(unittest.TestCase):
     def test_version_012(self):
-        self.assertEqual(__version__, "0.12.0")
+        # Capabilities from 0.12 stay advertised; exact version is asserted by the current release test.
+        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:2]), (0, 12))
         for name in ("bulk-retry", "label-breaker", "forget", "disk"):
             self.assertIn(name, CAPABILITIES)
 

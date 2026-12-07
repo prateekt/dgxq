@@ -22,7 +22,7 @@ class ValidateTest(unittest.TestCase):
     def test_a_stack_request_is_checked_whatever_the_client_sent(self):
         self.assertEqual(stacks.validate({"file": "c.yaml", "project": "plato-privacy"}, False),
                          {"file": "c.yaml", "project": "plato-privacy", "wait": 300.0,
-                          "recreate": False, "allow_partial": False})
+                          "recreate": False, "allow_partial": False, "build": False})
         for bad in ({"file": "", "project": "p"}, {"file": "-f", "project": "p"}, {"file": "c", "project": "Bad Name"},
                     {"file": "c", "project": "-x"}, {"file": "c", "project": "p", "wait": 1},
                     {"file": "c", "project": "p", "wait": 99999}, {"file": "c", "project": None}):
@@ -241,10 +241,12 @@ class AcquireTest(StackBase):
             {"Service": "ollama-init", "State": "exited", "ExitCode": 0, "Health": ""},
             {"Service": "api", "State": "running", "Health": "unhealthy"},
         ]
-        with mock.patch.object(stacks.docker, "compose_full", side_effect=[
-            (1, "", "container p-ollama-init-1 exited (0)"),
-            (0, "", ""),  # compose down
-        ]) as full_mock, mock.patch.object(stacks.docker, "compose_rows", side_effect=[[], rows_bad]):
+        # missing_images may call compose_full("config"); keep that off the up/down side_effect list.
+        with mock.patch.object(stacks, "missing_images", return_value=[]), \
+             mock.patch.object(stacks.docker, "compose_full", side_effect=[
+                 (1, "", "container p-ollama-init-1 exited (0)"),
+                 (0, "", ""),  # compose down
+             ]) as full_mock, mock.patch.object(stacks.docker, "compose_rows", side_effect=[[], rows_bad]):
             with self.assertRaises(stacks.StackError) as caught:
                 stacks.acquire(self.home, self.store, job, stack(), self.dir)
         self.assertIn("api is unhealthy", str(caught.exception))

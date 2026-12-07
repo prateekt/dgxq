@@ -125,8 +125,21 @@ def in_container(pid: int) -> bool:
     return bool(CONTAINER_CGROUP_RE.search(text))
 
 
-def run_mem_floor_mb() -> float:
-    return max(0.0, env_float("DGXQ_RUN_MEM_FLOOR_MB", 0))
+def run_mem_floor_mb(job: dict | None = None) -> float:
+    """Configured run-time RAM floor in MB (0 = off).
+
+    With a compose stack, subtract DGXQ_STACK_MEM_SLACK_MB (default 1024) so a host floor of 4096
+    becomes ~3072 under privacy stacks — brief rerank dips stop killing after grace (#743/#754).
+    Floor never drops below 2048 when a stack slack is applied.
+    """
+    configured = max(0.0, env_float("DGXQ_RUN_MEM_FLOOR_MB", 0))
+    if configured <= 0:
+        return 0.0
+    if job and job.get("stack"):
+        slack = max(0.0, env_float("DGXQ_STACK_MEM_SLACK_MB", 1024.0))
+        if slack > 0:
+            return max(2048.0, configured - slack)
+    return configured
 
 
 def run_mem_floor_hold_s(job: dict | None = None) -> float:

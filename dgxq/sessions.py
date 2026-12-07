@@ -242,7 +242,7 @@ def _run_step(worker, job: dict, step: dict, job_dir: Path, env: dict, default_c
     stall_s = job.get("stall_timeout")
     max_log = _env_float("DGXQ_LOG_MAX_MB", 512) * 1024 * 1024
     from . import common as _common
-    run_floor = _common.run_mem_floor_mb()
+    run_floor = _common.run_mem_floor_mb(job)
     run_floor_hold_s = _common.run_mem_floor_hold_s(job)
     run_floor_grace_s = _common.run_mem_floor_grace_s()
     low_mem_since: float | None = None

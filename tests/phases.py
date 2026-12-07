@@ -23,8 +23,8 @@ PHASES = [
      "One agent cannot starve or cancel another, retries are safe, and every refusal says what to do next. An "
      "older daemon is refused before anything is queued.",
      ["test_agent_safety", "test_ergonomics", "test_compat", "test_queue", "test_usage_features", "test_amend",
-      "test_audit_reason", "test_v09_agent_ergonomics", "test_v10_disk_hygiene", "test_v11_reliability",
-      "test_v12_overnight"]),
+      "test_audit_reason",       "test_v09_agent_ergonomics", "test_v10_disk_hygiene", "test_v11_reliability",
+      "test_v12_overnight", "test_v13_zero_waste"]),
     ("ops", "Deploy, documentation and the harness",
      "A deploy is verified and reversible, the documentation lists every command and flag, and the test sandbox "
      "never touches the real machine.",

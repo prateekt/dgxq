@@ -48,8 +48,10 @@ def validate(stack: dict, has_checkout: bool) -> dict:
         raise ValueError("needs-stack: --stack-wait must be between 5 and 3600 seconds")
     recreate = bool(stack.get("recreate"))
     allow_partial = bool(stack.get("allow_partial"))
+    # Default: never build/pull during GPU-lane acquire. Opt in with build=True / --stack-build.
+    build = bool(stack.get("build"))
     out = {"file": file, "project": project, "wait": float(wait),
-           "recreate": recreate, "allow_partial": allow_partial}
+           "recreate": recreate, "allow_partial": allow_partial, "build": build}
     env_file = stack.get("env_file")
     if env_file is not None:
         if not isinstance(env_file, str) or not env_file or "\0" in env_file or "\n" in env_file \
@@ -321,10 +323,20 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wante
                     "partial": partial, "partial_down": partial_down, "recreated": recreate,
                     "up_s": round(time.monotonic() - t0, 2)}
         # Nothing usable is up: bring it up (also the path after --stack-recreate).
+        # Default --no-build: image builds must not occupy the exclusive GPU lane (overnight #1023/#1026).
+        allow_build = bool(stack.get("build"))
+        if not allow_build:
+            missing = missing_images(project, str(file), env_file)
+            if missing:
+                raise StackError(
+                    f"stack {project} needs images that are not on the box ({', '.join(missing[:6])}"
+                    f"{'…' if len(missing) > 6 else ''}). Build/pull off the GPU lane first: "
+                    f"`dgxq stacks build {project} --file {file}` (or submit with --stack-build)")
         wait = float(stack.get("wait") or WAIT_DEFAULT_S)
         deadline = time.monotonic() + wait
+        up_args = ["-d", "--wait"] if allow_build else ["-d", "--wait", "--no-build"]
         rc, out, err = docker.compose_full(
-            project, str(file), "up", ["-d", "--wait"], timeout=wait + 60, env_file=env_file,
+            project, str(file), "up", up_args, timeout=wait + 60, env_file=env_file,
             stop_wanted=stop_wanted, on_poll=lambda: _detect_crash_loop(project),
         )
         if rc != 0 and ("exited (0)" in (err or out or "") or _has_clean_init_exit(project, str(file), env_file)):
@@ -335,11 +347,18 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wante
                 err = why_wait
         if rc != 0:
             detail = (err or out or "no output").strip().splitlines()
+            blob = "\n".join(detail).lower()
             if known and not any_running:
                 docker.compose_full(project, str(file), "down", ["--remove-orphans"], timeout=300,
                                     env_file=env_file)
                 ollama.invalidate_discovery()
             why = "no response" if rc is None else f"exit {rc}"
+            if not allow_build and any(tok in blob for tok in (
+                    "no such image", "pull access denied", "build", "failed to solve", "must be built")):
+                raise StackError(
+                    f"bringing up stack {project} failed ({why}): images missing or need a build. "
+                    f"Run `dgxq stacks build {project} --file {file}` off the GPU lane, then retry "
+                    f"(or pass --stack-build). Last lines: " + " | ".join(detail[-3:])[-400:])
             raise StackError(f"bringing up stack {project} failed ({why}): " + " | ".join(detail[-4:])[-500:])
         started_now = True
         ours = True
@@ -451,6 +470,55 @@ def listing(home, store) -> list[dict]:
         holders = store.stack_holders(path.stem)
         rows.append({**state, "project": path.stem, "holders": holders})
     return rows
+
+
+def compose_image_names(project: str, compose_file: str, env_file: str | None = None) -> list[str] | None:
+    """Image names `docker compose config --images` reports, or None when docker/compose cannot answer."""
+    rc, out, err = docker.compose_full(project, compose_file, "config", ["--images"], timeout=60.0,
+                                       env_file=env_file)
+    if rc != 0:
+        return None
+    names = [line.strip() for line in (out or "").splitlines() if line.strip()]
+    return names
+
+
+def missing_images(project: str, compose_file: str, env_file: str | None = None) -> list[str]:
+    """Local image tags the compose file needs that are not present. Empty when unknown or all present."""
+    names = compose_image_names(project, compose_file, env_file)
+    if not names:
+        return []
+    missing = []
+    for name in names:
+        if not docker.image_present(name):
+            missing.append(name)
+    return missing
+
+
+def build(project: str, compose_file: str, env_file: str | None = None,
+          timeout: float = 3600.0, stop_wanted=None) -> dict:
+    """Build (and pull) compose images without claiming the GPU lane. Returns {project, action, ...}."""
+    file = Path(os.path.expanduser(compose_file))
+    if not file.is_file():
+        raise StackError(f"compose file not found: {compose_file}")
+    env = None
+    if env_file:
+        env_path = Path(os.path.expanduser(env_file))
+        if not env_path.is_file():
+            raise StackError(f"env file not found: {env_file}")
+        env = str(env_path)
+    t0 = time.monotonic()
+    rc, out, err = docker.compose_full(
+        project, str(file), "build", [], timeout=timeout, env_file=env, stop_wanted=stop_wanted)
+    if rc != 0:
+        detail = (err or out or "no output").strip().splitlines()
+        why = "no response" if rc is None else f"exit {rc}"
+        raise StackError(f"building stack {project} failed ({why}): " + " | ".join(detail[-6:])[-600:])
+    # Best-effort pull of remaining non-build images so --no-build up can start.
+    docker.compose_full(project, str(file), "pull", ["--ignore-buildable"], timeout=min(900.0, timeout),
+                        env_file=env, stop_wanted=stop_wanted)
+    still = missing_images(project, str(file), env)
+    return {"project": project, "action": "built", "file": str(file),
+            "build_s": round(time.monotonic() - t0, 2), "still_missing": still}
 
 
 def container_of(pid: int) -> str | None:

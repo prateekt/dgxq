@@ -445,15 +445,17 @@ def resolve_workspace_and_stack(args, *, local: bool, checkout_local: dict | Non
         wait = args.stack_wait if args.stack_wait is not None else 300.0  # None: a preset did not fill it
         stack = {"file": args.needs_stack, "project": args.stack_project, "wait": wait,
                  "recreate": bool(getattr(args, "stack_recreate", False)),
-                 "allow_partial": bool(getattr(args, "allow_partial_stack", False))}
+                 "allow_partial": bool(getattr(args, "allow_partial_stack", False)),
+                 "build": bool(getattr(args, "stack_build", False))}
         if getattr(args, "stack_env_file", None):
             stack["env_file"] = args.stack_env_file
     elif args.stack_project:
         die("--stack-project goes with --needs-stack FILE")
     elif getattr(args, "stack_env_file", None):
         die("--stack-env-file goes with --needs-stack FILE")
-    elif getattr(args, "stack_recreate", False) or getattr(args, "allow_partial_stack", False):
-        die("--stack-recreate / --allow-partial-stack go with --needs-stack FILE")
+    elif (getattr(args, "stack_recreate", False) or getattr(args, "allow_partial_stack", False)
+          or getattr(args, "stack_build", False)):
+        die("--stack-recreate / --allow-partial-stack / --stack-build go with --needs-stack FILE")
 
     cwd = args.cwd if checkout else (args.cwd or (os.getcwd() if local else None))
     env = {k: os.environ[k] for k in FORWARD_ENV if k in os.environ} if local else {}

@@ -122,15 +122,16 @@ class BenchThrottleAndCooldownTest(unittest.TestCase):
     def test_result_count_reports_keys_when_count_missing(self):
         job_dir = self.tmp / "job"
         job_dir.mkdir()
-        (job_dir / "result.json").write_text(json.dumps({"items": [], "runs": 3}))
+        # No countable field and no items list → observed None, keys listed for triage.
+        (job_dir / "result.json").write_text(json.dumps({"runs": 3, "ok": True}))
         br = bench.BenchRun.__new__(bench.BenchRun)
         br.job_dir = job_dir
         observed, result_keys = br._result_count_info()
         self.assertIsNone(observed)
-        self.assertEqual(result_keys, ["items", "runs"])
+        self.assertEqual(result_keys, ["ok", "runs"])
         keys_note = f" (result.json keys: {result_keys})" if observed is None and result_keys is not None else ""
         msg = f"expected count 14, job reported {observed}{keys_note}"
-        self.assertIn("result.json keys: ['items', 'runs']", msg)
+        self.assertIn("result.json keys: ['ok', 'runs']", msg)
 
 
 class StagingAndStatusTest(HttpQueue):
