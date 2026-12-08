@@ -260,7 +260,7 @@ rm -f "{self.home}/queued.txt" "{self.home}/running.txt"
         self.assertEqual(control, "open", out.stdout + out.stderr)
 
     def test_when_idle_resumes_if_control_already_draining(self):
-        """push drains first; activate must claim resume even when prev_control is already draining."""
+        """when-idle drains after idle; activate must claim resume even when control is already draining."""
         self.live_old_tree()
         (self.home / "control.txt").write_text("draining\n")
         out = self.push(self.source_repo("0.2.0"), "--activate", "--when-idle")

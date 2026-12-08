@@ -9,6 +9,7 @@ Fixed (P0)
 - **Cross-owner `/logs`**: owner/admin gate on job logs and session step logs (artifacts already gated).
 - **Thermal pause + sensor fail**: unreadable sample resumes SIGSTOP'd jobs; `probe()` is read-only (doctor cannot clear hysteresis).
 - **When-idle EXIT**: Ctrl-C before activate handoff resumes the queue (no sticky drain).
+- **When-idle wait**: wait for empty with control open (queued work can finish), then drain and re-check; wait lines include id/label/elapsed/progress.
 - **Stop mid-compose**: daemon-stop aborts compose with a distinct reason; requeues without `stack_broken` cascade.
 - **Session handoff**: open sessions survive activate; next daemon resumes the hold loop.
 - **Bulk retry**: shares `refuse_submit` (inflight + stack_broken); dead override pop removed.

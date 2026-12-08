@@ -5,8 +5,8 @@
 #   deploy/push.sh              stage HEAD at ~/dgxq.next on the Spark. The running daemon is not touched.
 #   deploy/push.sh --activate   stage, then swap it in, restart the service, verify, and roll back on failure
 #   deploy/push.sh --activate --when-idle
-#                               as --activate, but wait until nothing is running or queued. Drains first so new
-#                               jobs cannot claim during the wait/stage gap; activate drains again before swap.
+#                               as --activate, but wait until nothing is running or queued (control stays open so
+#                               already-queued work can finish). Then drain, re-check idle, stage, and activate.
 #   deploy/push.sh --force      skip the idle and drift checks (the daemon restart still never runs under a job)
 #
 # It refuses a dirty tree, a queue with a running or queued job (unless --when-idle / --force), and Spark files that
@@ -105,29 +105,84 @@ resume_remote() {
   ssh "$HOST" '~/.local/bin/dgxq resume' >/dev/null 2>&1 || true
 }
 
-# 1. Refuse while work is active, unless forced; with --when-idle, drain then wait for running=0 and queued=0.
+# Print id/label/elapsed/progress from status --json when available (P2 when-idle wait detail).
+idle_wait_detail() {
+  local json
+  json="$(ssh "$HOST" '~/.local/bin/dgxq status --json' 2>/dev/null || true)"
+  [ -n "$json" ] || return 0
+  printf '%s' "$json" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+rows = []
+for j in (d.get("running_all") or ([d["running"]] if d.get("running") else [])):
+    if not j:
+        continue
+    prog = j.get("progress")
+    if isinstance(prog, dict) and prog.get("percent") is not None:
+        pct_s = " progress=%s%%" % prog.get("percent")
+    elif prog is not None:
+        pct_s = " progress=%s" % prog
+    else:
+        pct_s = ""
+    elapsed = j.get("elapsed") or j.get("run_s") or j.get("running_for_s")
+    el_s = (" elapsed=%s" % elapsed) if elapsed is not None else ""
+    rows.append("  RUN #%s %r%s%s" % (j.get("id"), j.get("label"), el_s, pct_s))
+for j in (d.get("queued") or []):
+    rows.append("  Q   #%s %r" % (j.get("id"), j.get("label")))
+if rows:
+    print("\n".join(rows))
+' 2>/dev/null || true
+}
+
+wait_until_idle() {
+  # Caller owns $waited. Returns 0 when empty; exits 1 on timeout / status failure.
+  while true; do
+    counts="$(queue_counts)" || { [ "$drained_for_idle" = 1 ] && resume_remote; exit 1; }
+    running="${counts%% *}"
+    queued="${counts##* }"
+    if [ "${running:-0}" -eq 0 ] && [ "${queued:-0}" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$waited" -ge "$WHEN_IDLE_TIMEOUT_S" ]; then
+      echo "refusing: the queue on $HOST is still busy after ${WHEN_IDLE_TIMEOUT_S}s (running=${running:-0} queued=${queued:-0}). Nothing was changed." >&2
+      [ "$drained_for_idle" = 1 ] && resume_remote
+      exit 1
+    fi
+    echo "[$(date '+%H:%M:%S')] waiting for idle on $HOST: running=${running:-0} queued=${queued:-0} (${waited}s so far)"
+    idle_wait_detail
+    sleep "$WHEN_IDLE_POLL_S"
+    waited=$((waited + WHEN_IDLE_POLL_S))
+  done
+}
+
+# 1. Refuse while work is active, unless forced; with --when-idle, wait for empty with control open
+#    (so already-queued jobs can start), then drain and re-confirm before staging.
 drained_for_idle=0
 if [ "$FORCE" = 0 ]; then
   if [ "$WHEN_IDLE" = 1 ]; then
-    drain_remote
-    drained_for_idle=1
-    echo "[$(date '+%H:%M:%S')] drained queue; waiting until running=0 and queued=0 on $HOST"
+    # A prior interrupted when-idle may have left control draining; open so the queue can finish.
+    resume_remote
+    echo "[$(date '+%H:%M:%S')] waiting until running=0 and queued=0 on $HOST (control open so queued work can run)"
     waited=0
+    wait_until_idle
+    # Drain only after idle so we do not freeze already-queued work. Re-check for a submit race.
     while true; do
-      counts="$(queue_counts)" || { [ "$drained_for_idle" = 1 ] && resume_remote; exit 1; }
+      echo "[$(date '+%H:%M:%S')] drained queue; re-checking idle"
+      drain_remote
+      drained_for_idle=1
+      counts="$(queue_counts)" || { resume_remote; exit 1; }
       running="${counts%% *}"
       queued="${counts##* }"
       if [ "${running:-0}" -eq 0 ] && [ "${queued:-0}" -eq 0 ]; then
         break
       fi
-      if [ "$waited" -ge "$WHEN_IDLE_TIMEOUT_S" ]; then
-        echo "refusing: the queue on $HOST is still busy after ${WHEN_IDLE_TIMEOUT_S}s (running=${running:-0} queued=${queued:-0}). Nothing was changed." >&2
-        resume_remote
-        exit 1
-      fi
-      echo "[$(date '+%H:%M:%S')] waiting for idle on $HOST: running=${running:-0} queued=${queued:-0} (${waited}s so far)"
-      sleep "$WHEN_IDLE_POLL_S"
-      waited=$((waited + WHEN_IDLE_POLL_S))
+      echo "[$(date '+%H:%M:%S')] post-drain race on $HOST: running=${running:-0} queued=${queued:-0}; resuming so work can finish"
+      resume_remote
+      drained_for_idle=0
+      wait_until_idle
     done
     echo "[$(date '+%H:%M:%S')] queue on $HOST is empty (running=0 queued=0); deploying"
   else
