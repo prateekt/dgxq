@@ -69,6 +69,13 @@ REASON_RULES = [
      "document ingest failed",
      "fix the dataset (Office lockfiles like ~$, bad SharePoint paths) before resubmitting; "
      "do not keep retrying the same label"),
+    # stack_env_missing before generic env_missing: compose interpolation failures must not be
+    # classified as a job-env miss (wrong hint, wrong breaker family signal).
+    ("stack_env_missing", re.compile(
+        r"stack:.*(?:interpolating|required variable|FERNET_KEY|environment\.\w+.*required|"
+        r"invalid interpolation|unset variable)", re.I),
+     "the compose stack is missing required env vars",
+     "pass `--stack-env-file PATH` (or set the vars the compose file interpolates) and retry"),
     ("env_missing", re.compile(
         r"PRIVACY_MODE requires\s+\w+|requires AWS_ENDPOINT_URL|Missing required env|"
         r"Environment variable \w+ is not set|required variable \w+ is missing", re.I),
@@ -83,11 +90,6 @@ REASON_RULES = [
     ("nvml_container", re.compile(r"NVML unavailable|size_vram=0|models on CPU only", re.I),
      "the stack's Ollama cannot see the GPU (NVML / CPU fallback)",
      "run `dgxq stacks recreate PROJECT --file COMPOSE` to refresh NVIDIA runtime mounts, then retry"),
-    ("stack_env_missing", re.compile(
-        r"stack:.*(?:interpolating|required variable|FERNET_KEY|environment\.\w+.*required|"
-        r"invalid interpolation|unset variable)", re.I),
-     "the compose stack is missing required env vars",
-     "pass `--stack-env-file PATH` (or set the vars the compose file interpolates) and retry"),
     ("retry_missing_secret_env", re.compile(r"secret environment variables", re.I),
      "retry needs secret env vars re-supplied",
      "pass each named variable again with `-e NAME=VALUE`, or drop it with `--unset-env NAME`"),

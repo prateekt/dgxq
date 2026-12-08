@@ -1004,6 +1004,14 @@ class Store:
                 (reason, self.clock(), job_id))
             return cur.rowcount
 
+    def lose_running_session_steps(self, job_id: int, reason: str = "daemon restarted") -> int:
+        """Mark in-flight steps lost after a daemon restart (their process groups are gone)."""
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE session_steps SET state='lost', reason=?, ended_at=? WHERE job_id=? AND state='running'",
+                (reason, self.clock(), job_id))
+            return cur.rowcount
+
     def add_session_step_if_open(self, job_id: int, argv: list[str], cwd=None, env=None, timeout=None,
                                  owner=None, admin: bool = True) -> tuple[dict | None, str | None, int]:
         """Atomically verify the session is open and owned, then enqueue a step.

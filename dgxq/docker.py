@@ -51,7 +51,12 @@ def _run_full(args, timeout=30.0, stop_wanted=None, on_poll=None, poll_s: float 
             abort_reason = f"docker {args[0]} timed out after {timeout:.0f}s"
             break
         if stop_wanted is not None and stop_wanted():
-            abort_reason = "cancelled by request"
+            # stop_wanted may return a reason string ("daemon stopping") or True/any truthy cancel.
+            why = stop_wanted()
+            if isinstance(why, str) and why.strip():
+                abort_reason = why.strip()
+            else:
+                abort_reason = "cancelled by request"
             break
         if on_poll is not None and now >= next_poll:
             next_poll = now + max(0.2, float(poll_s))

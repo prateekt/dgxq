@@ -46,9 +46,20 @@ def summary(event: dict) -> str:
     return f"[dgxq {event.get('severity', 'info')}] {event.get('message', '')}"
 
 
+def _redact_url(url: str) -> str:
+    """Host/path only — never log credentials or ntfy topics embedded in the URL."""
+    try:
+        parsed = urllib.parse.urlsplit(url or "")
+        host = parsed.hostname or "?"
+        scheme = parsed.scheme or "?"
+        return f"{scheme}://{host}/…"
+    except Exception:
+        return "<redacted>"
+
+
 def post(url: str, payload: dict, timeout: float = 5.0, fmt: str = "json") -> bool:
     if not _valid_url(url):
-        log(f"webhook skipped: invalid url scheme for {url!r}")
+        log(f"webhook skipped: invalid url scheme for {_redact_url(url)}")
         return False
     event = payload.get("event") or {}
     if fmt == "text":

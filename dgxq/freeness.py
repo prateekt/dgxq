@@ -33,7 +33,7 @@ EXIT_CODES = {"free": EXIT_FREE, "busy": EXIT_BUSY, "foreign": EXIT_FOREIGN,
               "draining": EXIT_CONTROL, "paused": EXIT_CONTROL}
 
 
-def report(store, now: float | None = None) -> dict:
+def report(store, now: float | None = None, *, boot_quarantined: bool = False) -> dict:
     now = store.clock() if now is None else now
     running = store.running()
     gpu_jobs = [j for j in running if (j.get("kind") or "gpu") in ("gpu", "bench")]
@@ -53,8 +53,13 @@ def report(store, now: float | None = None) -> dict:
     reservation = reservations.active(store, now)
     coming = reservations.upcoming(store, now)
     # Control drains/pauses outrank "free" so agents never see free while admits are blocked.
+    # Boot quarantine also blocks GPU/bench admits — never report free while it is set.
     if control in ("draining", "paused"):
         state = "draining" if control == "draining" else "paused"
+    elif boot_quarantined:
+        state = "paused"
+        control = control if control != "open" else "paused"
+        control_meta = {**control_meta, "boot_quarantine": True}
     elif hold is not None:
         state = "held"
     elif reservation is not None:
@@ -100,7 +105,10 @@ def brief(rep: dict, now: float | None = None) -> str:
     if state == "draining":
         parts.append("DRAINING (admit blocked)")
     elif state == "paused":
-        parts.append("PAUSED (admit blocked)")
+        if (rep.get("control_meta") or {}).get("boot_quarantine"):
+            parts.append("PAUSED (boot quarantine; admit blocked)")
+        else:
+            parts.append("PAUSED (admit blocked)")
     elif state == "free":
         parts.append("free")
     elif state == "held":

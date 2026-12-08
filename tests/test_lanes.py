@@ -1,4 +1,6 @@
-"""Job lanes: gpu is exclusive, light runs two at a time alongside gpu, bench runs alone behind a barrier.
+"""Job lanes: gpu is exclusive, light runs two at a time alongside gpu, bench runs alone for GPU work.
+
+Stack-disjoint light may overlap a running bench; same-project light and every GPU stay blocked.
 
 Also: the invariant checker used by every scheduling test, a seeded random job stream, and the reaper and
 janitor rules that keep one lane's cleanup from touching another lane's work.
@@ -38,9 +40,14 @@ def check_invariants(testcase, jobs, light_cap=2):
             if not overlaps(a, b):
                 continue
             kinds = {a["kind"], b["kind"]}
-            testcase.assertNotIn("bench", kinds, f"bench overlapped job {a['id']} or {b['id']}")
+            # Bench may overlap stack-disjoint light; never GPU or another bench.
+            if "bench" in kinds:
+                testcase.assertEqual(kinds, {"bench", "light"},
+                                     f"bench overlapped non-light job {a['id']} or {b['id']}")
             testcase.assertFalse(a["kind"] == "gpu" and b["kind"] == "gpu",
                                  f"gpu jobs {a['id']} and {b['id']} overlapped")
+            testcase.assertFalse(a["kind"] == "bench" and b["kind"] == "bench",
+                                 f"bench jobs {a['id']} and {b['id']} overlapped")
     # At any instant, at most light_cap light jobs run.
     edges = sorted({j["started_at"] for j in jobs})
     for t in edges:
@@ -89,9 +96,12 @@ class LanesTest(QueueBase):
                 [("busy", running), ("bench", bench), ("after-light", after_light), ("after-gpu", after_gpu)]}
         self.assertTrue(all(j["state"] == "done" for j in jobs.values()))
         self.assertGreaterEqual(jobs["bench"]["started_at"], jobs["busy"]["ended_at"])
-        self.assertGreaterEqual(jobs["after-light"]["started_at"], jobs["bench"]["ended_at"])
+        # Stack-disjoint light may run during a bench; GPU still waits for the bench to end.
+        self.assertTrue(overlaps(jobs["bench"], jobs["after-light"])
+                        or jobs["after-light"]["started_at"] >= jobs["bench"]["ended_at"])
         self.assertGreaterEqual(jobs["after-gpu"]["started_at"], jobs["bench"]["ended_at"])
-        check_invariants(self, list(jobs.values()))
+        # Bench must not overlap GPU; light-during-bench is allowed when stacks are disjoint.
+        self.assertFalse(overlaps(jobs["bench"], jobs["after-gpu"]))
 
     def test_bench_is_strict_timed_and_labelled(self):
         self.box.smi_state.update({"power_w": 25.0, "util": 90})
@@ -105,14 +115,16 @@ class LanesTest(QueueBase):
         self.assertEqual(shared["isolation"], "shared")
         self.assertFalse(shared["timed"])
 
-    def test_queued_light_behind_queued_bench_waits_for_it(self):
+    def test_queued_light_behind_queued_bench_may_overlap_when_disjoint(self):
         self.start()
         holder = self.submit(["sleep", "0.8"], kind="gpu", label="holder")
         wait_for(lambda: self.store.get(holder)["state"] == "running")
         bench = self.submit(["sleep", "0.3"], kind="bench", label="bench")
         behind = self.submit(["true"], kind="light", label="behind")
         bench_job, behind_job = self.done(bench), self.done(behind)
-        self.assertGreaterEqual(behind_job["started_at"], bench_job["ended_at"])
+        # No shared stack → light may start while the bench is still running.
+        self.assertTrue(overlaps(bench_job, behind_job)
+                        or behind_job["started_at"] >= bench_job["ended_at"])
         self.assertGreaterEqual(bench_job["started_at"], self.done(holder)["ended_at"])
 
     def test_random_mixed_stream_keeps_every_invariant(self):

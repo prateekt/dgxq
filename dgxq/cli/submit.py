@@ -95,6 +95,9 @@ def _needs(args, kind: str) -> dict:
         needs["crash-loop-guard"] = "--no-crash-loop-guard"
     if getattr(args, "override_breaker", False):
         needs["label-breaker"] = "--override-breaker"
+    # GPU/bench submits need the one-inflight gate; old daemons would silently thrash.
+    if kind in ("gpu", "bench") and getattr(args, "label", None):
+        needs["label-inflight"] = "-l/--label"
     return needs
 
 
@@ -371,15 +374,21 @@ def _follow_with_lease(job_id: int, lease: float) -> int:
     interval = max(1.0, lease / 3)
     beat_timeout = max(2.0, min(15.0, lease / 3))
 
-    def beat() -> None:
-        while not stop.wait(interval):
-            try:
-                api("POST", f"/v1/jobs/{job_id}/heartbeat", {}, timeout=beat_timeout)
-            except SystemExit as exc:
-                if exc.code in (EX_NOINPUT, EX_NOPERM, EX_USAGE):
-                    return
-                # Transient failure: stay alive and try again on the next beat.
+    def beat_once() -> None:
+        try:
+            api("POST", f"/v1/jobs/{job_id}/heartbeat", {}, timeout=beat_timeout)
+        except SystemExit as exc:
+            if exc.code in (EX_NOINPUT, EX_NOPERM, EX_USAGE):
+                stop.set()
 
+    def beat() -> None:
+        while not stop.is_set():
+            beat_once()
+            if stop.wait(interval):
+                return
+
+    # Beat immediately so a short lease cannot expire before the first interval tick.
+    beat_once()
     thread = threading.Thread(target=beat, daemon=True, name="dgxq-heartbeat")
     thread.start()
     try:
@@ -445,6 +454,16 @@ def follow(job_id: int, show_logs: bool, slice_s: float | None = None, offset: i
             if deadline is not None and time.monotonic() >= deadline and job["state"] not in ("done", "failed", "cancelled", "lost"):
                 break
         if job["state"] in ("done", "failed", "cancelled", "lost"):
+            # Final drain so EOF bytes that landed after the last poll are not dropped.
+            if show_logs:
+                for _ in range(8):
+                    chunk = api("GET", f"/v1/jobs/{job_id}/logs?offset={offset}")
+                    if chunk["data"]:
+                        sys.stdout.write(chunk["data"])
+                        sys.stdout.flush()
+                    if chunk["next"] == offset:
+                        break
+                    offset = chunk["next"]
             job = api("GET", f"/v1/jobs/{job_id}")
             _print_job_summary(job)
             return exit_code_for(job)

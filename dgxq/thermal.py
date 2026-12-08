@@ -170,25 +170,9 @@ class ThermalGuard:
             }
 
     def probe(self) -> dict:
-        """Fresh sensor reading for doctor. Also clears a stale gate_closed if all sensors are now cool."""
+        """Fresh sensor reading for doctor. Read-only: never mutates hysteresis, gate, or pause state."""
         split, temp = self._read_sensors()
         with self._lock:
-            if temp is not None and (self.gate_closed or self.hot_sources) and self.mode != "off":
-                gpu_c = split.get("gpu_c") if split else None
-                acpi_c = split.get("acpi_c") if split else None
-                still_hot = False
-                if split:
-                    if "gpu" in self.hot_sources and gpu_c is not None and gpu_c > self.gpu_low:
-                        still_hot = True
-                    if "acpi" in self.hot_sources and acpi_c is not None and acpi_c > self.cpu_low:
-                        still_hot = True
-                elif "sensor" in self.hot_sources and temp > self.low:
-                    still_hot = True
-                if not still_hot:
-                    self.hot_sources.clear()
-                    self._over_since.clear()
-                    self.gate_closed = False
-                    self._hot_alerted = False
             return {
                 "mode": self.mode,
                 "temp_c": temp,
@@ -391,7 +375,12 @@ class ThermalGuard:
         """Called from a job's monitor loop. Returns seconds of pause that ended on this call (usually 0)."""
         now = self.clock()
         temp = self._sample(now, job_id)
+        # A missing sensor must never leave a paused job stuck on SIGSTOP (watchdogs are suppressed while paused).
         if temp is None:
+            with self._lock:
+                was_paused = job_id in self.paused
+            if was_paused:
+                return self._resume(job_id, now, reason="sensor unreadable while paused")
             return 0.0
 
         do_pause = do_resume = False

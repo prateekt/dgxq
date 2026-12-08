@@ -153,9 +153,10 @@ class TargetCliTest(HttpQueue):
                 sent.append(body)
                 return {"id": 1, "state": "queued", "argv": ["true"], "label": "x", "kind": "gpu", "priority": 0,
                         "owner": "me", "project": None}
-            return {"daemon": {"capabilities": []}, "queued": [], "running_all": [], "running": None}
+            return {"daemon": {"capabilities": ["label-inflight"]}, "queued": [], "running_all": [], "running": None}
         with mock.patch.object(cli, "api", side_effect=fake_api):
-            self.run_cli("--target", "far", "submit", "-l", "x", "--", "true")
+            code, out, err = self.run_cli("--target", "far", "submit", "-l", "x", "--", "true")
+        self.assertEqual(code, 0, err)
         self.assertEqual(len(sent), 1)
         self.assertIsNone(sent[0]["cwd"], "this machine's directory means nothing there")
         self.assertEqual(sent[0]["env"], {}, "nor does this machine's PATH")

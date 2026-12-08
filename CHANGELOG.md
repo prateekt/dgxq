@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.16.0
+
+Production-ready after three audit passes: security, stuck-lane, deploy/stop, refuse bypass, then efficiency
+
+Fixed (P0)
+
+- **Cross-owner `/logs`**: owner/admin gate on job logs and session step logs (artifacts already gated).
+- **Thermal pause + sensor fail**: unreadable sample resumes SIGSTOP'd jobs; `probe()` is read-only (doctor cannot clear hysteresis).
+- **When-idle EXIT**: Ctrl-C before activate handoff resumes the queue (no sticky drain).
+- **Stop mid-compose**: daemon-stop aborts compose with a distinct reason; requeues without `stack_broken` cascade.
+- **Session handoff**: open sessions survive activate; next daemon resumes the hold loop.
+- **Bulk retry**: shares `refuse_submit` (inflight + stack_broken); dead override pop removed.
+- **Stall kill**: GPU util≥5% counts as activity (not only silent-warn).
+- **`strict_after`**: persisted in `submit_spec` before pop.
+
+Added / improved
+
+- Default GPU/bench stall 40m (`DGXQ_DEFAULT_STALL_TIMEOUT_S=0` disables).
+- Stdout nested `{"progress":{...}}` scrape when `$DGXQ_PROGRESS` is unused.
+- Stack-disjoint light during a running bench (same project still blocked).
+- Admin-only destructive stack routes; compose config fail refuses (not empty missing); NVML refuse re-marks sticky stack; freeness non-free under boot quarantine.
+
 ## 0.15.0
 
 Stop repeat-failure queue waste

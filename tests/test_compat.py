@@ -77,8 +77,24 @@ class OldDaemonTest(HttpQueue):
         self.assertIn("rollout", err)
 
     def test_plain_jobs_still_work_on_an_old_daemon(self):
-        code, err, posted = self.run_against_old("submit", "--timed", "--model", "m", "-l", "x", "--", "true")
-        self.assertEqual(code, 0)
+        # Labeled GPU submits need label-inflight (0.15+); advertise it so a "plain" timed job still queues.
+        daemon = {
+            "daemon": {"version": "0.1.0", "host": "spark",
+                       "capabilities": ["timed", "model", "label-inflight"]},
+            "queued": [], "running_all": [],
+        }
+        posted = []
+
+        def fake_api(method, path, body=None):
+            if method == "POST":
+                posted.append(path)
+                return {"id": 1, "label": "x", "state": "queued", "kind": "gpu", "priority": 0, "owner": "a@b",
+                        "project": "p", "model": "m", "timed": True}
+            return daemon
+
+        with mock.patch.object(cli, "api", side_effect=fake_api):
+            code, out, err = self.run_cli("submit", "--timed", "--model", "m", "-l", "x", "--", "true")
+        self.assertEqual(code, 0, err)
         self.assertEqual(posted, ["/v1/jobs"])
 
     def test_a_missing_endpoint_says_the_daemon_is_older(self):

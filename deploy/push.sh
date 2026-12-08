@@ -161,9 +161,9 @@ fi
 manifest="$(mktemp)"
 cleanup_stage() {
   rm -f "$manifest"
-  # If we drained for --when-idle but activate never runs (stage-only) or fails before activate's own drain,
-  # resume so the queue is not left draining. Activate resumes after a successful/failed swap itself.
-  if [ "$drained_for_idle" = 1 ] && [ "$ACTIVATE" = 0 ]; then
+  # If we drained for --when-idle but activate never claimed resume (Ctrl-C during wait/stage, or stage-only),
+  # open the queue again. Once activate is invoked we clear drained_for_idle so this trap does not race it.
+  if [ "$drained_for_idle" = 1 ]; then
     resume_remote
   fi
 }
@@ -211,18 +211,18 @@ if [ -z "$remote_script" ]; then
   exit 1
 fi
 scp -q "$repo/deploy/activate.sh" "$HOST:$remote_script"
+# Activate owns resume from here: clear so EXIT/Ctrl-C during the swap does not double-resume, and so a
+# failed activate below can still open the queue without the trap also racing.
+drained_for_idle=0
 set +e
 ssh "$HOST" "REMOTE_DIR=\"$REMOTE_DIR\" SHA=\"$sha\" HEALTH_WAIT_S=\"$HEALTH_WAIT_S\" HEALTH_POLL_S=\"$HEALTH_POLL_S\" DGXQ_DEPLOY_DRAINED=\"$deploy_drained_flag\" bash \"$remote_script\""
 rc=$?
 set -e
 ssh "$HOST" "rm -f \"$remote_script\"" || true
 # Activate owns resume on success. If it failed without resuming, open the queue again for when-idle deploys.
-if [ "$drained_for_idle" = 1 ]; then
-  drained_for_idle=0
-  if [ "$rc" -ne 0 ]; then
-    # Best-effort: activate may have LEFT DRAINED on purpose after a bad rollback; still try resume when
-    # the daemon answers and control is draining with no running work (sticky-drain incident 2026-12-07).
-    resume_remote || true
-  fi
+if [ "$deploy_drained_flag" = 1 ] && [ "$rc" -ne 0 ]; then
+  # Best-effort: activate may have LEFT DRAINED on purpose after a bad rollback; still try resume when
+  # the daemon answers and control is draining with no running work (sticky-drain incident 2026-12-07).
+  resume_remote || true
 fi
 exit "$rc"

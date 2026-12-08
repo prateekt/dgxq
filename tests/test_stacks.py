@@ -229,7 +229,8 @@ class AcquireTest(StackBase):
             {"Service": "ollama-init", "State": "exited", "ExitCode": 0, "Health": ""},
             {"Service": "api", "State": "running", "Health": "healthy"},
         ]
-        with mock.patch.object(stacks.docker, "compose_full", return_value=(1, "", "container p-ollama-init-1 exited (0)")), \
+        with mock.patch.object(stacks, "missing_images", return_value=[]), \
+             mock.patch.object(stacks.docker, "compose_full", return_value=(1, "", "container p-ollama-init-1 exited (0)")), \
              mock.patch.object(stacks.docker, "compose_rows", side_effect=[[], rows_after]):
             info = stacks.acquire(self.home, self.store, job, stack(), self.dir)
         self.assertTrue(info["started_now"])

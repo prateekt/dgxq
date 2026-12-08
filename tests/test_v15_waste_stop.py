@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import unittest
 
-from dgxq import CAPABILITIES, __version__, breaker, notify, preflight, server, triage
+from dgxq import CAPABILITIES, breaker, notify, preflight, server, triage
 from support.base import QueueBase
 
 
 class VersionTest(unittest.TestCase):
-    def test_version_015(self):
-        self.assertEqual(__version__, "0.15.0")
+    def test_version_capabilities_still_present(self):
+        # Version assertion lives in test_v16_production; keep capability regression here.
         for name in ("strict-after", "label-inflight", "label-breaker", "stack-unblock"):
             self.assertIn(name, CAPABILITIES)
 
@@ -63,7 +63,8 @@ class InFlightTest(QueueBase):
         self.assertIsNotNone(refusal)
         self.assertEqual(refusal["inflight"]["id"], first)
         self.assertIsNone(breaker.check_inflight(self.store, owner, label, kind="bench", override=True))
-        self.assertIsNone(breaker.check_inflight(self.store, owner, label, kind="bench", idem_key="k1"))
+        # idem_key alone does not exempt unless the inflight job shares that key (replay-only).
+        self.assertIsNotNone(breaker.check_inflight(self.store, owner, label, kind="bench", idem_key="k1"))
         self.assertIsNone(breaker.check_inflight(self.store, owner, label, kind="light"))
 
 

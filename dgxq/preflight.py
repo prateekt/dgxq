@@ -134,8 +134,8 @@ def check(job: dict, store=None) -> list[str]:
         else:
             # Refuse before queueing when images are absent and the job will not build on the GPU lane.
             if not stack.get("build"):
+                from . import stacks as stacks_mod
                 try:
-                    from . import stacks as stacks_mod
                     env_path = None
                     if stack.get("env_file"):
                         ef = Path(os.path.expanduser(stack["env_file"]))
@@ -147,8 +147,11 @@ def check(job: dict, store=None) -> list[str]:
                             f"({', '.join(missing[:4])}{'…' if len(missing) > 4 else ''}); "
                             f"run `dgxq stacks build {stack['project']} --file {file}` first "
                             f"(or pass --stack-build)")
-                except Exception:
-                    pass
+                except stacks_mod.StackError as exc:
+                    # Compose config failure must refuse (not look like "images OK / empty missing").
+                    problems.append(f"stack {stack['project']}: compose config failed: {exc}")
+                except Exception as exc:
+                    problems.append(f"stack {stack['project']}: could not check images: {exc}")
         if stack.get("env_file"):
             ef = Path(os.path.expanduser(stack["env_file"]))
             ef = ef if ef.is_absolute() else base / ef

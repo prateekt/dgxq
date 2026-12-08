@@ -235,14 +235,18 @@ def check_inflight(store, owner: str | None, label: str | None, *, override: boo
 
     Light jobs and held/workflow sessions are exempt — agents often submit many short helpers
     with a shared label. GPU/bench thrash is what burns the exclusive lane.
+    An idem_key only exempts when the inflight job is the same-key replay target — not any
+    submit that happens to carry an idempotency key.
     """
-    if override or idem_key or retry_of or session:
+    if override or retry_of or session:
         return None
     if (kind or "gpu") not in ("gpu", "bench"):
         return None
     other = inflight(store, owner, label)
     if other is None:
         return None
+    if idem_key and other.get("idem_key") == idem_key:
+        return None  # submit_checked will return the prior job
     return {
         "error": (
             f"label inflight: '{label}' already {other.get('state')} as #{other['id']}. "
@@ -270,6 +274,34 @@ def check_stack_broken(store, stack: dict | None) -> dict | None:
         ),
         "stack_broken": {"project": project, "job_id": broken_by},
     }
+
+
+def refuse_submit(store, body: dict, *, override: bool = False,
+                  enforce_inflight: bool = False) -> tuple[dict | None, int]:
+    """Single gate for label breaker, inflight, and sticky stack before enqueue.
+
+    Returns (payload, http_status) when refused, else (None, 0).
+    `enforce_inflight` ignores idem/retry/session exemptions (bulk retry must not skip them).
+    """
+    owner = body.get("owner")
+    label = body.get("label")
+    refusal = check(store, owner, label, override=override)
+    if refusal:
+        return refusal, 409
+    if enforce_inflight:
+        inflight_hit = check_inflight(
+            store, owner, label, override=override, kind=body.get("kind"))
+    else:
+        inflight_hit = check_inflight(
+            store, owner, label, override=override,
+            idem_key=body.get("idem_key"), kind=body.get("kind"),
+            session=body.get("session"), retry_of=body.get("retry_of"))
+    if inflight_hit:
+        return inflight_hit, 409
+    stack_hit = check_stack_broken(store, body.get("stack"))
+    if stack_hit:
+        return stack_hit, 422
+    return None, 0
 
 
 def stack_broken_key(project: str) -> str:

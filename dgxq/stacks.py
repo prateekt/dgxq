@@ -302,16 +302,20 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wante
                 f"--stack-recreate (or --allow-partial-stack to keep the old warn-only behavior)")
         # A fully-up stack, or an explicitly allowed partial stack, is used as it is.
         if up or (any_running and allow_partial):
-            if state and any(h["state"] == "running" for h in holders):
-                running_id = [h["id"] for h in holders if h["state"] == "running"][0]
+            # Digest/env must match whenever the stack is already up — not only when a running
+            # job holds it (queued holders or orphaned dgxq-started stacks still pin the compose).
+            if state and (up or any_running):
+                holder_id = next((h["id"] for h in holders if h["state"] == "running"), None)
+                holder_id = holder_id or next((h["id"] for h in holders), None)
+                held_by = f" (held by job {holder_id})" if holder_id is not None else ""
                 if state.get("compose_sha256") != digest:
                     raise StackError(
-                        f"stack {project} is running from a different compose file (held by job "
-                        f"{running_id}); wait for that job to finish")
+                        f"stack {project} is running from a different compose file{held_by}; "
+                        f"wait for holders to finish or recreate")
                 if (state.get("env_file") or None) != (env_file or None):
                     raise StackError(
-                        f"stack {project} is running with a different --stack-env-file (held by job "
-                        f"{running_id}); wait for that job to finish")
+                        f"stack {project} is running with a different --stack-env-file{held_by}; "
+                        f"wait for holders to finish or recreate")
             started_now = False
             ours = bool(state and state.get("started_by_dgxq"))
             if (up or any_running) and not state:
@@ -472,21 +476,24 @@ def listing(home, store) -> list[dict]:
     return rows
 
 
-def compose_image_names(project: str, compose_file: str, env_file: str | None = None) -> list[str] | None:
-    """Image names `docker compose config --images` reports, or None when docker/compose cannot answer."""
+def compose_image_names(project: str, compose_file: str, env_file: str | None = None) -> list[str]:
+    """Image names `docker compose config --images` reports. Raises StackError on compose config failure."""
     rc, out, err = docker.compose_full(project, compose_file, "config", ["--images"], timeout=60.0,
                                        env_file=env_file)
     if rc != 0:
-        return None
-    names = [line.strip() for line in (out or "").splitlines() if line.strip()]
-    return names
+        detail = (err or out or "no output").strip().splitlines()
+        why = "no response" if rc is None else f"exit {rc}"
+        raise StackError(
+            f"compose config failed for {project} ({why}): " + " | ".join(detail[-4:])[-400:])
+    return [line.strip() for line in (out or "").splitlines() if line.strip()]
 
 
 def missing_images(project: str, compose_file: str, env_file: str | None = None) -> list[str]:
-    """Local image tags the compose file needs that are not present. Empty when unknown or all present."""
+    """Local image tags the compose file needs that are not present. Empty when all present.
+
+    Raises StackError when compose config itself fails (must not look like 'no images missing').
+    """
     names = compose_image_names(project, compose_file, env_file)
-    if not names:
-        return []
     missing = []
     for name in names:
         if not docker.image_present(name):

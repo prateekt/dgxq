@@ -401,6 +401,11 @@ def validate_submission(body: dict, admin: bool = True) -> dict:
     stall = body.get("stall_timeout")
     if stall is not None and (not _is_finite_number(stall) or float(stall) <= 0):
         raise ValueError("stall_timeout must be a positive number of seconds")
+    if stall is None and clean["kind"] in ("gpu", "bench"):
+        # Default stall for exclusive-lane work; DGXQ_DEFAULT_STALL_TIMEOUT_S=0 disables.
+        default_stall = float(_env("DGXQ_DEFAULT_STALL_TIMEOUT_S", 40 * 60))
+        if default_stall > 0:
+            stall = default_stall
     clean["stall_timeout"] = stall
     idem = body.get("idem_key")
     if idem is not None and (not isinstance(idem, str) or not idem or len(idem) > 128):
@@ -666,40 +671,35 @@ class Handler(BaseHTTPRequestHandler):
         home = self.ctx.worker.home
         owner = body.get("owner")
         override_breaker = bool(body.pop("override_breaker", False))
-        body.pop("strict_after", None)  # gate already applied in validate_submission; not a DB column
         quota = int(_env("DGXQ_MAX_QUEUED_PER_OWNER", 50))
         rate = int(_env("DGXQ_MAX_SUBMITS_PER_MIN", 60))
         files = body.pop("_files", None)
+        # Persist strict_after in submit_spec before popping (not a DB column).
+        body["submit_spec"] = _build_submit_spec(body)
+        body.pop("strict_after", None)  # gate already applied in validate_submission; not a DB column
         # Label breaker / inflight / sticky stack: refuse before enqueue so agents do not burn the queue.
         if not body.get("check_only") and not body.get("dry_run"):
-            refusal = _breaker.check(store, owner, body.get("label"), override=override_breaker)
+            refusal, status = _breaker.refuse_submit(store, body, override=override_breaker)
             if refusal:
-                store.add_event(
-                    "warn", "label_breaker",
-                    f"refused submit of '{body.get('label')}' for {owner}: {refusal['breaker']['kind']} "
-                    f"x{refusal['breaker']['count']} (last #{refusal['breaker']['last_id']})",
-                    {"owner": owner, "label": body.get("label"), **refusal["breaker"]})
-                return self.send_json(409, refusal)
-            inflight = _breaker.check_inflight(
-                store, owner, body.get("label"), override=override_breaker,
-                idem_key=body.get("idem_key"), kind=body.get("kind"),
-                session=body.get("session"), retry_of=body.get("retry_of"))
-            if inflight:
-                store.add_event(
-                    "warn", "label_inflight",
-                    f"refused duplicate '{body.get('label')}' for {owner}: "
-                    f"#{inflight['inflight']['id']} still {inflight['inflight']['state']}",
-                    {"owner": owner, "label": body.get("label"), **inflight["inflight"]})
-                return self.send_json(409, inflight)
-            stack_refusal = _breaker.check_stack_broken(store, body.get("stack"))
-            if stack_refusal:
-                store.add_event(
-                    "warn", "stack_broken_refuse",
-                    f"refused submit needing {stack_refusal['stack_broken']['project']}: "
-                    f"blocked by #{stack_refusal['stack_broken']['job_id']}",
-                    {"owner": owner, "label": body.get("label"), **stack_refusal["stack_broken"]})
-                return self.send_json(422, stack_refusal)
-        body["submit_spec"] = _build_submit_spec(body)
+                if "breaker" in refusal:
+                    store.add_event(
+                        "warn", "label_breaker",
+                        f"refused submit of '{body.get('label')}' for {owner}: {refusal['breaker']['kind']} "
+                        f"x{refusal['breaker']['count']} (last #{refusal['breaker']['last_id']})",
+                        {"owner": owner, "label": body.get("label"), **refusal["breaker"]})
+                elif "inflight" in refusal:
+                    store.add_event(
+                        "warn", "label_inflight",
+                        f"refused duplicate '{body.get('label')}' for {owner}: "
+                        f"#{refusal['inflight']['id']} still {refusal['inflight']['state']}",
+                        {"owner": owner, "label": body.get("label"), **refusal["inflight"]})
+                elif "stack_broken" in refusal:
+                    store.add_event(
+                        "warn", "stack_broken_refuse",
+                        f"refused submit needing {refusal['stack_broken']['project']}: "
+                        f"blocked by #{refusal['stack_broken']['job_id']}",
+                        {"owner": owner, "label": body.get("label"), **refusal["stack_broken"]})
+                return self.send_json(status, refusal)
         try:
             staged = self._stage(store, home, body, files)
         except PermissionError as exc:
@@ -884,7 +884,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, whybusy.report(store))
             if method == "GET" and path == "/v1/free":
                 from . import freeness
-                return self.send_json(200, self.ctx.probes.get_or_compute("free", lambda: freeness.report(store)))
+                boot_q = (self.ctx.worker.boot.quarantine() is not None
+                          if self.ctx.worker is not None else False)
+                return self.send_json(200, self.ctx.probes.get_or_compute(
+                    "free", lambda: freeness.report(store, boot_quarantined=boot_q)))
             if method == "POST" and path == "/v1/hold":
                 name, admin = self.who()
                 if not admin:
@@ -995,6 +998,9 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/v1/stacks":
                 return self.send_json(200, {"stacks": stacks.listing(self.ctx.home or home_dir(), store)})
             if method == "POST" and path == "/v1/stacks/down":
+                _, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "stack down needs the admin token"})
                 body = self.read_json()
                 project = str(body.get("project") or "")
                 if not stacks.PROJECT_OK.match(project):
@@ -1014,6 +1020,9 @@ class Handler(BaseHTTPRequestHandler):
                                 {"project": project, **{k: result[k] for k in result if k != "project"}})
                 return self.send_json(200, result)
             if method == "POST" and path == "/v1/stacks/unblock":
+                _, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "stack unblock needs the admin token"})
                 body = self.read_json()
                 project = str(body.get("project") or "")
                 if not stacks.PROJECT_OK.match(project):
@@ -1026,6 +1035,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"project": project, "action": "unblocked", "was_job": was})
             if method == "POST" and path == "/v1/stacks/build":
                 # Build/pull images without claiming the GPU lane (callers should use light jobs / operators).
+                _, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "stack build needs the admin token"})
                 body = self.read_json()
                 project = str(body.get("project") or "")
                 if not stacks.PROJECT_OK.match(project):
@@ -1046,6 +1058,9 @@ class Handler(BaseHTTPRequestHandler):
                                 {"project": project, "build_s": info.get("build_s")})
                 return self.send_json(200, info)
             if method == "POST" and path == "/v1/stacks/recreate":
+                _, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "stack recreate needs the admin token"})
                 body = self.read_json()
                 project = str(body.get("project") or "")
                 if not stacks.PROJECT_OK.match(project):
@@ -1191,12 +1206,6 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, {"retried": results, "count": len(results), "dry_run": True})
                 for old in candidates:
                     try:
-                        refusal = _breaker.check(store, old.get("owner"), old.get("label"),
-                                                 override=override_breaker)
-                        if refusal:
-                            results.append({"id": old["id"], "label": old.get("label"),
-                                            "error": refusal["error"], "breaker": refusal.get("breaker")})
-                            continue
                         raw: dict = {}
                         spec = old.get("submit_spec") if isinstance(old.get("submit_spec"), dict) else {}
                         positive_optional = {"lease_s", "max_wait", "stall_timeout", "timeout"}
@@ -1231,10 +1240,18 @@ class Handler(BaseHTTPRequestHandler):
                         raw.pop("after_ids", None)
                         raw.pop("after_any_ids", None)
                         clean = validate_submission(raw, admin=admin)
-                        clean["override_breaker"] = override_breaker
-                        clean.pop("override_breaker", None)
                         clean.pop("_files", None)
                         clean["submit_spec"] = _build_submit_spec(clean)
+                        # Same refuse path as submit_job; enforce inflight even for retry_of.
+                        refusal, _status = _breaker.refuse_submit(
+                            store, clean, override=override_breaker, enforce_inflight=True)
+                        if refusal:
+                            entry = {"id": old["id"], "label": old.get("label"), "error": refusal["error"]}
+                            for key in ("breaker", "inflight", "stack_broken"):
+                                if key in refusal:
+                                    entry[key] = refusal[key]
+                            results.append(entry)
+                            continue
                         job_id, prior, err_kind = store.submit_checked(
                             idem_window_s=IDEM_WINDOW_S,
                             max_queued=int(_env("DGXQ_MAX_QUEUED_PER_OWNER", 50)),
@@ -1347,6 +1364,10 @@ class Handler(BaseHTTPRequestHandler):
                         })
                     return self.send_json(200, {"artifacts": ergonomics.artifacts(job.get("job_dir"))})
                 if match.group(2) == "/logs" and method == "GET":
+                    name, admin = self.who()
+                    if not admin and job.get("owner") != name:
+                        return self.send_json(403, {
+                            "error": f"logs of job {job_id} belong to {job.get('owner') or 'admin'}"})
                     raw_tail = query.get("tail", [None])[0]
                     tail = int(raw_tail) if raw_tail is not None else None
                     if tail is not None and tail < 0:
@@ -1618,6 +1639,9 @@ class Handler(BaseHTTPRequestHandler):
             if step is None or step["job_id"] != job_id:
                 return self.send_json(404, {"error": f"no step {step_id} in session {job_id}"})
             if match.group(4) == "/logs":
+                if not admin and job.get("owner") != name:
+                    return self.send_json(403, {
+                        "error": f"logs of session {job_id} belong to {job.get('owner') or 'admin'}"})
                 return self._send_step_logs(step, int(query.get("offset", ["0"])[0]))
             return self.send_json(200, _redact_step(step))
         return self.send_json(404, {"error": "not found"})

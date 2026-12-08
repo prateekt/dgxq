@@ -423,8 +423,8 @@ class BenchRun:
         if not ok:
             self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
             return False, reason
-        # Check for blocking stacks BEFORE unloading models so a held session's stack fails fast without
-        # needlessly evicting a resident 122B model.
+        # Quiet → cool → re-quiet → unload: never unload a 122B while the box is still noisy/hot,
+        # and re-check quiet after cool so a late foreign process cannot sneak in.
         own = [(self.job.get("stack") or {}).get("project")]
         allow = [p for p in own if p]
         if (not self.job.get("allow_noisy")
@@ -435,7 +435,11 @@ class BenchRun:
                 self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
                 if not ok:
                     return False, reason
-        ok, reason = self.unload_others()
+        ok, reason = self.wait_quiet()
+        if not ok:
+            self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
+            return False, reason
+        ok, reason = self.wait_cool()
         if not ok:
             self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
             return False, reason
@@ -443,7 +447,7 @@ class BenchRun:
         if not ok:
             self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
             return False, reason
-        ok, reason = self.wait_cool()
+        ok, reason = self.unload_others()
         self.report["timings"]["preflight_s"] = round(time.monotonic() - t0, 3)
         if not ok:
             return False, reason

@@ -27,6 +27,14 @@ def apply(args) -> list[str]:
     preset = PRESETS.get(name)
     if preset is None:
         raise ValueError(f"unknown preset {name!r} (known: {', '.join(sorted(PRESETS))})")
+    explicit_stack = getattr(args, "needs_stack", None)
+    # An explicit --needs-stack that is not the preset's compose must not inherit the preset project.
+    if (explicit_stack is not None and explicit_stack != preset.get("needs_stack")
+            and getattr(args, "stack_project", None) is None):
+        raise ValueError(
+            f"--preset {name} uses compose {preset.get('needs_stack')!r} as project "
+            f"{preset.get('stack_project')!r}; with a different --needs-stack pass "
+            f"--stack-project NAME explicitly")
     filled = []
     for field in ("needs_stack", "stack_project", "stack_wait"):
         if getattr(args, field, None) is None:

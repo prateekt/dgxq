@@ -10,9 +10,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from pathlib import Path
 
 FRESH_S = 600.0  # a report older than this gives no ETA
+_JSON_OBJECT = re.compile(rb"\{[^{}]{0,800}\}")
 
 
 def parse(text: str, now: float) -> dict | None:
@@ -21,8 +23,16 @@ def parse(text: str, now: float) -> dict | None:
         raw = json.loads(text)
     except (ValueError, TypeError):
         return None
+    return _from_obj(raw, now)
+
+
+def _from_obj(raw, now: float) -> dict | None:
     if not isinstance(raw, dict):
         return None
+    # Nested {"progress": {...}} (common in mirror/eval stdout) unwraps once.
+    nested = raw.get("progress")
+    if isinstance(nested, dict) and not any(k in raw for k in ("percent", "done", "total", "message")):
+        raw = nested
     percent = raw.get("percent")
     done, total = raw.get("done"), raw.get("total")
     if percent is None and _num(done) and _num(total) and total > 0:
@@ -36,6 +46,36 @@ def parse(text: str, now: float) -> dict | None:
     if _num(done) and _num(total) and total > 0:
         out["done"], out["total"] = float(done), float(total)
     return out
+
+
+def scrape_log(path, offset: int, now: float, *, max_bytes: int = 64_000) -> tuple[dict | None, int]:
+    """Scan new log bytes for a JSON object that looks like a progress report.
+
+    Returns (report_or_None, new_offset). Explicit $DGXQ_PROGRESS file writes still win in the worker.
+    Only whole-line-ish brace objects are considered — no unstructured prose parsing.
+    """
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, 2)
+            size = handle.tell()
+            start = max(0, min(max(offset, 0), size))
+            if size - start > max_bytes:
+                start = size - max_bytes
+            handle.seek(start)
+            data = handle.read(max_bytes)
+    except OSError:
+        return None, offset
+    new_offset = start + len(data)
+    report = None
+    for match in _JSON_OBJECT.finditer(data):
+        try:
+            text = match.group(0).decode("utf-8", errors="replace")
+        except Exception:
+            continue
+        hit = parse(text, now)
+        if hit is not None:
+            report = hit  # last progress-looking object in the window wins
+    return report, new_offset
 
 
 def _num(value) -> bool:

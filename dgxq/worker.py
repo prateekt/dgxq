@@ -3,7 +3,8 @@
 - bench: strict isolation. Runs alone. A queued bench is a barrier: nothing behind it starts until it has
   run, and nothing runs alongside it.
 - gpu (default): one at a time, exclusive use of the GPU.
-- light (--no-gpu): up to DGXQ_LIGHT_CONCURRENCY at a time (default 2), may overlap a gpu job, never a bench.
+- light (--no-gpu): up to DGXQ_LIGHT_CONCURRENCY at a time (default 2), may overlap a gpu job and a
+  stack-disjoint bench (same compose project still blocked).
 
 Every job runs in its own process group in its own thread. Each job gets: a snapshot of what was resident
 before it started, admission checks (GPU health, memory, disk), a monitor loop (timeout, cancel, stall, log
@@ -281,8 +282,12 @@ class Worker(threading.Thread):
         Reaping happens after every decision, so no stale job looks like a live neighbour.
         """
         stale = self.store.running()
-        adopt, finished, lost = [], [], []
+        adopt, finished, lost, resume_sessions = [], [], [], []
         for job in stale:
+            if job.get("session"):
+                # Sessions have no host pid/exit_file; resume the open loop instead of marking lost.
+                resume_sessions.append(job)
+                continue
             alive = bool(job["pid"]) and pid_alive(job["pid"], job["pid_start"])
             rec = read_exit(job.get("exit_file"))
             if alive and job.get("exit_file") and job["kind"] != "bench":
@@ -335,6 +340,13 @@ class Worker(threading.Thread):
                                  {"job": job["id"]})
             with self.lock:
                 self._start_thread(job, self._run_adopted, f"dgxq-adopt-{job['id']}")
+        for job in resume_sessions:
+            log(f"job {job['id']}: resuming session after daemon restart")
+            self.store.add_event("info", "session_resumed",
+                                 f"session {job['id']} resumed after daemon restart",
+                                 {"job": job["id"]})
+            with self.lock:
+                self._start_thread(job, self._run_session_resume, f"dgxq-session-{job['id']}")
         if hasattr(self.store, "reconcile_session_steps"):
             self.store.reconcile_session_steps()
 
@@ -424,7 +436,20 @@ class Worker(threading.Thread):
                         started.append(job["id"])
                     break
                 if "bench" in busy.values():
-                    break
+                    # Stack-disjoint light (and holds) may run during a bench; same-project light and
+                    # every GPU/bench stay blocked. Continue scanning so lights behind a queued GPU can start.
+                    if kind != "light":
+                        continue
+                    bench_projects = set()
+                    for jid, lane in busy.items():
+                        if lane != "bench":
+                            continue
+                        bj = self.store.get(jid) or {}
+                        bp = (bj.get("stack") or {}).get("project") if isinstance(bj.get("stack"), dict) else None
+                        if bp:
+                            bench_projects.add(bp)
+                    if project and project in bench_projects:
+                        continue
                 if held:
                     if sum(1 for k in busy.values() if k == "hold") >= self.hold_cap:
                         continue
@@ -443,6 +468,10 @@ class Worker(threading.Thread):
 
     def _start(self, job: dict) -> bool:
         """Claim a queued job and run it in its own thread. Caller holds self.lock."""
+        # Re-check under the schedule lock so a drain that landed after schedule()'s open snapshot
+        # cannot still claim (drain race).
+        if self.store.control_state() != "open":
+            return False
         if not self.store.claim(job["id"]):
             return False  # cancelled or started elsewhere
         self._start_thread(job, self._run_job, f"dgxq-job-{job['id']}")
@@ -622,8 +651,14 @@ class Worker(threading.Thread):
     def job_dir(self, job_id: int) -> Path:
         return self.log_dir.parent / "jobs" / str(job_id)
 
-    def _stop_wanted(self, job_id: int) -> bool:
-        return self.store.is_cancel_requested(job_id) or self.stopping.is_set()
+    def _stop_wanted(self, job_id: int):
+        """Truthy when compose/up should abort. Returns a reason string for daemon stop so stack failures
+        are not mistaken for broken stacks; True for an explicit job cancel."""
+        if self.store.is_cancel_requested(job_id):
+            return True
+        if self.stopping.is_set():
+            return "daemon stopping"
+        return False
 
     def execute(self, job: dict) -> None:
         job_id = job["id"]
@@ -759,6 +794,10 @@ class Worker(threading.Thread):
                     ended_at = self.store.clock()
                 run_s = time.monotonic() - run_started
                 phases["run_s"] = round(run_s, 3)
+                if state == "handoff":
+                    # Leave the session job running; the next daemon resumes run_session.
+                    self._handed_off(job_id, None)
+                    return
 
             if ended_at is None:
                 run_started = time.monotonic()
@@ -882,6 +921,17 @@ class Worker(threading.Thread):
                 self.store.finish(job_id, "cancelled", None, self.store.cancel_reason(job_id),
                                   ended_at=self.store.clock())
                 return None
+            # Daemon stop/activate mid compose-up is not a sticky stack failure: put the job back on the
+            # queue so the next daemon retries acquire, and do not cascade-cancel the fleet.
+            detail = str(exc)
+            if self.stopping.is_set() or "daemon stopping" in detail.lower():
+                self.store.requeue(job_id, "daemon stopped during stack acquire")
+                self.store.add_event(
+                    "info", "stack_acquire_interrupted",
+                    f"job {job_id}: stack acquire interrupted by daemon stop; requeued",
+                    {"job": job_id, "detail": detail[:300]})
+                log(f"job {job_id}: stack acquire interrupted by daemon stop; requeued")
+                return None
             reason = f"stack: {exc}"
             self.store.update(job_id, tag="setup_failure")
             self.store.finish(job_id, "failed", None, reason, reason_tail=str(exc)[-2000:],
@@ -913,6 +963,8 @@ class Worker(threading.Thread):
             self.store.finish(job_id, "failed", None, reason, reason_tail=reason[-2000:],
                               ended_at=self.store.clock())
             self.store.add_event("warn", "stack_nvml", f"job {job_id}: {reason}"[:300], {"job": job_id})
+            breaker.mark_stack_broken(self.store, info["project"], job_id)
+            breaker.cancel_queued_for_stack(self.store, info["project"], job_id)
             log(f"job {job_id} {reason}")
             return None
         if self.store.is_cancel_requested(job_id):
@@ -992,6 +1044,44 @@ class Worker(threading.Thread):
         log(f"job {job_id}: daemon stopping, leaving pid {pid} running for the next daemon to adopt")
         self.store.add_event("info", "job_handed_off", f"job {job_id} left running across a daemon stop",
                              {"job": job_id, "pid": pid})
+
+    def _run_session_resume(self, job: dict) -> None:
+        """Resume an open session after activate/restart without re-admitting or re-acquiring the stack."""
+        job_id = job["id"]
+        try:
+            fresh = self.store.get(job_id) or job
+            job_dir = Path(fresh.get("job_dir") or self.job_dir(job_id))
+            job_dir.mkdir(parents=True, exist_ok=True)
+            log_path = self.log_path(job_id)
+            self.store.lose_running_session_steps(job_id, "daemon restarted")
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("DGXQ_WEBHOOK_URL", "DGXQ_TOKEN", "DGXQ_TOKEN_FILE", "DGXQ_GITHUB_TOKEN_FILE")}
+            env.update(fresh.get("env") or {})
+            env["DGXQ_JOB_ID"] = str(job_id)
+            env["DGXQ_LABEL"] = fresh.get("label") or ""
+            env["DGXQ_PROJECT"] = fresh.get("project") or ""
+            env["DGXQ_JOB_DIR"] = str(job_dir)
+            env["DGXQ_STAGE_FILE"] = str(job_dir / "stages.jsonl")
+            env["DGXQ_PROGRESS"] = str(job_dir / "progress.json")
+            env["DGXQ_CHECKPOINT"] = str(job_dir / "checkpoint.json")
+            cwd = os.path.expanduser(fresh["cwd"]) if fresh.get("cwd") else None
+            exit_code, state, reason = sessions.run_session(
+                self, fresh, job_dir, env, cwd, log_path)
+            if state == "handoff":
+                self._handed_off(job_id, None)
+                return
+            ended_at = self.store.clock()
+            snap = fresh.get("snapshot") or {"models": {}, "containers": [], "docker": False}
+            self._finalize(fresh, snap, state, reason, exit_code, ended_at, {"resumed": True}, {}, None, 0.0,
+                           log_path, keep_warm=(state == "done"))
+        except Exception as exc:
+            log(f"job {job_id}: session resume error: {exc!r}")
+            self.store.finish(job_id, "failed", None, f"session resume error: {exc!r}")
+        finally:
+            with self.lock:
+                self.active.pop(job_id, None)
+                self.threads.pop(job_id, None)
+            self.wake.set()
 
     def _run_adopted(self, job: dict) -> None:
         """Wait for a job a previous daemon started, then finish it like any other job."""
@@ -1206,6 +1296,7 @@ class Worker(threading.Thread):
         run_floor_grace_s = common.run_mem_floor_grace_s()
         started = time.monotonic()
         progress_state = {"path": self.job_dir(job_id) / "progress.json", "mtime": None, "wrote": 0.0}
+        scrape_state = {"offset": 0, "wrote": 0.0}
         stall_hold = started  # no stall check before this time: a thermal resume restarts the idle clock
         log_seen, log_changed = None, started  # idle time is measured on the monotonic clock, not file mtimes
         low_mem_since: float | None = None
@@ -1247,7 +1338,17 @@ class Worker(threading.Thread):
                     stop_reason = ("lost", "daemon stopped while a bench was running (a bench cannot be adopted)")
                 elif (stall_s and not paused and now > stall_hold and now - started > stall_s
                       and (now - log_changed) > stall_s):
-                    stop_reason = ("failed", f"stalled: no output for {stall_s:.0f}s")
+                    # Quiet GPU/bench compute with util>=5% and elevated draw is activity (same as
+                    # log/progress). Util alone is not enough: idle boxes and test harnesses often
+                    # report a non-zero util with near-idle power.
+                    busy_gpu = False
+                    if (job.get("kind") or "gpu") in ("gpu", "bench"):
+                        tel = sysinfo.gpu_telemetry() or {}
+                        if (tel.get("util") or 0) >= 5 and (tel.get("power_w") or 0) >= 40:
+                            busy_gpu = True
+                            log_changed = now
+                    if not busy_gpu:
+                        stop_reason = ("failed", f"stalled: no output for {stall_s:.0f}s")
                 elif self._log_size(log_path) > max_log:
                     stop_reason = ("failed", f"log size cap exceeded ({max_log / 1048576:.0f} MB)")
                 elif not paused and now - crash_checked >= crash_poll_s:
@@ -1256,7 +1357,8 @@ class Worker(threading.Thread):
                     if cl_reason:
                         info["crash_loop"] = cl_detail
                         stop_reason = ("failed", cl_reason)
-                if stop_reason is None and run_floor > 0:
+                # Memory watchdog skips while thermally paused (SIGSTOP holds RSS; avail is misleading).
+                if stop_reason is None and run_floor > 0 and not paused:
                     avail = sysinfo.mem_available_mb()
                     if avail is not None and avail < run_floor:
                         in_grace = (now - started) < run_floor_grace_s
@@ -1278,23 +1380,28 @@ class Worker(threading.Thread):
                                            f"memory watchdog: {avail:.0f} MB available, floor {run_floor:.0f} MB")
                     else:
                         low_mem_since = None
+                elif paused:
+                    low_mem_since = None
                 if stop_reason:
                     self.thermal.release(job_id)  # a stopped group cannot act on SIGTERM until it continues
                     self.terminate(proc)
                     rc = proc.poll()
                     break
-                if self._poll_progress(job_id, progress_state):
+                explicit_progress = self._poll_progress(job_id, progress_state)
+                if explicit_progress:
+                    log_changed = time.monotonic()
+                elif self._scrape_progress(job_id, log_path, scrape_state):
                     log_changed = time.monotonic()
                 seen = self._log_stamp(log_path)
                 if seen != log_seen:
                     log_seen, log_changed = seen, time.monotonic()
                 if (not silent_warned and silent_warn_s > 0 and not paused
                         and now > stall_hold and (now - log_changed) >= silent_warn_s):
-                    # Check GPU utilization before warning on GPU/bench runs so quiet compute loops don't false-warn.
+                    # Same busy-GPU rule as the stall kill: util alone must not suppress the warn.
                     busy_gpu = False
                     if (job.get("kind") or "gpu") in ("gpu", "bench"):
-                        tel = sysinfo.gpu_telemetry()
-                        if tel and (tel.get("util") or 0) >= 5:
+                        tel = sysinfo.gpu_telemetry() or {}
+                        if (tel.get("util") or 0) >= 5 and (tel.get("power_w") or 0) >= 40:
                             busy_gpu = True
                             log_changed = now
                     if not busy_gpu:
@@ -1346,15 +1453,29 @@ class Worker(threading.Thread):
             mtime = state["path"].stat().st_mtime_ns
             if mtime == state["mtime"] or time.monotonic() - state["wrote"] < 1.0:
                 return False
+            report = progress.parse(state["path"].read_text(errors="replace")[:4000], self.store.clock())
+            if not report:
+                return False
+            # Only advance mtime/rate-limit after a successful parse so a corrupt write does not
+            # suppress the next valid report within the 1s window.
             state["mtime"] = mtime
             state["wrote"] = time.monotonic()
-            report = progress.parse(state["path"].read_text(errors="replace")[:4000], self.store.clock())
-            if report:
-                self.store.update(job_id, progress=report)
-                return True
+            self.store.update(job_id, progress=report)
+            return True
         except (OSError, ValueError):
             pass
         return False
+
+    def _scrape_progress(self, job_id, log_path, state) -> bool:
+        """Pull nested JSON progress from stdout when the job never wrote $DGXQ_PROGRESS. Rate-limited."""
+        if time.monotonic() - state["wrote"] < 2.0:
+            return False
+        report, state["offset"] = progress.scrape_log(log_path, state["offset"], self.store.clock())
+        if not report:
+            return False
+        state["wrote"] = time.monotonic()
+        self.store.update(job_id, progress=report)
+        return True
 
     @staticmethod
     def _log_size(path: Path) -> int:

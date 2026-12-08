@@ -64,7 +64,7 @@ dgxq run --no-gpu -l my-tests --cwd ~/plato -- pytest -q
 |---|---|---|---|
 | Strict benchmark | `--bench` | any reported power, runtime, RAM, or performance number | alone: nothing else starts while it is queued or running |
 | GPU work | none | model loads, inference, training, evals | one at a time on the GPU |
-| Non-GPU work | `--no-gpu` | model pulls, downloads, lints, unit tests, file processing | alongside GPU work (small cap), never alongside a bench |
+| Non-GPU work | `--no-gpu` | model pulls, downloads, lints, unit tests, file processing | alongside GPU work (small cap); stack-disjoint light may run during a bench (same compose project still blocked) |
 
 `--bench` and `--no-gpu` cannot be combined. If unsure whether the number will be reported, use `--bench`.
 
@@ -121,7 +121,7 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq fit MODEL [--extra-mb N] [--url URL] [--json]` | would the model fit in the memory free now? Exit 0 fits or already loaded, 1 does not fit, 66 not installed, 69 no endpoint answered. Use `--extra-mb` for context room. Run it before you queue a big model, it is the rule admission applies |
 | `dgxq pull MODEL [--url URL] [--no-wait]` | download a model as a queued no-GPU job (it runs beside GPU work, not beside a bench) and follow its log. Never `ollama pull` on the Spark yourself |
 | `dgxq usage [--since 7d] [--by project\|owner\|label\|kind\|model] [--rate PRICE] [--json] [--csv]` | GPU-hours, energy and energy above idle by project, owner and so on. It states how much of the GPU time had power measured (only `--timed` and `--bench` jobs do), so say that coverage when you quote an energy figure |
-| `dgxq progress PERCENT [-m TEXT]`, `dgxq progress --done N --total M` | inside a job: report how far along it is. `dgxq status` shows it and the queue uses it for the ETA. Outside a job it does nothing, so a script can call it unconditionally. Without the client, write `{"percent": 42, "message": "decoding"}` to `$DGXQ_PROGRESS` |
+| `dgxq progress PERCENT [-m TEXT]`, `dgxq progress --done N --total M` | inside a job: report how far along it is. Prefer writing `$DGXQ_PROGRESS` (or this command). The worker also scrapes nested JSON `{"progress":{...}}` from stdout when the file is unused. Progress, log output, and GPU util≥5% all count as activity for stall detection |
 | `dgxq reserve --for 2h [--in 30m] --reason TEXT`, `dgxq reserve`, `dgxq reserve --release ID` | book the GPU for a window: other owners' gpu and bench jobs wait, yours run, light jobs are unaffected, and a running job is never stopped. A job whose history says it cannot finish before a window opens waits for it. `dgxq free` then exits 24. Owners get at most 12 h and 3 windows. Release it when you are done |
 | `dgxq stacks [list] [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
 | `dgxq stacks down PROJECT [--force] [--file COMPOSE]` | tear down a compose project and clear dgxq stack state. Refuses while a running job holds it unless `--force` |
@@ -151,7 +151,7 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `--project NAME`, `--owner NAME` | default to the git repo or directory name, and `user@host` |
 | `--priority N` | higher runs first (default 0) |
 | `--timeout S` | kill the job after S seconds (a per-lane default applies) |
-| `--stall-timeout S` | kill the job when its log is silent for S seconds |
+| `--stall-timeout S` | kill the job when its log/progress/GPU util is silent for S seconds. GPU/bench default 40m (`DGXQ_DEFAULT_STALL_TIMEOUT_S=0` disables) |
 | `--model NAME` | Ollama model the job needs. Its loaded state is recorded and restored |
 | `--ollama-url URL` | Ollama endpoint on the Spark for `--model` (default `http://127.0.0.1:11434`) |
 | `--keep-warm S` | leave `--model` resident S seconds after the job (needs `--model`) so the next job on it does not reload it |
@@ -271,7 +271,7 @@ dgxq session end <id>                        # release it; then read dgxq report
 - `--reason` is required and shows in `dgxq status` as `HELD until released (reason, time left)`, so everyone knows who has it and why.
 - Limits: `--ttl` default 4 h, at most 12 h (`DGXQ_SESSION_HOLD_MAX_S`); two held sessions per owner (`DGXQ_SESSION_HOLD_MAX_ACTIVE`). A `hold_expiring` event and a note after `session exec` warn before it ends. There is no extend: extract, end, and start a new one.
 - `dgxq report <id>` shows a Steps table with each step's time and exit code, and the stage table shows time and power per step. Results and metrics are part of the job: read them there.
-- A daemon restart (a deploy) ends held sessions, so extract before you ask for a deploy. A queued deploy waits behind a hold.
+- Activate handoff keeps held/open sessions across a deploy (0.16+). Still extract anything you need before you ask for a deploy if you are unsure of the daemon version. A queued when-idle deploy waits behind running and queued work (including holds that own the GPU lane).
 - A held session does not run a GPU job. For GPU work use a normal session or a job.
 
 ## Etiquette
@@ -314,7 +314,7 @@ dgxq session end <id>                        # release it; then read dgxq report
 
 Most overnight “invalid benches” are **failed jobs** (app/schema/`/tmp`/certs) or cascade cancels — not power sampling lying.
 
-**Do not thrash.** The label breaker refuses after **3 same-family** failures **or 4 any-kind** failures in 2h. A second concurrent submit of the same label is refused. Renaming `foo-v2`…`v5` is not a fix. Sticky `stack_broken` **refuses submit** (422) until `stacks unblock` / recreate — do not blind-resubmit. Hard `--after` on GPU/bench needs `--strict-after`; overnight fleets use **`--after-any` only**.
+**Do not thrash.** The label breaker refuses after **3 same-family** failures **or 4 any-kind** failures in 2h. A second concurrent submit of the same label is refused (0.16: one `refuse_submit` path; bulk retry honors inflight + stack_broken). Renaming `foo-v2`…`v5` is not a fix. Sticky `stack_broken` **refuses submit** (422) until `stacks unblock` / recreate — do not blind-resubmit. Hard `--after` on GPU/bench needs `--strict-after`; overnight fleets use **`--after-any` only**. Destructive `stacks down/recreate/build/unblock` need the admin token. Job/session logs are owner-gated (same as artifacts).
 
 ```bash
 dgxq status --brief && dgxq doctor --json   # must NOT say DRAINING/PAUSED; doctor control must be open

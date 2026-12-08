@@ -204,7 +204,7 @@ class SessionLifecycleTest(HttpQueue):
         self.assertEqual(job2["state"], "cancelled")
         self.assertEqual(self.store.get_session_step(step_id2)["state"], "cancelled")
 
-    def test_daemon_stop_closes_open_session_and_in_flight_step_cleanly(self):
+    def test_daemon_stop_hands_off_open_session_and_ends_in_flight_step(self):
         self.start()
         code, out, _ = self.run_cli("session", "start", "-l", "stop-mid-step", "--idle", "30s", "--ttl", "60s", "--wait")
         self.assertEqual(code, 0)
@@ -214,9 +214,12 @@ class SessionLifecycleTest(HttpQueue):
         step_id = int(step_out.strip())
         wait_for(lambda: self.store.get_session_step(step_id)["state"] == "running")
         self.worker.stop()
-        job = self.done(sid, timeout=15)
-        self.assertEqual(job["state"], "lost")
+        wait_for(lambda: self.store.get_session_step(step_id)["state"] in ("lost", "done", "failed", "cancelled"),
+                 timeout=15)
+        # Session itself hands off (stays running) so activate can resume the hold.
+        self.assertEqual(self.store.get(sid)["state"], "running")
         self.assertEqual(self.store.get_session_step(step_id)["state"], "lost")
+        self.assertTrue(any(e["kind"] == "job_handed_off" for e in self.store.events(limit=50)))
 
     def test_another_owner_cannot_exec_or_end_someone_elses_session(self):
         self.start()

@@ -288,10 +288,19 @@ class PresetAndNotifyTest(unittest.TestCase):
         self.assertEqual(sorted(filled), ["needs-stack", "stack-project", "stack-wait"])
 
     def test_an_explicit_flag_wins_over_the_preset(self):
-        args = argparse.Namespace(preset="privacy", needs_stack="mine.yaml", stack_project=None, stack_wait=60.0)
+        args = argparse.Namespace(preset="privacy", needs_stack="mine.yaml",
+                                  stack_project="mine-proj", stack_wait=60.0)
         presets.apply(args)
         self.assertEqual(args.needs_stack, "mine.yaml")
+        self.assertEqual(args.stack_project, "mine-proj")
         self.assertEqual(args.stack_wait, 60.0)
+
+    def test_mismatched_needs_stack_without_project_is_refused(self):
+        args = argparse.Namespace(preset="privacy", needs_stack="mine.yaml",
+                                  stack_project=None, stack_wait=60.0)
+        with self.assertRaises(ValueError) as ctx:
+            presets.apply(args)
+        self.assertIn("stack-project", str(ctx.exception))
 
     def test_an_unknown_preset_is_an_error(self):
         with self.assertRaises(ValueError):

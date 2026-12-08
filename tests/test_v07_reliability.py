@@ -320,14 +320,16 @@ class Track2ConcurrencySessionsThermalTest(unittest.TestCase):
         self.assertEqual(unpaused, ["c1"])
         self.assertTrue(any(e["kind"] == "thermal_pause_ineffective" for e in db.events(limit=20)))
 
-        # Sensor vanishes -> hot_sources clears and gate opens cleanly when cool
+        # Sensor vanishes -> sampling (not probe) clears hot_sources; probe stays read-only
         temps["gpu_c"] = None
         temps["acpi_c"] = 50.0
         clock[0] += 1.0
-        guard.probe()
+        before_probe = sorted(guard.hot_sources)
+        guard.probe()  # must not mutate hysteresis
+        self.assertEqual(sorted(guard.hot_sources), before_probe)
+        guard.start_blocked()  # samples and clears vanished GPU source
         snap = guard.snapshot()
-        self.assertFalse(snap["start_gate_closed"])
-        self.assertEqual(snap["hot_sources"], [])
+        self.assertNotIn("gpu", snap["hot_sources"])
 
 
 class Track3CliPreflightBenchOllamaTest(unittest.TestCase):

@@ -81,8 +81,12 @@ def fit(model: str, url: str | None = None, extra_mb: float = 0.0) -> dict:
 
 
 def admission_refusal(model: str, url: str | None = None) -> str | None:
-    """The refusal text job admission gives, or None. One rule for the check and for `dgxq fit`."""
-    for endpoint in ollama.endpoints(url):
+    """The refusal text job admission gives, or None. One rule for the check and for `dgxq fit`.
+
+    When the job names an ollama_url, only that endpoint is considered — never "any endpoint fits".
+    """
+    endpoints = [url.rstrip("/")] if url else ollama.endpoints()
+    for endpoint in endpoints:
         report = fit(model, endpoint)
         if report["verdict"] == "does_not_fit":
             return f"model {model} needs {report['size_mb']} MB, {report['available_mb']} MB available"

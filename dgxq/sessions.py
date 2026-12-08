@@ -267,6 +267,7 @@ def _run_step(worker, job: dict, step: dict, job_dir: Path, env: dict, default_c
                 log_changed = now_m
             paused = worker.thermal.is_paused(job_id)
             if worker.stopping.is_set():
+                # End this step; the session itself hands off so the next daemon keeps the hold open.
                 worker.thermal.release(job_id)
                 killed = True
                 step_state, step_reason = "lost", "daemon stopped"
@@ -414,10 +415,10 @@ def run_session(worker, job: dict, job_dir: Path, env: dict, cwd: str | None,
         while True:
             wake.clear()
             if worker.stopping.is_set():
-                worker.store.cancel_pending_session_steps(job_id, "daemon stopped")
-                publish("lost")
-                _append_line(log_path, f"[session #{job_id}] lost: daemon stopped")
-                return None, "lost", "daemon stopped while session was open"
+                # Leave the session running: the next daemon adopts it (queued steps stay queued).
+                publish("open", idle_left=idle_s if not hold else None)
+                _append_line(log_path, f"[session #{job_id}] handed off across daemon stop")
+                return None, "handoff", None
             if worker.store.is_cancel_requested(job_id):
                 worker.store.cancel_pending_session_steps(job_id, "session cancelled")
                 publish("cancelled")
