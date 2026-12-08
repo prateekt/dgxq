@@ -95,18 +95,18 @@ class IdempotencyTest(HttpQueue):
 class QuotaTest(HttpQueue):
     def test_queued_quota_per_owner_is_enforced_with_429(self):
         self.box.set_env({"DGXQ_MAX_QUEUED_PER_OWNER": "2", "DGXQ_MAX_SUBMITS_PER_MIN": "100"})
-        for _ in range(2):
-            self.assertEqual(self.call("POST", "/v1/jobs", self.body(owner="alice"))[0], 201)
-        status, payload, _ = self.call("POST", "/v1/jobs", self.body(owner="alice"))
+        for i in range(2):
+            self.assertEqual(self.call("POST", "/v1/jobs", self.body(owner="alice", label=f"q{i}"))[0], 201)
+        status, payload, _ = self.call("POST", "/v1/jobs", self.body(owner="alice", label="q2"))
         self.assertEqual(status, 429)
         self.assertIn("quota is 2", payload["error"])
-        self.assertEqual(self.call("POST", "/v1/jobs", self.body(owner="bob"))[0], 201)
+        self.assertEqual(self.call("POST", "/v1/jobs", self.body(owner="bob", label="q0"))[0], 201)
 
     def test_rate_limit_returns_429_with_retry_after(self):
         self.box.set_env({"DGXQ_MAX_QUEUED_PER_OWNER": "100", "DGXQ_MAX_SUBMITS_PER_MIN": "3"})
-        for _ in range(3):
-            self.assertEqual(self.call("POST", "/v1/jobs", self.body(owner="carol"))[0], 201)
-        status, payload, headers = self.call("POST", "/v1/jobs", self.body(owner="carol"))
+        for i in range(3):
+            self.assertEqual(self.call("POST", "/v1/jobs", self.body(owner="carol", label=f"r{i}"))[0], 201)
+        status, payload, headers = self.call("POST", "/v1/jobs", self.body(owner="carol", label="r3"))
         self.assertEqual(status, 429)
         self.assertIn("limit is 3", payload["error"])
         self.assertEqual(headers.get("Retry-After"), "60")

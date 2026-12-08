@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.15.0
+
+Stop repeat-failure queue waste
+
+Last 48h of fleet ops: 465 jobs, 39% cancelled, 20% failed; label breaker never fired while `mvp-wc2200-mirror` failed six times under mixed triage; hard `--after` produced 93 dependency cancels; sticky stacks still admitted then cascade-cancelled.
+
+Added
+
+- **Any-fail label breaker**: refuse after 4 failures of the same owner+label in 2h regardless of triage kind (`DGXQ_LABEL_BREAKER_ANY_N`). Same-family streak remains at 3 (`prep`/`stack`/`ingest` buckets). Event: `label_breaker`.
+- **One inflight per label** (`label-inflight`): refuse a second queued/running job with the same owner+label (override or `--idem` replay still allowed).
+- **Submit refuse on sticky stack** (`stack_broken`): 422 with unblock/recreate hint instead of enqueue-then-cascade-cancel.
+- **`--strict-after`** (`strict-after`): hard `--after` on GPU/bench requires the flag; overnight fleets use `--after-any`.
+- **Triage** `ingest_failed` / `env_missing`; submit note when the same label recently failed; digest `repeat_label` attention + hint.
+
 ## 0.14.0
 
 MVP queue readiness: drain + sticky cascade + visibility

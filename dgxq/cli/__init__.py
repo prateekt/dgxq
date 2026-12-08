@@ -196,10 +196,14 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-notify", action="store_true", dest="no_notify",
                        help="do not notify, even for a bench or a long job")
         p.add_argument("--after", action="append", metavar="ID[,ID]",
-                       help="start only after these jobs finish successfully; cancelled if one fails")
+                       help="start only after these jobs finish successfully; cancelled if one fails. "
+                            "On GPU/bench jobs this requires --strict-after (prefer --after-any overnight)")
         p.add_argument("--after-any", action="append", dest="after_any", metavar="ID[,ID]",
                        help="start only after these jobs finish (whether done, failed, or cancelled); "
                             "expresses ordering without cascade cancellation")
+        p.add_argument("--strict-after", action="store_true", dest="strict_after",
+                       help="allow hard --after on a GPU/bench job (intentional success gate). "
+                            "Overnight fleets should use --after-any instead")
         p.add_argument("--json", action="store_true", help="print the job record as JSON instead of its id")
         p.add_argument("--resumable", action="store_true",
                        help="if the job is lost to a daemon restart or host reset, requeue it at the front "
@@ -229,8 +233,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-crash-loop-guard", action="store_true", dest="no_crash_loop_guard",
                        help="do not auto-fail the job if a container it starts enters a crash-restart loop")
         p.add_argument("--override-breaker", action="store_true", dest="override_breaker",
-                       help="submit even if this label's circuit breaker tripped (same owner+label+triage "
-                            "failed 3× in 2h); fix the root cause first when you can")
+                       help="submit even if this label's circuit breaker tripped (same-family 3× or any-kind "
+                            "4× in 2h) or another job with this label is already queued/running; "
+                            "fix the root cause first when you can")
         p.add_argument("command", nargs=argparse.REMAINDER, help="-- command and arguments")
         return p
 

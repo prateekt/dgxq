@@ -73,7 +73,7 @@ RETRYABLE_FIELDS = frozenset({
 })
 NON_RETRYABLE_FIELDS = frozenset({
     "env", "owner", "idem_key", "check_only", "after_ids", "after_any_ids", "session",
-    "retry_of", "_files", "submit_spec", "override_breaker",
+    "retry_of", "_files", "submit_spec", "override_breaker", "strict_after",
 })
 
 
@@ -88,6 +88,8 @@ def _build_submit_spec(clean: dict) -> dict:
         spec["after_ids"] = list(clean["after_ids"])
     if clean.get("after_any_ids"):
         spec["after_any_ids"] = list(clean["after_any_ids"])
+    if clean.get("strict_after"):
+        spec["strict_after"] = True
     env = clean.get("env") or {}
     if env:
         spec["env_names"] = sorted(env)
@@ -421,6 +423,15 @@ def validate_submission(body: dict, admin: bool = True) -> dict:
             isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in after_any)):
         raise ValueError("after_any_ids must be a list of up to 20 job ids")
     clean["after_any_ids"] = after_any or None
+    strict_after = bool(body.get("strict_after"))
+    if not isinstance(body.get("strict_after", False), bool):
+        raise ValueError("strict_after must be true or false")
+    clean["strict_after"] = strict_after
+    if clean["after_ids"] and clean["kind"] in ("gpu", "bench") and not strict_after:
+        raise ValueError(
+            "hard --after on a GPU/bench job needs --strict-after (overnight fleets: use --after-any so one "
+            "failure does not cancel the chain; pass --strict-after only for an intentional success gate)"
+        )
     keep = body.get("keep_warm")
     if keep is not None and (not _is_finite_number(keep) or not 0 <= float(keep) <= 86400):
         raise ValueError("keep_warm must be between 0 and 86400 seconds")
@@ -655,10 +666,11 @@ class Handler(BaseHTTPRequestHandler):
         home = self.ctx.worker.home
         owner = body.get("owner")
         override_breaker = bool(body.pop("override_breaker", False))
+        body.pop("strict_after", None)  # gate already applied in validate_submission; not a DB column
         quota = int(_env("DGXQ_MAX_QUEUED_PER_OWNER", 50))
         rate = int(_env("DGXQ_MAX_SUBMITS_PER_MIN", 60))
         files = body.pop("_files", None)
-        # Label breaker: refuse blind same-label resubmits of the same triage streak.
+        # Label breaker / inflight / sticky stack: refuse before enqueue so agents do not burn the queue.
         if not body.get("check_only") and not body.get("dry_run"):
             refusal = _breaker.check(store, owner, body.get("label"), override=override_breaker)
             if refusal:
@@ -668,6 +680,25 @@ class Handler(BaseHTTPRequestHandler):
                     f"x{refusal['breaker']['count']} (last #{refusal['breaker']['last_id']})",
                     {"owner": owner, "label": body.get("label"), **refusal["breaker"]})
                 return self.send_json(409, refusal)
+            inflight = _breaker.check_inflight(
+                store, owner, body.get("label"), override=override_breaker,
+                idem_key=body.get("idem_key"), kind=body.get("kind"),
+                session=body.get("session"), retry_of=body.get("retry_of"))
+            if inflight:
+                store.add_event(
+                    "warn", "label_inflight",
+                    f"refused duplicate '{body.get('label')}' for {owner}: "
+                    f"#{inflight['inflight']['id']} still {inflight['inflight']['state']}",
+                    {"owner": owner, "label": body.get("label"), **inflight["inflight"]})
+                return self.send_json(409, inflight)
+            stack_refusal = _breaker.check_stack_broken(store, body.get("stack"))
+            if stack_refusal:
+                store.add_event(
+                    "warn", "stack_broken_refuse",
+                    f"refused submit needing {stack_refusal['stack_broken']['project']}: "
+                    f"blocked by #{stack_refusal['stack_broken']['job_id']}",
+                    {"owner": owner, "label": body.get("label"), **stack_refusal["stack_broken"]})
+                return self.send_json(422, stack_refusal)
         body["submit_spec"] = _build_submit_spec(body)
         try:
             staged = self._stage(store, home, body, files)
@@ -803,7 +834,7 @@ class Handler(BaseHTTPRequestHandler):
                 refusal = preflight.bench_gate(clean)  # always, not only with --check: a bench must name its code
                 if refusal:
                     return self.send_json(422, {"error": "bench refused: " + refusal, "problems": [refusal]})
-                notes = preflight.advise(clean, control=store.control_state())
+                notes = preflight.advise(clean, control=store.control_state(), store=store)
                 if body.get("check") or body.get("dry_run"):
                     problems = preflight.check(clean, store=store)
                     if body.get("dry_run"):
@@ -1524,11 +1555,15 @@ class Handler(BaseHTTPRequestHandler):
 
         raw["retry_of"] = job_id
         raw["owner"] = (ov.get("owner") or old.get("owner") or name) if admin else name
+        if raw.get("after_ids") and raw.get("kind", "gpu") in ("gpu", "bench"):
+            raw["strict_after"] = True if ov.get("strict_after") is None else bool(ov.get("strict_after"))
+        elif ov.get("strict_after"):
+            raw["strict_after"] = True
         clean = validate_submission(raw, admin=admin)
         refusal = preflight.bench_gate(clean)
         if refusal:
             return self.send_json(422, {"error": "bench refused: " + refusal, "problems": [refusal]})
-        notes = preflight.advise(clean, control=store.control_state())
+        notes = preflight.advise(clean, control=store.control_state(), store=store)
         do_check = True if "check" not in ov else bool(ov.get("check"))
         dry_run = bool(ov.get("dry_run"))
         if do_check or dry_run:

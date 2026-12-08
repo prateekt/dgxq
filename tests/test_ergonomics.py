@@ -188,7 +188,8 @@ class DependencyTest(QueueBase):
 class AfterFlagTest(HttpQueue):
     def test_cli_after_flag_parses_lists_and_repeats(self):
         first = self.store.submit(argv=["true"], label="a")
-        code, out, _ = self.run_cli("submit", "--after", f"{first},7", "--after", "9", "-l", "x", "--", "true")
+        code, out, _ = self.run_cli(
+            "submit", "--strict-after", "--after", f"{first},7", "--after", "9", "-l", "x", "--", "true")
         self.assertEqual(code, 0)
         self.assertEqual(self.store.get(int(out))["after_ids"], [first, 7, 9])
 
@@ -196,6 +197,11 @@ class AfterFlagTest(HttpQueue):
         code, _, err = self.run_cli("submit", "--after", "abc", "-l", "x", "--", "true")
         self.assertEqual(code, 2)
         self.assertIn("job ids", err)
+
+    def test_cli_gpu_after_requires_strict_after(self):
+        code, _, err = self.run_cli("submit", "--after", "1", "-l", "x", "--", "true")
+        self.assertEqual(code, 2)
+        self.assertIn("strict-after", err)
 
     def test_server_rejects_bad_after_ids(self):
         status, text, _ = self.raw("POST", "/v1/jobs", {"argv": ["true"], "after_ids": ["x"]})

@@ -51,6 +51,8 @@ def _needs(args, kind: str) -> dict:
         needs["after"] = "--after"
     if getattr(args, "after_any", None):
         needs["after-any"] = "--after-any"
+    if getattr(args, "strict_after", False):
+        needs["strict-after"] = "--strict-after"
     if args.idem:
         needs["idem"] = "--idem"
     if args.lease or args.max_wait:
@@ -280,6 +282,9 @@ def cmd_submit(args, wait: bool = False) -> int:
                 if not item.strip().isdigit():
                     die(f"--after-any takes job ids, got {item!r}")
                 after_any_ids.append(int(item))
+    if after_ids and kind in ("gpu", "bench") and not getattr(args, "strict_after", False):
+        die("hard --after on a GPU/bench job needs --strict-after "
+            "(overnight fleets: use --after-any so one failure does not cancel the chain)", 2)
     default_label = (
         script_label
         or (command[2].split()[0] if command[:2] == ["bash", "-lc"] and command[2].split()
@@ -324,6 +329,7 @@ def cmd_submit(args, wait: bool = False) -> int:
         "bench_cool_below_c": getattr(args, "bench_cool_below", None),
         "crash_loop_guard": not getattr(args, "no_crash_loop_guard", False),
         "override_breaker": bool(getattr(args, "override_breaker", False)),
+        "strict_after": bool(getattr(args, "strict_after", False)),
     }
     if files:
         body["files"] = [{"name": f["name"], "data": base64.b64encode(f["data"]).decode("ascii"),

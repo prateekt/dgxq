@@ -17,7 +17,7 @@ from support.base import QueueBase
 
 class VersionTest(unittest.TestCase):
     def test_version_014(self):
-        self.assertEqual(__version__, "0.14.0")
+        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:2]), (0, 14))
         for name in ("control-attr", "stack-unblock", "stack-no-build", "checkpoint"):
             self.assertIn(name, CAPABILITIES)
 

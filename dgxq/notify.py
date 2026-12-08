@@ -166,15 +166,47 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
         if kind in attention:
             triage_kinds[f"event:{kind}"] = attention[kind]["count"]
 
+    # Repeat-label thrash: ≥3 fails of the same label in the window, even with mixed triage.
+    from collections import Counter
+    label_fails = Counter(
+        (j.get("label") or "?") for j in jobs
+        if j.get("state") in ("failed", "lost") and j.get("label")
+    )
+    repeat_labels = [(lab, c) for lab, c in label_fails.most_common() if c >= 3]
+    if repeat_labels:
+        parts = [f"'{lab}' ×{c}" for lab, c in repeat_labels[:5]]
+        top_lab = repeat_labels[0][0]
+        last = next(
+            (j for j in reversed(jobs)
+             if j.get("label") == top_lab and j.get("state") in ("failed", "lost")),
+            None,
+        )
+        attention["repeat_label"] = {
+            "kind": "repeat_label",
+            "severity": "warn",
+            "count": sum(c for _, c in repeat_labels),
+            "last_message": (
+                f"repeat failures: {', '.join(parts)}"
+                + (f" (last #{last['id']})" if last else "")
+            ),
+            "last_ts": (last.get("ended_at") or now) if last else now,
+        }
+
     # Quieter cascade noise: one hint instead of treating each dependency_blocked as a separate story.
     hints = []
     dep = attention.get("dependency_blocked")
     if dep and dep["count"] >= 3:
-        hints.append(f"{dep['count']} dependency_blocked cancels — prefer --after-any for soft overnight fleets")
+        hints.append(
+            f"{dep['count']} dependency_blocked cancels — use --after-any (hard --after needs --strict-after)"
+        )
     if by_state.get("failed", 0) >= 3:
         hints.append("fix the root cause, then `dgxq retry --mine --failed --match LABEL` (not blind resubmit)")
     if attention.get("label_breaker"):
         hints.append("label breaker tripped — fix the cause or pass --override-breaker once")
+    if attention.get("repeat_label"):
+        hints.append(
+            "repeat_label thrash — fix cause / unblock stack before resubmitting; renaming the label dodges nothing useful"
+        )
 
     attention_rows = sorted(attention.values(), key=lambda r: (r["severity"] != "alert", -r["last_ts"]))
     return {

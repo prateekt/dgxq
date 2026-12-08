@@ -1269,7 +1269,7 @@ NOTE_SLEEP = (
 NOTE_HARD_AFTER = (
     "hard `--after` waits for success and cancels this job if the dependency fails or is cancelled — overnight "
     "fleets then burn hours of queue wait (#1011 waited 5h then cancelled). Prefer `--after-any` for soft order; "
-    "use hard `--after` only when a strict success gate is intentional.")
+    "use hard `--after` with `--strict-after` only when a strict success gate is intentional.")
 NOTE_CONTROL_BLOCKED = (
     "queue control is not open: this job will queue but will not start until an operator runs `dgxq resume` "
     "(deploy drain / pause). `status --brief` should show DRAINING or PAUSED, not free.")
@@ -1306,7 +1306,43 @@ def _sleep_seconds(text: str) -> float:
     return longest
 
 
-def advise(job: dict, *, control: str | None = None) -> list[str]:
+def _last_fail_note(store, job: dict) -> str | None:
+    """When the same owner+label recently failed, tell the agent not to thrash."""
+    if store is None:
+        return None
+    owner, label = job.get("owner"), job.get("label")
+    if not owner or not label:
+        return None
+    from . import breaker, triage as triage_mod
+    window = breaker.window_s()
+    now = store.clock()
+    latest = None
+    for ended in store.ended_since(now - window):
+        if ended.get("owner") != owner or ended.get("label") != label:
+            continue
+        if ended.get("state") not in ("failed", "lost"):
+            continue
+        if latest is None or (ended.get("ended_at") or 0) > (latest.get("ended_at") or 0):
+            latest = ended
+    if latest is None:
+        return None
+    # A later done clears the warning.
+    for ended in store.ended_since(now - window):
+        if ended.get("owner") != owner or ended.get("label") != label:
+            continue
+        if ended.get("state") == "done" and (ended.get("ended_at") or 0) > (latest.get("ended_at") or 0):
+            return None
+    primary = triage_mod.primary(latest) or {}
+    kind = primary.get("kind") or "unknown"
+    summary = primary.get("summary") or (latest.get("reason") or "failed")[:120]
+    return (
+        f"label '{label}' last failed as #{latest['id']} ({kind}: {summary}). "
+        f"Do not resubmit until the cause is fixed; the label breaker trips after "
+        f"{breaker.failures_needed()} same-family or {breaker.any_failures_needed()} any-kind failures."
+    )
+
+
+def advise(job: dict, *, control: str | None = None, store=None) -> list[str]:
     """Notes for a job that is about to be queued. A session's own steps are not known yet, so it gets none."""
     if job.get("session"):
         return []
@@ -1315,6 +1351,9 @@ def advise(job: dict, *, control: str | None = None) -> list[str]:
         notes.append(NOTE_CONTROL_BLOCKED)
     if job.get("after_ids") and (job.get("kind") or "gpu") in ("gpu", "bench"):
         notes.append(NOTE_HARD_AFTER)
+    fail_note = _last_fail_note(store, job)
+    if fail_note:
+        notes.append(fail_note)
     if job.get("kind") == "bench":
         return notes
     text = _job_text(job)

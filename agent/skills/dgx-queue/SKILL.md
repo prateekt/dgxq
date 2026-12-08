@@ -291,7 +291,9 @@ dgxq session end <id>                        # release it; then read dgxq report
 | exit 77 | token missing or not allowed. See Credentials. Do not print it |
 | exit 75 | rate limited or over quota. Wait and retry, or cancel your own queued jobs |
 | job stays `queued` | `dgxq status` / `--brief`: held, **DRAINING/PAUSED (admit blocked)**, a bench ahead, thermal guard, sticky `BROKEN stack …`, or a crash-loop quarantine (needs the user: `ack-boot`). If doctor says stuck draining, a person must `dgxq resume` |
-| instant `stack_cascade` cancel | sticky break from an older stack failure — `dgxq stacks unblock PROJECT` then recreate/fix; do not blind-resubmit |
+| instant `stack_cascade` cancel / 422 stack broken | sticky break from an older stack failure — `dgxq stacks unblock PROJECT` then recreate/fix; do not blind-resubmit |
+| 409 label breaker / label inflight | same label failed too often (3 same-family or 4 any-kind in 2h) or still queued/running — fix cause; `--override-breaker` once; never rename-to-dodge |
+| hard `--after` refused on GPU/bench | pass `--strict-after` only for a real success gate; overnight fleets use `--after-any` |
 | bench `valid: false` | read the reasons in `dgxq show`. Fix the cause (foreign GPU user, throttle, swap) and rerun. Do not report it |
 | `residue_left` alert | `dgxq events`. Report it to the user with the job id |
 | job `lost` (125) | host reset, or a `--bench` run interrupted by a daemon restart (other jobs are adopted and carry on). Resubmit, or use `--resumable` for long jobs |
@@ -308,22 +310,24 @@ dgxq session end <id>                        # release it; then read dgxq report
 | `setup_failure` / triage `stack_partial` | a partly-up compose stack was refused. Recreate it, or pass `--stack-recreate` on the next submit. `--allow-partial-stack` is the escape hatch only |
 | `artifact path not found` / empty `artifacts` | the job dir was already forgotten or reclaimed by age/size caps; nothing to recover on the Spark. Pull earlier next time; `show`/`report` may still have slim metrics |
 
-## Overnight batch recipe
+## Overnight / MVP fleet recipe
 
-Most overnight “invalid benches” are **failed jobs** (app/schema/`/tmp`/certs) or cascade cancels — not power sampling lying. Do not keep resubmitting the same broken label: the **label breaker** refuses after 3 same-triage failures in 2h. A broken compose stack cancels other queued jobs for that project (`stack_cascade`).
+Most overnight “invalid benches” are **failed jobs** (app/schema/`/tmp`/certs) or cascade cancels — not power sampling lying.
+
+**Do not thrash.** The label breaker refuses after **3 same-family** failures **or 4 any-kind** failures in 2h. A second concurrent submit of the same label is refused. Renaming `foo-v2`…`v5` is not a fix. Sticky `stack_broken` **refuses submit** (422) until `stacks unblock` / recreate — do not blind-resubmit. Hard `--after` on GPU/bench needs `--strict-after`; overnight fleets use **`--after-any` only**.
 
 ```bash
 dgxq status --brief && dgxq doctor --json   # must NOT say DRAINING/PAUSED; doctor control must be open
-# Pre-build images OFF the GPU lane before the fleet:
+# Pre-build images OFF the GPU lane; smoke env BEFORE the exclusive bench:
 dgxq stacks build plato-privacy --file docker-compose.privacy.yaml
 # soft order only: --after-any so one failure does not cancel the fleet; add --max-wait on long queues
 id1=$(dgxq submit --bench -l night-a --preset privacy --cwd ~/plato --after-any ... --max-wait 7200 -- python3 ...)
 id2=$(dgxq submit --bench -l night-b --preset privacy --cwd ~/plato --after-any $id1 --max-wait 7200 -- python3 ...)
 # Inside long BOM loops: dgxq progress / --checkpoint so silent hours are visible
 dgxq wait $id1 $id2 --slice 600          # poll in slices; exit 75 means still running
-dgxq digest --since 12h --mine           # never-ran vs ran-invalid; triage rollup; hints
-# Fix the root cause (schema, paths, certs, stack) BEFORE retrying.
-dgxq stacks unblock plato-privacy        # if sticky stack_cascade still blocks new submits
+dgxq digest --since 12h --mine           # never-ran vs ran-invalid; repeat_label; hints
+# Fix the root cause (schema, paths, certs, stack, ingest ~$ lockfiles) BEFORE retrying.
+dgxq stacks unblock plato-privacy        # if sticky stack_broken still blocks new submits
 dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml   # if stack_failed / stack_cascade
 dgxq retry --mine --failed --match night --dry-run   # see what would queue
 dgxq retry --mine --failed --match night             # latest failed per label; needs override-breaker if tripped

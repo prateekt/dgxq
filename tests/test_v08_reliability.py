@@ -44,6 +44,7 @@ class RetryFieldsCompletenessTest(unittest.TestCase):
             "timed": True, "kind": "gpu", "crash_loop_guard": True, "check": True,
             "stall_timeout": 5, "lease_s": 30, "max_wait": 60, "keep_warm": 10,
             "after_ids": [1], "after_any_ids": [2], "idem_key": "k", "notify": True,
+            "strict_after": True,
             "resumable": True, "max_attempts": 2, "retry_of": 9,
             "project": "p", "owner": "o", "label": "l", "model": None, "ollama_url": None,
             "allow_noisy": False, "bench_wait": None, "bench_cool_below_c": None,

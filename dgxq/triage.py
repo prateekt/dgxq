@@ -12,6 +12,14 @@ from pathlib import Path
 
 # (kind, pattern over the log tail, summary, hint). First match wins, so specific patterns come first.
 TAIL_RULES = [
+    ("ingest_failed", re.compile(r"Failed to ingest\s+\d+\s+file|RuntimeError: Failed to ingest", re.I),
+     "document ingest failed",
+     "fix the dataset (Office lockfiles like ~$, bad SharePoint paths) before resubmitting"),
+    ("env_missing", re.compile(
+        r"PRIVACY_MODE requires\s+\w+|requires AWS_ENDPOINT_URL|Missing required env|"
+        r"Environment variable \w+ is not set", re.I),
+     "required environment variable is missing",
+     "set the named env (or `--stack-env-file`) before the next submit"),
     ("missing_package", re.compile(r"(?:ModuleNotFoundError: No module named|ImportError: No module named) '?([\w.\-]+)"),
      "missing Python package {0}",
      "the Python that ran the job does not have it. Use --checkout REPO@REF --requirements FILE so a virtualenv with "
@@ -57,6 +65,15 @@ TAIL_RULES = [
 ]
 
 REASON_RULES = [
+    ("ingest_failed", re.compile(r"Failed to ingest\s+\d+\s+file|RuntimeError: Failed to ingest", re.I),
+     "document ingest failed",
+     "fix the dataset (Office lockfiles like ~$, bad SharePoint paths) before resubmitting; "
+     "do not keep retrying the same label"),
+    ("env_missing", re.compile(
+        r"PRIVACY_MODE requires\s+\w+|requires AWS_ENDPOINT_URL|Missing required env|"
+        r"Environment variable \w+ is not set|required variable \w+ is missing", re.I),
+     "required environment variable is missing",
+     "set the named env (or `--stack-env-file`) and smoke the stack before the next bench"),
     ("staged_path_footgun", re.compile(r"DGXQ_JOB_DIR/staged|\$DGXQ_JOB_DIR/staged|wrong staged", re.I),
      "the command pointed at $DGXQ_JOB_DIR/staged instead of the staging directory",
      "use `{staged}/NAME` or `$DGXQ_STAGED` / `$DGXQ_STAGED_DIR`, not `$DGXQ_JOB_DIR/staged`"),
