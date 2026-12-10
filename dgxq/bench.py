@@ -43,6 +43,28 @@ _env_float = common.env_float
 pgrp_of = common.pgrp_of
 
 
+def owned_by_job(pid: int, job_pgid=None, job_run_id: str | None = None, max_depth: int = 32) -> bool:
+    """True when `pid` or an ancestor belongs to the job (same pgrp or DGXQ_RUN_ID).
+
+    VLLM/EngineCore and other multiprocessing GPU workers often leave the job process group and
+    drop env; walking parents still attributes them to the bench that started them (#1164).
+    """
+    if job_pgid is None and not job_run_id:
+        return False
+    seen: set[int] = set()
+    cur: int | None = int(pid)
+    for _ in range(max_depth):
+        if cur is None or cur <= 1 or cur in seen:
+            break
+        seen.add(cur)
+        if job_pgid is not None and pgrp_of(cur) == job_pgid:
+            return True
+        if job_run_id is not None and runtimes.run_id_of(cur) == job_run_id:
+            return True
+        cur = runtimes.ppid_of(cur)
+    return False
+
+
 def _parse_mask(raw) -> int | None:
     if raw is None or isinstance(raw, bool):
         return None
@@ -147,11 +169,7 @@ def quiet_check(own_pgid=None, max_load=None, allow_projects=(), own_run_id=None
         from . import orphans  # local: orphans imports this module
         in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], allowed_projects(allow_projects))
         def own(pid):
-            return (
-                (own_pgid is not None and pgrp_of(pid) == own_pgid)
-                or pid in in_stack
-                or (own_run_id is not None and runtimes.run_id_of(pid) == own_run_id)
-            )
+            return pid in in_stack or owned_by_job(pid, job_pgid=own_pgid, job_run_id=own_run_id)
         for pid, name, _mem in apps:
             if is_ollama(name, pid) or own(pid):
                 continue
@@ -274,8 +292,7 @@ class Recorder(threading.Thread):
             for pid, name, mem in apps:
                 if (is_ollama(name, pid)
                         or pid in in_stack
-                        or (job_pgid is not None and pgrp_of(pid) == job_pgid)
-                        or (job_run_id is not None and runtimes.run_id_of(pid) == job_run_id)):
+                        or owned_by_job(pid, job_pgid=job_pgid, job_run_id=job_run_id)):
                     continue
                 if name == "[No data]" and not (sysinfo.proc_root() / str(pid)).exists():
                     if pid not in prev_pending_nodata:
@@ -684,7 +701,8 @@ class BenchRun:
         if not isinstance(data, dict):
             return None, None
         keys = sorted(str(k) for k in data.keys())
-        for name in ("count", "observed_count", "n", "total"):
+        # n_docs / n_ok: WC2200 router/hybrid result.json (#1174); n_docs before n_ok for doc totals.
+        for name in ("count", "observed_count", "n", "total", "n_docs", "n_ok"):
             value = data.get(name)
             if value is None or isinstance(value, bool):
                 continue

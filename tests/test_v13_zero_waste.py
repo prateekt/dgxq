@@ -44,6 +44,12 @@ class ExpectCountAliasesTest(unittest.TestCase):
         self.assertEqual(self._info({"items": ["a", "b"]})[0], 2)
         self.assertEqual(self._info({"items": []})[0], 0)
 
+    def test_n_docs_and_n_ok_aliases(self):
+        # WC2200 router/hybrid result.json (#1174).
+        self.assertEqual(self._info({"n_docs": 271, "f1": 0.9})[0], 271)
+        self.assertEqual(self._info({"n_ok": 250})[0], 250)
+        self.assertEqual(self._info({"n_docs": 271, "n_ok": 250})[0], 271)
+
     def test_prefers_count_over_observed_count(self):
         self.assertEqual(self._info({"count": 1, "observed_count": 99})[0], 1)
 

@@ -355,5 +355,68 @@ class BenchUnitTest(unittest.TestCase):
         self.assertEqual(clean["bench_wait"], 0)
 
 
+class OwnedByJobTest(unittest.TestCase):
+    """VLLM workers leave the job pgrp; ancestor walk still attributes them (#1164)."""
+
+    def test_child_with_parent_run_id_is_owned(self):
+        # child 9001 (own pgrp) → parent 1000 (job pgrp + DGXQ_RUN_ID)
+        parents = {9001: 1000, 1000: 1}
+        pgrps = {9001: 9001, 1000: 5555}
+        run_ids = {1000: "run-abc"}
+
+        def fake_ppid(pid):
+            return parents.get(pid)
+
+        def fake_pgrp(pid):
+            return pgrps.get(pid)
+
+        def fake_run_id(pid):
+            return run_ids.get(pid)
+
+        with mock.patch("dgxq.bench.runtimes.ppid_of", side_effect=fake_ppid), \
+             mock.patch("dgxq.bench.pgrp_of", side_effect=fake_pgrp), \
+             mock.patch("dgxq.bench.runtimes.run_id_of", side_effect=fake_run_id):
+            self.assertTrue(benchmod.owned_by_job(9001, job_pgid=5555, job_run_id="run-abc"))
+            self.assertTrue(benchmod.owned_by_job(9001, job_pgid=None, job_run_id="run-abc"))
+            self.assertFalse(benchmod.owned_by_job(9001, job_pgid=9999, job_run_id="other"))
+            self.assertFalse(benchmod.owned_by_job(4242, job_pgid=5555, job_run_id="run-abc"))
+
+    def test_recorder_skips_owned_worker_as_foreign(self):
+        import tempfile
+        parents = {9001: 1000, 1000: 1}
+        pgrps = {9001: 9001, 1000: 5555}
+        run_ids = {1000: "run-abc"}
+        tel = {"power_w": 10.0, "util": 50.0, "temp_c": 40.0, "throttled": False}
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = benchmod.Recorder(Path(tmp) / "m.jsonl", interval=60)
+            rec.phase = "run"
+            rec.job_pgid = 5555
+            rec.job_run_id = "run-abc"
+            try:
+                with mock.patch.object(sysinfo, "gpu_telemetry", return_value=tel), \
+                     mock.patch.object(sysinfo, "mem_and_swap_mb", return_value=(100000.0, 0.0)), \
+                     mock.patch.object(sysinfo, "compute_apps", return_value=[(9001, "VLLM::EngineCore", 1000.0)]), \
+                     mock.patch("dgxq.bench.stacks.pids_in_projects", return_value=set()), \
+                     mock.patch("dgxq.bench.is_ollama", return_value=False), \
+                     mock.patch("dgxq.bench.runtimes.ppid_of", side_effect=lambda p: parents.get(p)), \
+                     mock.patch("dgxq.bench.pgrp_of", side_effect=lambda p: pgrps.get(p)), \
+                     mock.patch("dgxq.bench.runtimes.run_id_of", side_effect=lambda p: run_ids.get(p)):
+                    sample = rec.sample()
+                self.assertEqual(sample["foreign_apps"], [])
+                # Unrelated GPU pid stays foreign.
+                with mock.patch.object(sysinfo, "gpu_telemetry", return_value=tel), \
+                     mock.patch.object(sysinfo, "mem_and_swap_mb", return_value=(100000.0, 0.0)), \
+                     mock.patch.object(sysinfo, "compute_apps", return_value=[(4242, "other", 100.0)]), \
+                     mock.patch("dgxq.bench.stacks.pids_in_projects", return_value=set()), \
+                     mock.patch("dgxq.bench.is_ollama", return_value=False), \
+                     mock.patch("dgxq.bench.runtimes.ppid_of", return_value=1), \
+                     mock.patch("dgxq.bench.pgrp_of", return_value=4242), \
+                     mock.patch("dgxq.bench.runtimes.run_id_of", return_value=None):
+                    sample2 = rec.sample()
+                self.assertEqual([a["pid"] for a in sample2["foreign_apps"]], [4242])
+            finally:
+                rec.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

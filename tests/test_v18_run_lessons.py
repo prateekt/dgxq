@@ -69,7 +69,7 @@ class DigestRanInvalidTest(unittest.TestCase):
 class VersionTest(unittest.TestCase):
     def test_version_018(self):
         from dgxq import __version__
-        self.assertEqual(__version__, "0.18.0")
+        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:3]), (0, 18, 1))
 
 
 if __name__ == "__main__":

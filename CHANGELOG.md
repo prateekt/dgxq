@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.18.1
+
+Bench honesty before the next VLLM/WC2200 fleet: own GPU worker children; WC2200 expect-count keys
+
+Fixed
+
+- **Own GPU kids**: bench foreign-process checks walk ancestors for the job pgrp / `DGXQ_RUN_ID`, so VLLM `EngineCore` workers that leave the job process group are not marked `foreign_gpu_process` (#1164).
+- **expect-count aliases**: `result.json` may use `n_docs` or `n_ok` (WC2200 router/hybrid) in addition to `count` / `observed_count` / `n` / `total` / `items` (#1174).
+
 ## 0.18.0
 
 Last-24h fleet lessons: unblock when-idle activate, honest blocker ETA, unload settle, digest honesty

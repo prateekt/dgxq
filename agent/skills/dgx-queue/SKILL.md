@@ -68,7 +68,7 @@ dgxq run --no-gpu -l my-tests --cwd ~/plato -- pytest -q
 
 `--bench` and `--no-gpu` cannot be combined. If unsure whether the number will be reported, use `--bench`.
 
-A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines, and samples power to JSONL. If it sees a foreign GPU process, a thermal throttle, or swap growth, it is marked `valid: false`. It is not killed, so read the verdict before you report.
+A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines, and samples power to JSONL. If it sees a foreign GPU process, a thermal throttle, or swap growth, it is marked `valid: false`. It is not killed, so read the verdict before you report. GPU workers the job started (including VLLM `EngineCore` children that left the job process group) count as the job's own via ancestor pgrp / `DGXQ_RUN_ID` (0.18.1+), not foreign.
 
 ## Command reference
 
@@ -164,7 +164,7 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `--require-input PATH[:SHA256]` | refuse the job (any lane) unless the file exists and matches the hash. The hash is recorded in the job's provenance. Repeatable |
 | `--require-manifest MANIFEST` | refuse the job unless every relative file the JSON manifest names exists under `--manifest-root` (default: the job directory). A bom-eval manifest uses `sets[].files[].path`; a set with `source=fixture` is skipped. A missing file is a 422 before the job queues |
 | `--manifest-root DIR` | with `--require-manifest`: the directory those relative paths are read from |
-| `--expect-count N` | bench only: `result.json` in `$DGXQ_JOB_DIR` must report N items (`count`, `observed_count`, `n`, `total`, or `len(items)`), or the bench is invalid |
+| `--expect-count N` | bench only: `result.json` in `$DGXQ_JOB_DIR` must report N items (`count`, `observed_count`, `n`, `total`, `n_docs`, `n_ok`, or `len(items)`), or the bench is invalid |
 | `--after ID[,ID]` | start only after these jobs finish successfully. It is cancelled if one fails. **Overnight fleets: prefer `--after-any`** unless a hard gate is intentional — one root failure otherwise cancels the whole chain |
 | `--after-any ID` | start after these jobs reach any terminal state (done/failed/cancelled); not cascade-cancelled on failure |
 | `--override-breaker` | submit/retry even if this owner+label hit the circuit breaker (3 same-triage failures in 2h). Fix the cause first when you can |

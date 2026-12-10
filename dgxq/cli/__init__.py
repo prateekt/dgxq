@@ -139,7 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
                             "(timeout DGXQ_BENCH_COOL_TIMEOUT_S, default 180s)")
         p.add_argument("--expect-count", type=int, default=None,
                        help="bench only: result.json in $DGXQ_JOB_DIR must report this count "
-                            "(count/observed_count/n/total or len(items)), or the bench is invalid")
+                            "(count/observed_count/n/total/n_docs/n_ok or len(items)), or the bench is invalid")
         p.add_argument("--require-input", action="append", metavar="PATH[:SHA256]",
                        help="refuse the job unless this file exists (and matches the sha256 when given); repeatable")
         p.add_argument("--require-manifest", metavar="MANIFEST",
