@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.17.0
+
+Post-run fixes from the MVP fleet + when-idle deploy: progress honesty, dirty-stack handoff, polish
+
+Fixed
+
+- **MVP progress scrape**: `success`/`registered` (and `pending_count`) map to done/total/percent so status and when-idle wait lines are not empty for mirror logs.
+- **Dirty stack after cleanup**: unload failure or large RAM residue marks sticky `stack_broken` so the next same-project job is refused instead of dying in seconds on NVML.
+- **NVML auto-recreate once** for owned stacks at admit; still refuse + sticky break if GPU stays dark.
+- **Cleanup triage**: `metrics.cleanup.problems` surfaces on `show` even when the job reason was an app exit code.
+- **Requeue clears `cancel_requested`** so deploy/stop cannot leave a sticky cancel on the next attempt.
+- **Stall**: progress scrape refreshes the idle clock for MVP/success counts; util≥5% still needs draw≥40W so idle harness util cannot suppress stall.
+- **Doctor stuck-drain**: draining with nothing running alerts even when `control_meta.ts` is missing.
+- **ETA**: null while `--after` / `--after-any` deps are still waiting.
+- **Stack broken TTL** uses `store.clock()`; keepwarm kv float parse is guarded.
+- **Token missing** exits `EX_NOPERM` (77).
+- **Session list** is owner-gated; non-admin digest defaults to mine.
+
+Added / improved
+
+- when-idle warns if the longest job timeout exceeds `DGXQ_WHEN_IDLE_TIMEOUT_S`.
+- Digest: per-label `repeat_label`, refuse-event rollups, `override_breaker` audit events.
+
 ## 0.16.0
 
 Production-ready after three audit passes: security, stuck-lane, deploy/stop, refuse bypass, then efficiency

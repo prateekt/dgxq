@@ -103,6 +103,12 @@ def queued_eta(store, running: list[dict], queued: list[dict]) -> dict[int, floa
     bench_barrier = bench_left
     for job in queued:
         kind = job.get("kind") or "gpu"
+        # Deps still waiting: no honest start ETA (lane math would under-promise).
+        if job.get("after_ids") or job.get("after_any_ids"):
+            dep_state, _why = dependency_state(store, job)
+            if dep_state == "waiting":
+                eta[job["id"]] = None
+                continue
         est = _estimate_from_history(history, job["label"], kind)
         if kind == "light":
             wait_s = max(bench_barrier, light_slots[0] if light_slots else 0.0)

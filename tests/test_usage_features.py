@@ -409,8 +409,8 @@ class DeployWhenIdleTest(unittest.TestCase):
         self.assertIn("--when-idle", proc.stderr)
 
     def test_when_idle_waits_for_the_running_job_then_deploys(self):
-        # First poll: 2 busy ticks; later polls go idle.
-        proc = self.run_push("--activate", "--when-idle", busy_calls=2)
+        # Status ticks: timeout-note --json, then queue_counts (text+json) while busy, then idle.
+        proc = self.run_push("--activate", "--when-idle", busy_calls=4)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("running=1", proc.stdout)
         self.assertIn("running=0 queued=0", proc.stdout)

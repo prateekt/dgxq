@@ -117,7 +117,12 @@ def set_keep_warm(store, url, model, until):
 
 def keep_warm_active(store, url, model, now) -> bool:
     value = store.kv_get(_warm_key(url, model))
-    return value is not None and float(value) > now
+    if value is None:
+        return False
+    try:
+        return float(value) > now
+    except (TypeError, ValueError):
+        return False
 
 
 def owned_models(store, exclude_job=None) -> list[str]:

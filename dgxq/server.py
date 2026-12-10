@@ -680,6 +680,12 @@ class Handler(BaseHTTPRequestHandler):
         # Label breaker / inflight / sticky stack: refuse before enqueue so agents do not burn the queue.
         if not body.get("check_only") and not body.get("dry_run"):
             refusal, status = _breaker.refuse_submit(store, body, override=override_breaker)
+            if override_breaker and not refusal:
+                # Audit successful overrides so digest can flag breaker bypass culture.
+                store.add_event(
+                    "warn", "override_breaker",
+                    f"submit of '{body.get('label')}' for {owner} used --override-breaker",
+                    {"owner": owner, "label": body.get("label")})
             if refusal:
                 if "breaker" in refusal:
                     store.add_event(
@@ -1276,7 +1282,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     since_ts = notify.parse_since(text or "12h", store.clock())
                 owner = query.get("owner", [None])[0]
-                if query.get("mine", ["0"])[0] in ("1", "true") and not who_admin:
+                # Non-admin defaults to mine (fleet-wide digest needs the admin token).
+                if not who_admin:
+                    if query.get("all", ["0"])[0] in ("1", "true"):
+                        return self.send_json(403, {"error": "fleet-wide digest needs the admin token"})
+                    owner = who_name
+                elif query.get("mine", ["0"])[0] in ("1", "true") and not owner:
                     owner = who_name
                 report = notify.digest(store, since_ts, owner=owner)
                 if query.get("mark", ["0"])[0] in ("1", "true"):
@@ -1398,9 +1409,10 @@ class Handler(BaseHTTPRequestHandler):
                     updated = store.get(job_id)
                     return self.send_json(200, {"id": job_id, "heartbeat_at": updated["heartbeat_at"] if updated else None})
             if path == "/v1/sessions" and method == "GET":
+                who_name, who_admin = self.who()
                 limit = _clamp_limit(query.get("limit", ["20"])[0], 20)
                 rows = [_redact_job(j) for j in store.recent(min(limit * 10, 2000), states=(*TERMINAL, "queued", "running"))
-                        if j.get("session")][:limit]
+                        if j.get("session") and (who_admin or j.get("owner") == who_name)][:limit]
                 ids = [r["id"] for r in rows]
                 counts = store.session_step_counts(ids)
                 steps_by_job = store.session_steps_batch(ids)

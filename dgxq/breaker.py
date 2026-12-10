@@ -314,8 +314,7 @@ def stack_broken_ttl_s() -> float:
 
 def mark_stack_broken(store, project: str, job_id: int) -> None:
     import json
-    import time
-    store.kv_set(stack_broken_key(project), json.dumps({"job_id": int(job_id), "ts": time.time()}))
+    store.kv_set(stack_broken_key(project), json.dumps({"job_id": int(job_id), "ts": store.clock()}))
 
 
 def clear_stack_broken(store, project: str) -> None:
@@ -343,12 +342,11 @@ def _parse_broken(raw) -> tuple[int | None, float | None]:
 
 def stack_broken_by(store, project: str, *, now: float | None = None) -> int | None:
     """Job id that marked the project broken, or None if absent/expired."""
-    import time
     raw = store.kv_get(stack_broken_key(project))
     job_id, ts = _parse_broken(raw)
     if job_id is None:
         return None
-    now = time.time() if now is None else now
+    now = store.clock() if now is None else now
     if ts is not None and now - ts > stack_broken_ttl_s():
         clear_stack_broken(store, project)
         return None
@@ -361,8 +359,7 @@ def stack_broken_by(store, project: str, *, now: float | None = None) -> int | N
 
 def list_stack_broken(store, *, now: float | None = None) -> list[dict]:
     """Broken compose projects still blocking admits: [{project, job_id, age_s}, ...]."""
-    import time
-    now = time.time() if now is None else now
+    now = store.clock() if now is None else now
     out = []
     for key, raw in (store.kv_prefix("stack_broken:") or {}).items():
         project = key.split(":", 1)[-1]

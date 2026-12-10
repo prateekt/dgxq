@@ -116,7 +116,7 @@ def token() -> str:
             return stored
     path = Path(os.environ.get("DGXQ_TOKEN_FILE") or config_dir() / "token")
     if not path.exists():
-        die(f"no token: set DGXQ_TOKEN, run `dgxq login`, or create {path}")
+        die(f"no token: set DGXQ_TOKEN, run `dgxq login`, or create {path}", EX_NOPERM)
     return path.read_text().strip()
 
 

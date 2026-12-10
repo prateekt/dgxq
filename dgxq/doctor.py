@@ -160,18 +160,26 @@ def report(store, home, worker=None, janitor=None) -> dict:
     control_detail = f"queue {control}"
     if control == "draining" and not store.running():
         age = None
+        ts_raw = meta.get("ts") if isinstance(meta, dict) else None
         try:
-            age = time.time() - float(meta.get("ts") or 0)
+            if ts_raw is not None and float(ts_raw) > 0:
+                age = time.time() - float(ts_raw)
         except (TypeError, ValueError):
             age = None
         # Deploy lockdir means activate is in progress — not stuck.
         home_path = Path(home) if home else Path.home()
         state_dir = Path(os.environ.get("DGXQ_STATE_DIR") or (home_path / ".local" / "state" / "dgxq"))
         lock_busy = (state_dir / "deploy.lock.d").exists()
-        if age is not None and age >= stuck_s and not lock_busy:
+        # Missing ts still counts as stuck when nothing is running (prior false negative).
+        stuck = (not lock_busy) and (age is None or age >= stuck_s)
+        if stuck:
             control_ok = False
-            control_detail = (f"queue draining with nothing running for {age:.0f}s "
-                              f"(stuck; run `dgxq resume` or finish deploy)")
+            if age is None:
+                control_detail = ("queue draining with nothing running and no control timestamp "
+                                  "(stuck; run `dgxq resume` or finish deploy)")
+            else:
+                control_detail = (f"queue draining with nothing running for {age:.0f}s "
+                                  f"(stuck; run `dgxq resume` or finish deploy)")
             if not any(e.get("kind") == "control_stuck_draining"
                        for e in (store.events(since=time.time() - 300, limit=20) or [])):
                 store.add_event("warn", "control_stuck_draining", control_detail,

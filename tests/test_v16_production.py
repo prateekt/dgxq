@@ -16,8 +16,8 @@ from dgxq import auth, store as store_mod, worker as worker_mod
 
 
 class VersionTest(unittest.TestCase):
-    def test_version_016(self):
-        self.assertEqual(__version__, "0.16.0")
+    def test_version_at_least_016(self):
+        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:2]), (0, 16))
         for name in ("strict-after", "label-inflight", "label-breaker", "stack-unblock"):
             self.assertIn(name, CAPABILITIES)
 

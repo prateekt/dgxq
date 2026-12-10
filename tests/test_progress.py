@@ -39,6 +39,37 @@ class ParseTest(unittest.TestCase):
         got = progress.parse(json.dumps({"percent": 5, "message": "x" * 500}), NOW)
         self.assertEqual(len(got["message"]), 120)
 
+    def test_mvp_success_registered_maps_to_percent(self):
+        line = json.dumps({"progress": {
+            "registered": 4677, "success": 2842, "pending_count": 1835,
+            "pending_sample": [188, 1389], "pending_pdf": 1835, "failed": 0,
+        }})
+        # Scrape matches the inner object (no nested braces); parse also accepts the wrapped form.
+        inner = '{"registered": 4677, "success": 2842, "pending_count": 1835, "pending_pdf": 1835, "failed": 0}'
+        for text in (line, inner):
+            got = progress.parse(text, NOW)
+            self.assertIsNotNone(got, text)
+            self.assertEqual(got["done"], 2842.0)
+            self.assertEqual(got["total"], 4677.0)
+            self.assertAlmostEqual(got["percent"], 100.0 * 2842 / 4677, places=1)
+            self.assertEqual(got["success"], 2842.0)
+            self.assertEqual(got["registered"], 4677.0)
+
+    def test_scrape_finds_mvp_mirror_line(self):
+        tmp = tempfile.mkdtemp(prefix="dgxq-mvp-prog-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, True))
+        log = Path(tmp) / "job.log"
+        log.write_text(
+            'noise\n{"progress": {"registered": 4677, "success": 2301, "pending_count": 2376, '
+            '"pending_sample": [188, 1389, 1486], "pending_pdf": 2376, "failed": 0}}\n'
+        )
+        report, offset = progress.scrape_log(log, 0, NOW)
+        self.assertIsNotNone(report)
+        self.assertEqual(report["done"], 2301.0)
+        self.assertEqual(report["total"], 4677.0)
+        self.assertGreater(report["percent"], 40.0)
+        self.assertGreater(offset, 0)
+
 
 class RemainingTest(unittest.TestCase):
     def job(self, percent, run_s=100.0, age=10.0):

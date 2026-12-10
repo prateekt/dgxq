@@ -263,10 +263,10 @@ class HttpSurfaceTest(QueueBase):
         self.assertIn("lanes", data)
         self.assertIn("running_all", data)
 
-    def test_missing_token_exits_two_with_message(self):
+    def test_missing_token_exits_noperm_with_message(self):
         self.box.set_env({"DGXQ_TOKEN": "", "DGXQ_TOKEN_FILE": str(self.box.root / "nope")})
         code, _, err = self.run_cli("status")
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 77)  # EX_NOPERM
         self.assertIn("no token", err)
 
     def test_pin_without_model_is_rejected(self):

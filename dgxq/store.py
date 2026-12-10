@@ -498,11 +498,16 @@ class Store:
             return cur.rowcount == 1
 
     def requeue(self, job_id, reason) -> bool:
-        """Put a running job back at the front of the queue for another attempt (resumable jobs only)."""
+        """Put a running job back at the front of the queue for another attempt (resumable jobs only).
+
+        Clears cancel_requested so a deploy/stop that requeues cannot leave a sticky cancel bit that
+        kills the next attempt immediately.
+        """
         with self._lock:
             cur = self._db.execute(
                 "UPDATE jobs SET state='queued', front=1, attempts=attempts+1, pid=NULL, pid_start=NULL, "
-                "started_at=NULL, run_started_at=NULL, exit_file=NULL, ended_at=NULL, reason=? "
+                "started_at=NULL, run_started_at=NULL, exit_file=NULL, ended_at=NULL, reason=?, "
+                "cancel_requested=0 "
                 "WHERE id=? AND state='running'", (reason, job_id))
             return cur.rowcount == 1
 

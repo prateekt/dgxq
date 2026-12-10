@@ -14,7 +14,9 @@ import re
 from pathlib import Path
 
 FRESH_S = 600.0  # a report older than this gives no ETA
-_JSON_OBJECT = re.compile(rb"\{[^{}]{0,800}\}")
+# Flat JSON objects only (no nested braces). Mirror progress lines put counts in one object; pending_sample
+# arrays can push past 800 bytes, so allow a wider window.
+_JSON_OBJECT = re.compile(rb"\{[^{}]{0,2000}\}")
 
 
 def parse(text: str, now: float) -> dict | None:
@@ -35,6 +37,15 @@ def _from_obj(raw, now: float) -> dict | None:
         raw = nested
     percent = raw.get("percent")
     done, total = raw.get("done"), raw.get("total")
+    # MVP mirror / ingest fleets: {"success": N, "registered": M, "pending_count": ...}.
+    if (not _num(done) or not _num(total)) and _num(raw.get("success")):
+        success = float(raw["success"])
+        registered = raw.get("registered")
+        pending = raw.get("pending_count")
+        if _num(registered) and float(registered) > 0:
+            done, total = success, float(registered)
+        elif _num(pending) and success + float(pending) > 0:
+            done, total = success, success + float(pending)
     if percent is None and _num(done) and _num(total) and total > 0:
         percent = 100.0 * done / total
     if percent is not None and not _num(percent):
@@ -45,6 +56,10 @@ def _from_obj(raw, now: float) -> dict | None:
            "message": str(raw["message"])[:120] if raw.get("message") else None, "updated_at": now}
     if _num(done) and _num(total) and total > 0:
         out["done"], out["total"] = float(done), float(total)
+    # Keep raw mirror counts when present so status/when-idle can show them.
+    for key in ("success", "registered", "pending_count", "failed"):
+        if _num(raw.get(key)):
+            out[key] = float(raw[key])
     return out
 
 

@@ -166,6 +166,38 @@ if [ "$FORCE" = 0 ]; then
     # A prior interrupted when-idle may have left control draining; open so the queue can finish.
     resume_remote
     echo "[$(date '+%H:%M:%S')] waiting until running=0 and queued=0 on $HOST (control open so queued work can run)"
+    # Warn when the fleet's remaining timeout budget may outlast this wait (default 6h is short for overnight).
+    printf '%s' "$(ssh "$HOST" '~/.local/bin/dgxq status --json' 2>/dev/null || true)" | python3 -c '
+import json, sys, os
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+limit = float(os.environ.get("DGXQ_WHEN_IDLE_TIMEOUT_S", "21600") or 21600)
+longest = 0.0
+labels = []
+for j in (d.get("running_all") or ([d["running"]] if d.get("running") else [])) + list(d.get("queued") or []):
+    if not j:
+        continue
+    t = j.get("timeout")
+    if t is None:
+        continue
+    try:
+        t = float(t)
+    except (TypeError, ValueError):
+        continue
+    if t > longest:
+        longest = t
+    labels.append("#%s %r timeout=%gs" % (j.get("id"), j.get("label"), t))
+if longest > limit:
+    import time as _t
+    print("[%s] note: longest job timeout is %.0fs (%.1fh) but DGXQ_WHEN_IDLE_TIMEOUT_S=%.0fs (%.1fh); "
+          "raise the env if this fleet must finish before deploy gives up"
+          % (_t.strftime("%H:%M:%S"), longest, longest/3600, limit, limit/3600),
+          file=sys.stderr)
+    for line in labels[:8]:
+        print("  " + line, file=sys.stderr)
+' 2>/dev/null || true
     waited=0
     wait_until_idle
     # Drain only after idle so we do not freeze already-queued work. Re-check for a submit race.

@@ -225,12 +225,31 @@ def checkpoint_note(job: dict) -> dict | None:
     }
 
 
+def cleanup_note(job: dict) -> dict | None:
+    """Unload / RAM residue from metrics.cleanup — even when the job reason was an app exit code."""
+    metrics = job.get("metrics") or {}
+    cleanup = metrics.get("cleanup") if isinstance(metrics, dict) else None
+    if not isinstance(cleanup, dict):
+        return None
+    problems = cleanup.get("problems") or []
+    if not problems:
+        return None
+    summary = "cleanup left residue: " + "; ".join(str(p) for p in problems[:3])
+    hint = (cleanup.get("unload_hint")
+            or "run `dgxq models` / `dgxq stacks recreate PROJECT --file COMPOSE` before the next "
+               "same-project job; sticky stack_broken may already refuse admit")
+    return {"kind": "cleanup_residue", "summary": summary[:200], "hint": hint}
+
+
 def items(job: dict) -> list[dict]:
     """Structured triage objects (stable for JSON consumers / agents)."""
     out = []
     found = classify(job)
     if found:
         out.append({"kind": found["kind"], "summary": found["summary"], "hint": found["hint"]})
+    residue = cleanup_note(job)
+    if residue:
+        out.append(residue)
     ckpt = checkpoint_note(job)
     if ckpt:
         out.append(ckpt)

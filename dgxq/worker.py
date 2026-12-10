@@ -899,6 +899,9 @@ class Worker(threading.Thread):
             actions["stack"] = self._release_stack(job)
         actions["residue"] = self._residue(job, snap, actions)
         self.store.merge_metrics(job_id, reaper=actions, phases=phases, cleanup=actions["residue"], **run_info)
+        # Unload failure or huge RAM residue leaves the next same-project admit to die on NVML / CPU
+        # fallback (#1077→#1079). Mark sticky broken so submit/claim refuses until recreate/unblock.
+        self._mark_stack_dirty_after_residue(job, actions)
 
         if state == "failed" and exit_code not in (None, 0) and run_s < _env_float("DGXQ_SETUP_FAIL_S", 3):
             self.store.update(job_id, tag="setup_failure")
@@ -953,20 +956,46 @@ class Worker(threading.Thread):
                 {"job": job_id, "project": info["project"], "partial_down": down},
             )
         # Refuse silent CPU fallback inside the stack's Ollama before the job burns GPU-queue time.
-        # --stack-recreate already tore the stack down and brought it up during acquire; if NVML is
-        # still dead after that, fail fast with the recreate hint rather than running on CPU for hours.
-        gpu_problems = stacks.ollama_gpu_problems(info["project"], job.get("ollama_url"))
-        if gpu_problems and (job.get("kind") in ("gpu", "bench") or job.get("model")):
-            reason = "stack: " + "; ".join(gpu_problems)
-            stacks.release(self.home, self.store, info["project"], exclude_job=job_id)
-            self.store.update(job_id, tag="setup_failure")
-            self.store.finish(job_id, "failed", None, reason, reason_tail=reason[-2000:],
-                              ended_at=self.store.clock())
-            self.store.add_event("warn", "stack_nvml", f"job {job_id}: {reason}"[:300], {"job": job_id})
-            breaker.mark_stack_broken(self.store, info["project"], job_id)
-            breaker.cancel_queued_for_stack(self.store, info["project"], job_id)
-            log(f"job {job_id} {reason}")
-            return None
+        # One owned-stack auto-recreate when NVML is dead and the job did not already ask for recreate;
+        # if NVML is still dead after that, fail fast with the recreate hint rather than CPU for hours.
+        if job.get("kind") in ("gpu", "bench") or job.get("model"):
+            gpu_problems = stacks.ollama_gpu_problems(info["project"], job.get("ollama_url"))
+            if gpu_problems and not info.get("recreated") and info.get("owned"):
+                self.store.add_event(
+                    "warn", "stack_nvml_recreate",
+                    f"job {job_id}: NVML/GPU unhealthy after acquire; auto-recreating {info['project']} once",
+                    {"job": job_id, "project": info["project"], "problems": gpu_problems[:4]})
+                log(f"job {job_id}: auto-recreating stack {info['project']} after NVML/GPU problems")
+                stacks.release(self.home, self.store, info["project"], exclude_job=job_id)
+                retry_stack = {**job["stack"], "recreate": True}
+                try:
+                    info = stacks.acquire(self.home, self.store, job_id, retry_stack, base,
+                                          stop_wanted=lambda: self._stop_wanted(job_id))
+                except stacks.StackError as exc:
+                    reason = f"stack: auto-recreate after NVML failed: {exc}"
+                    self.store.update(job_id, tag="setup_failure")
+                    self.store.finish(job_id, "failed", None, reason, reason_tail=str(exc)[-2000:],
+                                      ended_at=self.store.clock())
+                    self.store.add_event("warn", "stack_nvml", f"job {job_id}: {reason}"[:300],
+                                         {"job": job_id})
+                    breaker.mark_stack_broken(self.store, job["stack"]["project"], job_id)
+                    breaker.cancel_queued_for_stack(self.store, job["stack"]["project"], job_id)
+                    log(f"job {job_id} {reason}")
+                    return None
+                breaker.clear_stack_broken(self.store, info["project"])
+                phases["stack_s"] = round(float(phases.get("stack_s") or 0) + float(info.get("up_s") or 0), 2)
+                gpu_problems = stacks.ollama_gpu_problems(info["project"], job.get("ollama_url"))
+            if gpu_problems:
+                reason = "stack: " + "; ".join(gpu_problems)
+                stacks.release(self.home, self.store, info["project"], exclude_job=job_id)
+                self.store.update(job_id, tag="setup_failure")
+                self.store.finish(job_id, "failed", None, reason, reason_tail=reason[-2000:],
+                                  ended_at=self.store.clock())
+                self.store.add_event("warn", "stack_nvml", f"job {job_id}: {reason}"[:300], {"job": job_id})
+                breaker.mark_stack_broken(self.store, info["project"], job_id)
+                breaker.cancel_queued_for_stack(self.store, info["project"], job_id)
+                log(f"job {job_id} {reason}")
+                return None
         if self.store.is_cancel_requested(job_id):
             stacks.release(self.home, self.store, info["project"], exclude_job=job_id)
             self.store.finish(job_id, "cancelled", None, self.store.cancel_reason(job_id),
@@ -1173,6 +1202,30 @@ class Worker(threading.Thread):
                                  {"job": job["id"], **residue})
         return residue
 
+    def _mark_stack_dirty_after_residue(self, job, actions) -> None:
+        """Sticky-break the compose project when cleanup left unload failure or large RAM residue."""
+        stack = job.get("stack") or {}
+        project = stack.get("project")
+        if not project:
+            return
+        residue = actions.get("residue") or {}
+        dirty = bool(actions.get("unload_failed"))
+        ram = residue.get("ram") or {}
+        delta = ram.get("delta_mb")
+        if delta is not None and float(delta) > reaper.residual_ram_mb():
+            dirty = True
+        if residue.get("problems"):
+            dirty = True
+        if not dirty:
+            return
+        breaker.mark_stack_broken(self.store, project, job["id"])
+        detail = "; ".join(residue.get("problems") or ["cleanup left the stack dirty"])
+        self.store.add_event(
+            "warn", "stack_dirty",
+            f"job {job['id']}: marked stack {project} broken after cleanup ({detail})"[:300],
+            {"job": job["id"], "project": project, "problems": residue.get("problems") or []})
+        log(f"job {job['id']}: stack {project} marked broken after dirty cleanup")
+
     def reap_after(self, job, snap, group=True) -> dict:
         try:
             # Reload: the copy captured at queue time has no started_at, and reaping needs the real one.
@@ -1338,9 +1391,8 @@ class Worker(threading.Thread):
                     stop_reason = ("lost", "daemon stopped while a bench was running (a bench cannot be adopted)")
                 elif (stall_s and not paused and now > stall_hold and now - started > stall_s
                       and (now - log_changed) > stall_s):
-                    # Quiet GPU/bench compute with util>=5% and elevated draw is activity (same as
-                    # log/progress). Util alone is not enough: idle boxes and test harnesses often
-                    # report a non-zero util with near-idle power.
+                    # Quiet GPU/bench compute: util≥5% with draw≥40W is activity (harness idle
+                    # util must not suppress stall). Progress/log already refresh log_changed.
                     busy_gpu = False
                     if (job.get("kind") or "gpu") in ("gpu", "bench"):
                         tel = sysinfo.gpu_telemetry() or {}
@@ -1397,7 +1449,7 @@ class Worker(threading.Thread):
                     log_seen, log_changed = seen, time.monotonic()
                 if (not silent_warned and silent_warn_s > 0 and not paused
                         and now > stall_hold and (now - log_changed) >= silent_warn_s):
-                    # Same busy-GPU rule as the stall kill: util alone must not suppress the warn.
+                    # Same busy-GPU rule as the stall kill.
                     busy_gpu = False
                     if (job.get("kind") or "gpu") in ("gpu", "bench"):
                         tel = sysinfo.gpu_telemetry() or {}

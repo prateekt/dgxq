@@ -161,32 +161,35 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
     for row in failures:
         kind = row.get("triage_kind") or "unknown"
         triage_kinds[kind] = triage_kinds.get(kind, 0) + 1
-    # Also roll up setup-ish event kinds that often explain overnight cascades.
-    for kind in ("stack_failed", "workspace_failed", "dependency_blocked", "stack_cascade", "label_breaker"):
+    # Also roll up setup-ish event kinds that often explain overnight cascades / refuse storms.
+    for kind in ("stack_failed", "workspace_failed", "dependency_blocked", "stack_cascade",
+                 "label_breaker", "stack_broken_refuse", "label_inflight", "stack_dirty",
+                 "stack_nvml", "override_breaker"):
         if kind in attention:
             triage_kinds[f"event:{kind}"] = attention[kind]["count"]
 
     # Repeat-label thrash: ≥3 fails of the same label in the window, even with mixed triage.
+    # One attention row per label (not a single summed blob) so agents see each offender.
     from collections import Counter
     label_fails = Counter(
         (j.get("label") or "?") for j in jobs
         if j.get("state") in ("failed", "lost") and j.get("label")
     )
     repeat_labels = [(lab, c) for lab, c in label_fails.most_common() if c >= 3]
-    if repeat_labels:
-        parts = [f"'{lab}' ×{c}" for lab, c in repeat_labels[:5]]
-        top_lab = repeat_labels[0][0]
+    for lab, c in repeat_labels[:10]:
         last = next(
             (j for j in reversed(jobs)
-             if j.get("label") == top_lab and j.get("state") in ("failed", "lost")),
+             if j.get("label") == lab and j.get("state") in ("failed", "lost")),
             None,
         )
-        attention["repeat_label"] = {
+        key = f"repeat_label:{lab}"
+        attention[key] = {
             "kind": "repeat_label",
+            "label": lab,
             "severity": "warn",
-            "count": sum(c for _, c in repeat_labels),
+            "count": c,
             "last_message": (
-                f"repeat failures: {', '.join(parts)}"
+                f"repeat failures: '{lab}' ×{c}"
                 + (f" (last #{last['id']})" if last else "")
             ),
             "last_ts": (last.get("ended_at") or now) if last else now,
@@ -203,10 +206,16 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
         hints.append("fix the root cause, then `dgxq retry --mine --failed --match LABEL` (not blind resubmit)")
     if attention.get("label_breaker"):
         hints.append("label breaker tripped — fix the cause or pass --override-breaker once")
-    if attention.get("repeat_label"):
+    if any(k.startswith("repeat_label") for k in attention):
         hints.append(
             "repeat_label thrash — fix cause / unblock stack before resubmitting; renaming the label dodges nothing useful"
         )
+    refuse_n = sum(attention[k]["count"] for k in ("stack_broken_refuse", "label_inflight", "label_breaker")
+                   if k in attention)
+    if refuse_n >= 3:
+        hints.append(f"{refuse_n} submit refuses in window — stop thrashing; unblock/recreate or fix the root cause")
+    if attention.get("override_breaker"):
+        hints.append("override_breaker was used — audit why the breaker fired before repeating the override")
 
     attention_rows = sorted(attention.values(), key=lambda r: (r["severity"] != "alert", -r["last_ts"]))
     return {
