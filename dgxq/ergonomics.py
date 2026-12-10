@@ -63,6 +63,27 @@ def run_estimate(store, label: str | None, kind: str, samples: int = 10, history
     return _estimate_from_history(rows, label, kind, samples=samples)
 
 
+def _remaining_run_s(job: dict, history) -> float:
+    """Best estimate of how long a running job still needs before the lane frees."""
+    left = job.get("progress_eta_s")
+    if left is not None:
+        try:
+            return max(0.0, float(left))
+        except (TypeError, ValueError):
+            pass
+    run_s = float(job.get("run_s") or 0.0)
+    timeout = job.get("timeout")
+    if timeout is not None:
+        try:
+            rem = float(timeout) - run_s
+            if rem > 0:
+                return rem
+        except (TypeError, ValueError):
+            pass
+    est = _estimate_from_history(history, job.get("label"), job.get("kind") or "gpu")
+    return max(0.0, (est or 0.0) - run_s)
+
+
 def queued_eta(store, running: list[dict], queued: list[dict]) -> dict[int, float | None]:
     """Seconds until each queued job is expected to start, assuming history repeats. Only the exclusive GPU lane
     (gpu and bench) serialises; light jobs wait only for a running bench or when light slots are full."""
@@ -79,20 +100,15 @@ def queued_eta(store, running: list[dict], queued: list[dict]) -> dict[int, floa
         light_cap = 2
     t = 0.0
     for job in gpu_busy:
-        left = job.get("progress_eta_s")  # what the job itself reports beats what history says
-        if left is not None:
-            t += left
-            continue
-        est = _estimate_from_history(history, job["label"], job.get("kind") or "gpu")
-        t += max(0.0, (est or 0.0) - (job.get("run_s") or 0.0))
+        t += _remaining_run_s(job, history)
+    # Never advertise "next" (0s) while an exclusive runner still owns the lane.
+    if gpu_busy and t <= 0:
+        t = 1.0
     bench_left = 0.0
     for job in bench_busy:
-        left = job.get("progress_eta_s")
-        if left is not None:
-            bench_left += left
-        else:
-            est = _estimate_from_history(history, job["label"], "bench")
-            bench_left += max(0.0, (est or 0.0) - (job.get("run_s") or 0.0))
+        bench_left += _remaining_run_s(job, history)
+    if bench_busy and bench_left <= 0:
+        bench_left = 1.0
     light_slots = sorted(
         max(0.0, (j.get("progress_eta_s") if j.get("progress_eta_s") is not None else
                   ((_estimate_from_history(history, j["label"], "light") or 0.0) - (j.get("run_s") or 0.0))))

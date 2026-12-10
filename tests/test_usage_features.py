@@ -413,7 +413,7 @@ class DeployWhenIdleTest(unittest.TestCase):
         proc = self.run_push("--activate", "--when-idle", busy_calls=4)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("running=1", proc.stdout)
-        self.assertIn("running=0 queued=0", proc.stdout)
+        self.assertIn("running=0", proc.stdout)
         self.assertIn("drained queue", proc.stdout)
         status_calls = [line for line in self.log.read_text().splitlines() if "dgxq status" in line]
         self.assertGreaterEqual(len(status_calls), 2)
@@ -423,7 +423,7 @@ class DeployWhenIdleTest(unittest.TestCase):
     def test_when_idle_gives_up_after_the_timeout_and_changes_nothing(self):
         proc = self.run_push("--activate", "--when-idle", busy_calls=10_000)
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("still busy", proc.stderr)
+        self.assertTrue("still busy" in proc.stderr or "still has a running job" in proc.stderr, proc.stderr)
         self.assertFalse(any(".local/state/dgxq/activate." in line
                              for line in self.log.read_text().splitlines()))
 

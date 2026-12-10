@@ -5,12 +5,13 @@
 #   deploy/push.sh              stage HEAD at ~/dgxq.next on the Spark. The running daemon is not touched.
 #   deploy/push.sh --activate   stage, then swap it in, restart the service, verify, and roll back on failure
 #   deploy/push.sh --activate --when-idle
-#                               as --activate, but wait until nothing is running or queued (control stays open so
-#                               already-queued work can finish). Then drain, re-check idle, stage, and activate.
+#                               as --activate, but wait until nothing is *running* (queued jobs are DB rows and
+#                               survive activate). Control stays open while waiting so the runner can finish. Then
+#                               drain, re-check running=0, stage, and activate.
 #   deploy/push.sh --force      skip the idle and drift checks (the daemon restart still never runs under a job)
 #
 # It refuses a dirty tree, a queue with a running or queued job (unless --when-idle / --force), and Spark files that
-# were edited by hand since the last deploy.
+# were edited by hand since the last deploy. --when-idle only waits on running jobs (queued may remain).
 # The idle check uses `dgxq status --json` when available (queued + running), with a text fallback for old clients.
 #
 # Environment: DGXQ_SPARK_HOST (default dgx-spark), DGXQ_REMOTE_DIR (default dgxq), DGXQ_HEALTH_WAIT_S (default 45),
@@ -74,7 +75,7 @@ echo "deploying $sha to $HOST:$REMOTE_DIR"
 if [ "$DRY" = 1 ]; then
   git ls-files | sed 's/^/  would copy: /'
   [ "$ACTIVATE" = 1 ] && echo "  would then run deploy/activate.sh on $HOST (backup, swap, restart, verify, roll back on failure)"
-  [ "$WHEN_IDLE" = 1 ] && echo "  would first drain and wait until running=0 and queued=0 (up to ${WHEN_IDLE_TIMEOUT_S}s, polling every ${WHEN_IDLE_POLL_S}s)"
+  [ "$WHEN_IDLE" = 1 ] && echo "  would first wait until running=0 (queued may remain), then drain (up to ${WHEN_IDLE_TIMEOUT_S}s, polling every ${WHEN_IDLE_POLL_S}s)"
   exit 0
 fi
 
@@ -138,35 +139,42 @@ if rows:
 }
 
 wait_until_idle() {
-  # Caller owns $waited. Returns 0 when empty; exits 1 on timeout / status failure.
+  # Caller owns $waited. Idle for when-idle = no *running* job (queued survives activate).
+  local half_warned=0
+  half_s=$((WHEN_IDLE_TIMEOUT_S / 2))
   while true; do
     counts="$(queue_counts)" || { [ "$drained_for_idle" = 1 ] && resume_remote; exit 1; }
     running="${counts%% *}"
     queued="${counts##* }"
-    if [ "${running:-0}" -eq 0 ] && [ "${queued:-0}" -eq 0 ]; then
+    if [ "${running:-0}" -eq 0 ]; then
       return 0
     fi
     if [ "$waited" -ge "$WHEN_IDLE_TIMEOUT_S" ]; then
-      echo "refusing: the queue on $HOST is still busy after ${WHEN_IDLE_TIMEOUT_S}s (running=${running:-0} queued=${queued:-0}). Nothing was changed." >&2
+      echo "refusing: the queue on $HOST still has a running job after ${WHEN_IDLE_TIMEOUT_S}s (running=${running:-0} queued=${queued:-0}). Nothing was changed." >&2
       [ "$drained_for_idle" = 1 ] && resume_remote
       exit 1
     fi
-    echo "[$(date '+%H:%M:%S')] waiting for idle on $HOST: running=${running:-0} queued=${queued:-0} (${waited}s so far)"
+    if [ "$half_warned" = 0 ] && [ "$waited" -ge "$half_s" ] && [ "$half_s" -gt 0 ]; then
+      half_warned=1
+      echo "[$(date '+%H:%M:%S')] WARNING: when-idle wait past half of ${WHEN_IDLE_TIMEOUT_S}s (${waited}s so far); still running=${running:-0} queued=${queued:-0}" >&2
+      idle_wait_detail >&2
+    fi
+    echo "[$(date '+%H:%M:%S')] waiting for running=0 on $HOST: running=${running:-0} queued=${queued:-0} (${waited}s so far)"
     idle_wait_detail
     sleep "$WHEN_IDLE_POLL_S"
     waited=$((waited + WHEN_IDLE_POLL_S))
   done
 }
 
-# 1. Refuse while work is active, unless forced; with --when-idle, wait for empty with control open
-#    (so already-queued jobs can start), then drain and re-confirm before staging.
+# 1. Refuse while work is active, unless forced; with --when-idle, wait for running=0 with control open,
+#    then drain and re-confirm no runner before staging (queued jobs may remain).
 drained_for_idle=0
 if [ "$FORCE" = 0 ]; then
   if [ "$WHEN_IDLE" = 1 ]; then
-    # A prior interrupted when-idle may have left control draining; open so the queue can finish.
+    # A prior interrupted when-idle may have left control draining; open so the runner can finish.
     resume_remote
-    echo "[$(date '+%H:%M:%S')] waiting until running=0 and queued=0 on $HOST (control open so queued work can run)"
-    # Warn when the fleet's remaining timeout budget may outlast this wait (default 6h is short for overnight).
+    echo "[$(date '+%H:%M:%S')] waiting until running=0 on $HOST (queued jobs may remain; they survive activate)"
+    # Warn when a *running* job's timeout may outlast this wait.
     printf '%s' "$(ssh "$HOST" '~/.local/bin/dgxq status --json' 2>/dev/null || true)" | python3 -c '
 import json, sys, os
 try:
@@ -176,7 +184,7 @@ except Exception:
 limit = float(os.environ.get("DGXQ_WHEN_IDLE_TIMEOUT_S", "21600") or 21600)
 longest = 0.0
 labels = []
-for j in (d.get("running_all") or ([d["running"]] if d.get("running") else [])) + list(d.get("queued") or []):
+for j in (d.get("running_all") or ([d["running"]] if d.get("running") else [])):
     if not j:
         continue
     t = j.get("timeout")
@@ -191,8 +199,8 @@ for j in (d.get("running_all") or ([d["running"]] if d.get("running") else [])) 
     labels.append("#%s %r timeout=%gs" % (j.get("id"), j.get("label"), t))
 if longest > limit:
     import time as _t
-    print("[%s] note: longest job timeout is %.0fs (%.1fh) but DGXQ_WHEN_IDLE_TIMEOUT_S=%.0fs (%.1fh); "
-          "raise the env if this fleet must finish before deploy gives up"
+    print("[%s] note: longest *running* timeout is %.0fs (%.1fh) but DGXQ_WHEN_IDLE_TIMEOUT_S=%.0fs (%.1fh); "
+          "raise the env if this runner must finish before deploy gives up"
           % (_t.strftime("%H:%M:%S"), longest, longest/3600, limit, limit/3600),
           file=sys.stderr)
     for line in labels[:8]:
@@ -200,23 +208,23 @@ if longest > limit:
 ' 2>/dev/null || true
     waited=0
     wait_until_idle
-    # Drain only after idle so we do not freeze already-queued work. Re-check for a submit race.
+    # Drain only after no runner so we do not freeze the active job. Re-check for a claim race.
     while true; do
-      echo "[$(date '+%H:%M:%S')] drained queue; re-checking idle"
+      echo "[$(date '+%H:%M:%S')] drained queue; re-checking running=0"
       drain_remote
       drained_for_idle=1
       counts="$(queue_counts)" || { resume_remote; exit 1; }
       running="${counts%% *}"
       queued="${counts##* }"
-      if [ "${running:-0}" -eq 0 ] && [ "${queued:-0}" -eq 0 ]; then
+      if [ "${running:-0}" -eq 0 ]; then
         break
       fi
-      echo "[$(date '+%H:%M:%S')] post-drain race on $HOST: running=${running:-0} queued=${queued:-0}; resuming so work can finish"
+      echo "[$(date '+%H:%M:%S')] post-drain race on $HOST: running=${running:-0} queued=${queued:-0}; resuming so the runner can finish"
       resume_remote
       drained_for_idle=0
       wait_until_idle
     done
-    echo "[$(date '+%H:%M:%S')] queue on $HOST is empty (running=0 queued=0); deploying"
+    echo "[$(date '+%H:%M:%S')] no running jobs on $HOST (running=0 queued=${queued:-0}); deploying"
   else
     counts="$(queue_counts)" || exit 1
     running="${counts%% *}"
@@ -265,14 +273,20 @@ git archive --format=tar HEAD | ssh "$HOST" "cd \"\$HOME/$REMOTE_DIR.next\" && t
 scp -q "$manifest" "$HOST:$REMOTE_DIR.next/MANIFEST.sha256"
 ssh "$HOST" "printf '%s\n' \"$sha\" > \"\$HOME/$REMOTE_DIR.next/VERSION\""
 
-# Re-check after staging: a job must not have claimed during the archive/scp window.
+# Re-check after staging: a *runner* must not have claimed during the archive/scp window.
+# With --when-idle, queued rows may remain (drain blocks new starts); only running is fatal.
 if [ "$FORCE" = 0 ]; then
   counts="$(queue_counts)" || { [ "$drained_for_idle" = 1 ] && resume_remote; exit 1; }
   running="${counts%% *}"
   queued="${counts##* }"
-  if [ "${running:-0}" -ne 0 ] || [ "${queued:-0}" -ne 0 ]; then
-    echo "refusing: queued work claimed during the deploy staging window (running=${running:-0} queued=${queued:-0}). Retry --activate --when-idle." >&2
-    [ "$drained_for_idle" = 1 ] && resume_remote
+  if [ "$WHEN_IDLE" = 1 ]; then
+    if [ "${running:-0}" -ne 0 ]; then
+      echo "refusing: a job started during the deploy staging window (running=${running:-0} queued=${queued:-0}). Retry --activate --when-idle." >&2
+      [ "$drained_for_idle" = 1 ] && resume_remote
+      exit 1
+    fi
+  elif [ "${running:-0}" -ne 0 ] || [ "${queued:-0}" -ne 0 ]; then
+    echo "refusing: work present during the deploy staging window (running=${running:-0} queued=${queued:-0}). Retry --activate --when-idle." >&2
     exit 1
   fi
 fi

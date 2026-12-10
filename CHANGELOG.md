@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.18.0
+
+Last-24h fleet lessons: unblock when-idle activate, honest blocker ETA, unload settle, digest honesty
+
+Fixed
+
+- **when-idle = running=0 only**: queued jobs survive activate; smokes behind a long continue no longer block deploy for days. Mid-wait warning past half of `DGXQ_WHEN_IDLE_TIMEOUT_S`.
+- **Blocker ETA**: queued GPU/bench ETA uses running job `progress_eta_s` or `timeout - run_s` (never advertise 0 while the exclusive lane is busy).
+- **Stack unload settle**: after unload fail on a stack-backed job, wait `DGXQ_STACK_UNLOAD_RETRY_S` (default 20s) and retry once before residue/sticky break.
+- **Digest**: long failed benches with power/samples are `ran_invalid`, not `never_ran`.
+- **Progress plateau**: warn event when percent/done unchanged for `DGXQ_PROGRESS_PLATEAU_S` (default 30m); does not kill.
+- **Activate health**: `status --json` sha check gets JSON via argv (heredoc no longer steals stdin); text fallback no longer SIGPIPEs under `pipefail` when status prints QUEUED lines.
+
 ## 0.17.0
 
 Post-run fixes from the MVP fleet + when-idle deploy: progress honesty, dirty-stack handoff, polish

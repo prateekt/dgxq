@@ -124,10 +124,20 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
             else:
                 reasons = [str(r)[:160] for r in (bench.get("invalid_reasons") or [])][:3]
                 item = {"id": job["id"], "label": job.get("label"), "reasons": reasons, "state": state}
-                # Never-ran: failed/lost/cancelled before a measured run, or no power samples at all.
+                # Never-ran: died before a measured run. A long failed/lost job with power samples
+                # (e.g. #1077 36h then driver_rc=1) is ran_invalid, not never_ran.
                 samples = ((bench.get("run") or {}).get("samples") if isinstance(bench.get("run"), dict) else None)
+                power = metrics.get("power") or {}
                 no_samples = not samples or "no run samples" in (bench.get("invalid_reasons") or [])
-                if state != "done" or no_samples:
+                ran_then_failed = (
+                    (isinstance(samples, (int, float)) and samples > 0)
+                    or (power.get("avg_power_w") is not None and run_s and run_s >= 60)
+                    or (run_s and run_s >= 300)
+                )
+                if ran_then_failed:
+                    benches["ran_invalid"] += 1
+                    ran_invalid_benches.append(item)
+                elif no_samples or state != "done":
                     benches["never_ran"] += 1
                     never_ran_benches.append(item)
                 else:

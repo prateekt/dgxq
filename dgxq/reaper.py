@@ -479,6 +479,16 @@ def reap(store, job, snap, now=None, group=True) -> dict:
             if ok:
                 actions["unloaded"].append(entry)
             else:
+                # Stack-backed 122B jobs often need a longer post-teardown settle (#1077); one more
+                # outer unload pass after an extended wait before we declare residue/sticky break.
+                if job.get("stack"):
+                    extra = max(5.0, _env_float("DGXQ_STACK_UNLOAD_RETRY_S", 20.0))
+                    time.sleep(extra)
+                    ok2, _a2 = unload_with_retries(store, url, name, job["id"], phase="after-stack-settle")
+                    if ok2:
+                        actions["unloaded"].append(entry)
+                        actions.setdefault("unload_retried", []).append({**entry, "settle_s": extra})
+                        continue
                 actions["unload_failed"].append(entry)
     if (snap or {}).get("docker") and job.get("started_at"):
         _reap_containers(store, job, snap, others, actions)

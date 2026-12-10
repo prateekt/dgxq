@@ -1350,6 +1350,7 @@ class Worker(threading.Thread):
         started = time.monotonic()
         progress_state = {"path": self.job_dir(job_id) / "progress.json", "mtime": None, "wrote": 0.0}
         scrape_state = {"offset": 0, "wrote": 0.0}
+        plateau_state = {"key": None, "since": None, "warned": False}
         stall_hold = started  # no stall check before this time: a thermal resume restarts the idle clock
         log_seen, log_changed = None, started  # idle time is measured on the monotonic clock, not file mtimes
         low_mem_since: float | None = None
@@ -1444,6 +1445,7 @@ class Worker(threading.Thread):
                     log_changed = time.monotonic()
                 elif self._scrape_progress(job_id, log_path, scrape_state):
                     log_changed = time.monotonic()
+                self._check_progress_plateau(job_id, plateau_state, now)
                 seen = self._log_stamp(log_path)
                 if seen != log_seen:
                     log_seen, log_changed = seen, time.monotonic()
@@ -1497,6 +1499,40 @@ class Worker(threading.Thread):
             + (f" ({note})" if note else "") + f". To give it more time: dgxq extend {job_id} --by 2h",
             {"job": job_id, "label": fresh.get("label"), "owner": fresh.get("owner"), "limit_s": limit,
              "remaining_s": round(left, 1), "progress": fresh.get("progress") or None})
+
+    def _check_progress_plateau(self, job_id, state, now_mono: float) -> None:
+        """Warn once when percent/done stops moving for DGXQ_PROGRESS_PLATEAU_S (default 30m). Does not kill."""
+        try:
+            plateau_s = float(os.environ.get("DGXQ_PROGRESS_PLATEAU_S", "1800") or 1800)
+        except ValueError:
+            plateau_s = 1800.0
+        if plateau_s <= 0 or state.get("warned"):
+            return
+        job = self.store.get(job_id) or {}
+        report = job.get("progress") or {}
+        key = None
+        if report.get("done") is not None and report.get("total") is not None:
+            key = ("done", report.get("done"), report.get("total"))
+        elif report.get("percent") is not None:
+            key = ("pct", report.get("percent"))
+        elif report.get("success") is not None and report.get("registered") is not None:
+            key = ("mvp", report.get("success"), report.get("registered"))
+        if key is None:
+            state["key"], state["since"] = None, None
+            return
+        if state.get("key") != key:
+            state["key"], state["since"] = key, now_mono
+            return
+        since = state.get("since")
+        if since is None or (now_mono - since) < plateau_s:
+            return
+        state["warned"] = True
+        label = job.get("label") or "job"
+        detail = f"{key[0]}={key[1:]}" if len(key) > 1 else str(key)
+        self.store.add_event(
+            "warn", "progress_plateau",
+            f"job #{job_id} {label} progress unchanged for {plateau_s:.0f}s ({detail})",
+            {"job": job_id, "label": job.get("label"), "progress": report, "plateau_s": plateau_s})
 
     def _poll_progress(self, job_id, state) -> bool:
         """Copy the job's progress file into the store when it changes, at most once a second. Returns True if a new

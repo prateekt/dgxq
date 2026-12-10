@@ -271,7 +271,7 @@ dgxq session end <id>                        # release it; then read dgxq report
 - `--reason` is required and shows in `dgxq status` as `HELD until released (reason, time left)`, so everyone knows who has it and why.
 - Limits: `--ttl` default 4 h, at most 12 h (`DGXQ_SESSION_HOLD_MAX_S`); two held sessions per owner (`DGXQ_SESSION_HOLD_MAX_ACTIVE`). A `hold_expiring` event and a note after `session exec` warn before it ends. There is no extend: extract, end, and start a new one.
 - `dgxq report <id>` shows a Steps table with each step's time and exit code, and the stage table shows time and power per step. Results and metrics are part of the job: read them there.
-- Activate handoff keeps held/open sessions across a deploy (0.16+). Still extract anything you need before you ask for a deploy if you are unsure of the daemon version. A queued when-idle deploy waits behind running and queued work (including holds that own the GPU lane).
+- Activate handoff keeps held/open sessions across a deploy (0.16+). Still extract anything you need before you ask for a deploy if you are unsure of the daemon version. A when-idle deploy waits only for **running=0** (0.18+); queued jobs survive activate.
 - A held session does not run a GPU job. For GPU work use a normal session or a job.
 
 ## Etiquette
@@ -335,7 +335,7 @@ dgxq artifacts $id1 --pull ./night-a     # pull or return what you need NOW
 dgxq forget --mine --older-than 6h --match night
 dgxq disk
 dgxq cancel --mine --queued --match night  # abort the rest of your backlog
-# deploy when the box is free (drains; waits for running=0 AND queued=0; must leave control open):
+# deploy when nothing is running (queued may remain; drains then activates; must leave control open):
 # deploy/push.sh --activate --when-idle
 ```
 

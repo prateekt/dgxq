@@ -168,10 +168,10 @@ tries="$(awk -v w="$HEALTH_WAIT_S" -v p="$HEALTH_POLL_S" 'BEGIN { n = int(w / p)
 healthy_as() {
   local version="$1" expect_sha="$2" status_out first live_res rc
   status_out="$("$dgxq_bin" status --json 2>/dev/null </dev/null)" || return 1
-  live_res="$(python3 - "$version" "$expect_sha" <<'PY' <<<"$status_out" 2>/dev/null || echo fallback
+  # JSON is argv[3]: a <<'PY' heredoc owns stdin, so piping/here-string status cannot also feed the script.
+  live_res="$(python3 - "$version" "$expect_sha" "$status_out" 2>/dev/null <<'PY' || echo fallback
 import json, sys
-want_v, want_sha = sys.argv[1], sys.argv[2]
-raw = sys.stdin.read().strip()
+want_v, want_sha, raw = sys.argv[1], sys.argv[2], (sys.argv[3] if len(sys.argv) > 3 else "").strip()
 if not raw.startswith("{"):
     print("fallback"); sys.exit(0)
 try:
@@ -193,7 +193,10 @@ PY
   if [ "$live_res" = "fail" ]; then
     return 1
   elif [ "$live_res" != "ok" ]; then
-    first="$("$dgxq_bin" status 2>/dev/null </dev/null | head -1)" || return 1
+    # Avoid `status | head -1` under pipefail: extra status lines (e.g. QUEUED) SIGPIPE the
+    # writer and make the pipeline non-zero even when the first line is correct (0.18).
+    first="$("$dgxq_bin" status 2>/dev/null </dev/null)" || return 1
+    first="${first%%$'\n'*}"
     case "$first" in "dgxq $version "*) ;; *) return 1 ;; esac
     if [ -n "$expect_sha" ] && [ "$(cat "$cur/VERSION" 2>/dev/null || true)" != "$expect_sha" ]; then
       return 1

@@ -49,11 +49,22 @@ for line in text.splitlines():
         except (ValueError, IndexError):
             continue
         queued.append({"id": jid, "state": "queued"})
+import pathlib
+home = __import__("os").environ.get("HOME", "")
+# Live VERSION is written by push so activate sha checks match production.
+sha = None
+try:
+    sha = (pathlib.Path(home) / "dgxq" / "VERSION").read_text().strip() or None
+except OSError:
+    pass
+ctrl = "open"
+try:
+    ctrl = open(home + "/control.txt").read().strip() or "open"
+except OSError:
+    pass
 print(json.dumps({
-    "daemon": {"version": ver, "host": "test", "started_at": 0, "sha": None},
-    "control": open(__import__("os").environ.get("HOME", "") + "/control.txt").read().strip()
-               if __import__("os").path.isfile(__import__("os").environ.get("HOME", "") + "/control.txt")
-               else "open",
+    "daemon": {"version": ver, "host": "test", "started_at": 0, "sha": sha},
+    "control": ctrl,
     "running": running[0] if running else None,
     "running_all": running,
     "queued": queued,
@@ -238,24 +249,17 @@ class StageTest(DeployBase):
         self.assertIn("queued=1", out.stderr)
         self.assertFalse((self.home / "dgxq.next").exists())
 
-    def test_when_idle_drains_and_waits_for_queued_to_clear(self):
+    def test_when_idle_allows_queued_while_nothing_is_running(self):
+        """Queued jobs survive activate; when-idle only waits for running=0 (0.18)."""
         self.live_old_tree()
         (self.home / "queued.txt").write_text("QUEUED   #99 night-bench (x) position 1 waiting 3s\n")
         repo = self.source_repo("0.2.0")
-        # Clear the queue after the first idle poll so --when-idle can proceed.
-        clear = self.home / "bin" / "clear-queue-soon"
-        write(clear, f'''#!/usr/bin/env bash
-sleep 0.4
-rm -f "{self.home}/queued.txt" "{self.home}/running.txt"
-''', 0o755)
         env = dict(self.env, DGXQ_WHEN_IDLE_POLL_S="0.2", DGXQ_WHEN_IDLE_TIMEOUT_S="5")
-        subprocess.Popen([str(clear)], env=env)
         out = subprocess.run([str(repo / "deploy/push.sh"), "--activate", "--when-idle"],
                              env=env, capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("running=0 queued=0", out.stdout)
+        self.assertIn("running=0", out.stdout)
         self.assertIn("0.2.0", self.status_line())
-        # Sticky-drain fix: when-idle leaves control draining before activate; healthy swap must resume.
         control = (self.home / "control.txt").read_text().strip() if (self.home / "control.txt").exists() else "open"
         self.assertEqual(control, "open", out.stdout + out.stderr)
 

@@ -20,9 +20,9 @@ class MvpProgressTest(unittest.TestCase):
         self.assertEqual(got["done"], 40.0)
         self.assertEqual(got["total"], 100.0)
 
-    def test_version_017(self):
+    def test_version_at_least_017(self):
         from dgxq import __version__
-        self.assertEqual(__version__, "0.17.0")
+        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:2]), (0, 17))
 
 
 class CleanupTriageTest(unittest.TestCase):
