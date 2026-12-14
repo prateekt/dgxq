@@ -42,12 +42,39 @@ BENCH_COOL_TIMEOUT_S = 180.0
 _env_float = common.env_float
 pgrp_of = common.pgrp_of
 
+# container id → DGXQ_RUN_ID from docker inspect (ad-hoc `docker run -e DGXQ_RUN_ID=…`)
+_container_run_ids: dict[str, str | None] = {}
+
+
+def container_run_id_of(pid: int) -> str | None:
+    """DGXQ_RUN_ID from the Docker container that hosts `pid`, or None for host processes.
+
+    Ad-hoc `docker run -e DGXQ_RUN_ID=…` puts EngineCore inside a container whose Config.Env
+    carries the id, even when the worker's own /proc/environ was cleared by multiprocessing.
+    Compose stacks are handled separately via ``pids_in_projects``.
+    """
+    cid = stacks.container_of(pid)
+    if not cid:
+        return None
+    if cid in _container_run_ids:
+        return _container_run_ids[cid]
+    rid = None
+    for row in docker.inspect([cid]):
+        full = str(row.get("id") or "")
+        if full.startswith(cid) or cid.startswith(full[:12]):
+            rid = row.get("run_id") or None
+            break
+    _container_run_ids[cid] = rid
+    return rid
+
 
 def owned_by_job(pid: int, job_pgid=None, job_run_id: str | None = None, max_depth: int = 32) -> bool:
     """True when `pid` or an ancestor belongs to the job (same pgrp or DGXQ_RUN_ID).
 
     VLLM/EngineCore and other multiprocessing GPU workers often leave the job process group and
     drop env; walking parents still attributes them to the bench that started them (#1164).
+    Workers inside an ad-hoc docker container that was started with ``-e DGXQ_RUN_ID=…`` are
+    owned via the container's Env (host /proc ancestor walk never reaches the job).
     """
     if job_pgid is None and not job_run_id:
         return False
@@ -62,6 +89,8 @@ def owned_by_job(pid: int, job_pgid=None, job_run_id: str | None = None, max_dep
         if job_run_id is not None and runtimes.run_id_of(cur) == job_run_id:
             return True
         cur = runtimes.ppid_of(cur)
+    if job_run_id is not None and container_run_id_of(pid) == job_run_id:
+        return True
     return False
 
 

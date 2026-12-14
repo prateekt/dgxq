@@ -375,11 +375,22 @@ class OwnedByJobTest(unittest.TestCase):
 
         with mock.patch("dgxq.bench.runtimes.ppid_of", side_effect=fake_ppid), \
              mock.patch("dgxq.bench.pgrp_of", side_effect=fake_pgrp), \
-             mock.patch("dgxq.bench.runtimes.run_id_of", side_effect=fake_run_id):
+             mock.patch("dgxq.bench.runtimes.run_id_of", side_effect=fake_run_id), \
+             mock.patch("dgxq.bench.container_run_id_of", return_value=None):
             self.assertTrue(benchmod.owned_by_job(9001, job_pgid=5555, job_run_id="run-abc"))
             self.assertTrue(benchmod.owned_by_job(9001, job_pgid=None, job_run_id="run-abc"))
             self.assertFalse(benchmod.owned_by_job(9001, job_pgid=9999, job_run_id="other"))
             self.assertFalse(benchmod.owned_by_job(4242, job_pgid=5555, job_run_id="run-abc"))
+
+    def test_docker_container_run_id_owns_enginecore(self):
+        # EngineCore cleared its environ; parent chain is containerd, not the job.
+        # Container Config.Env still has DGXQ_RUN_ID from `docker run -e`.
+        with mock.patch("dgxq.bench.runtimes.ppid_of", return_value=1), \
+             mock.patch("dgxq.bench.pgrp_of", return_value=9001), \
+             mock.patch("dgxq.bench.runtimes.run_id_of", return_value=None), \
+             mock.patch("dgxq.bench.container_run_id_of", return_value="run-docker"):
+            self.assertTrue(benchmod.owned_by_job(9001, job_pgid=5555, job_run_id="run-docker"))
+            self.assertFalse(benchmod.owned_by_job(9001, job_pgid=5555, job_run_id="other"))
 
     def test_recorder_skips_owned_worker_as_foreign(self):
         import tempfile

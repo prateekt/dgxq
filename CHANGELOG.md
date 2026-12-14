@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.2
+
+Fixed
+
+- **Docker VLLM ownership**: bench foreign-process checks also match `DGXQ_RUN_ID` on the GPU process's Docker container Env. Ad-hoc `docker run -e DGXQ_RUN_ID=…` EngineCore workers no longer false-positive as `foreign_gpu_process` when host `/proc` ancestor walk never reaches the job.
+
 ## 0.18.1
 
 Bench honesty before the next VLLM/WC2200 fleet: own GPU worker children; WC2200 expect-count keys

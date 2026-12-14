@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path as _Path
 
-__version__ = "0.18.1"
+__version__ = "0.18.2"
 
 
 def build_sha() -> str | None:
