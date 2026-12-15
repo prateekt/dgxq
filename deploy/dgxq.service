@@ -5,7 +5,9 @@ Description=dgxq shared DGX job queue
 # notify: the daemon reports READY, and sends WATCHDOG=1 while its worker and janitor are alive and ticking.
 Type=notify
 NotifyAccess=main
-WatchdogSec=120
+# 300s backup; the daemon must still send WATCHDOG=1 (worker.last_tick). Raised from 120s after
+# #1596/#1597 were lost when a busy wait_for starved the 60s tick window under memory pressure.
+WatchdogSec=300
 UMask=0077
 LimitNOFILE=65536
 Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

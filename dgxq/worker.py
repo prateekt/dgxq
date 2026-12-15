@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -40,6 +41,42 @@ DEFAULT_TIMEOUT_S = {"bench": 14400.0, "light": 3600.0, "gpu": 0.0}  # 0 means n
 
 def log(message: str) -> None:
     print(f"[dgxq {time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
+
+
+_scope_fallback_logged = False
+
+
+def start_job_runner(job_id: int, exit_path: Path, argv: list, *, cwd, env: dict, logfile) -> subprocess.Popen:
+    """Start runner.py for a job, preferring a transient user scope so job RSS leaves dgxq.service.
+
+    systemd-run --user --scope puts the process tree in dgxq-job-ID.scope (avoids the ~30G unit peak
+    and leftover cgroup PIDs that contributed to #1596/#1597). Falls back to a plain Popen with a new
+    session when systemd-run is missing or refuses. Set DGXQ_JOB_SCOPE=0 to force the fallback.
+    """
+    global _scope_fallback_logged
+    runner_cmd = [sys.executable, str(RUNNER), str(exit_path), "--", *argv]
+    use_scope = os.environ.get("DGXQ_JOB_SCOPE", "1").strip() not in ("0", "false", "no")
+    if use_scope and shutil.which("systemd-run"):
+        scope_unit = f"dgxq-job-{int(job_id)}.scope"
+        scope_cmd = [
+            "systemd-run", "--user", "--scope", "--collect",
+            f"--unit={scope_unit}",
+            "--", *runner_cmd,
+        ]
+        try:
+            return subprocess.Popen(
+                scope_cmd, cwd=cwd or None, env=env, stdin=subprocess.DEVNULL,
+                stdout=logfile, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as exc:
+            if not _scope_fallback_logged:
+                _scope_fallback_logged = True
+                log(f"systemd-run --scope unavailable ({exc!r}); jobs start in the daemon session")
+    elif use_scope and not _scope_fallback_logged:
+        _scope_fallback_logged = True
+        log("systemd-run not on PATH; jobs start in the daemon session")
+    return subprocess.Popen(
+        runner_cmd, cwd=cwd or None, env=env, stdin=subprocess.DEVNULL,
+        stdout=logfile, stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def _env_float(name, default):
@@ -805,10 +842,10 @@ class Worker(threading.Thread):
                     with open(log_path, "ab") as logfile:
                         try:
                             # The runner records the exit status, so a restarted daemon can adopt this job.
-                            proc = subprocess.Popen(
-                                [sys.executable, str(RUNNER), str(exit_path), "--", *job["argv"]],
-                                cwd=job["cwd"] or None, env=env, stdin=subprocess.DEVNULL,
-                                stdout=logfile, stderr=subprocess.STDOUT, start_new_session=True)
+                            # Prefer a transient user scope so job RSS is not dgxq.service's 30G peak.
+                            proc = start_job_runner(
+                                job_id, exit_path, job["argv"],
+                                cwd=job["cwd"] or None, env=env, logfile=logfile)
                         except OSError as exc:
                             logfile.write(f"dgxq: cannot start job: {exc}\n".encode())
                             exit_code, state, reason = 127, "failed", f"cannot start: {exc}"
@@ -1359,6 +1396,10 @@ class Worker(threading.Thread):
         rc = None
         try:
             while True:
+                # Feed systemd WatchdogSec: supervise only sends WATCHDOG=1 while last_tick is fresh.
+                # Job threads spend minutes in wait_for; without this the main scheduler tick can go
+                # stale under load and the unit is SIGABRT'd (#1596/#1597).
+                self.last_tick = time.monotonic()
                 rc = proc.poll()
                 if rc is not None:
                     break

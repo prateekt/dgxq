@@ -1840,7 +1840,8 @@ def serve(bind: list[str], port: int) -> None:  # pragma: no cover (run by test_
                 current = ctx.worker
                 j = ctx.janitor
                 j_ok = j is None or j.is_alive()
-                if current.is_alive() and j_ok and time.monotonic() - current.last_tick < 60:
+                # Freshness window must stay below WatchdogSec (300s). wait_for also advances last_tick.
+                if current.is_alive() and j_ok and time.monotonic() - current.last_tick < 120:
                     sdnotify.notify("WATCHDOG=1")
             except Exception as exc:  # the supervisor must not die quietly either
                 log(f"supervisor error: {exc!r}")

@@ -440,6 +440,11 @@ def ollama_gpu_problems(project: str, ollama_url: str | None = None) -> list[str
         name = (row.get("name") or row.get("service") or "").lower()
         if "ollama" not in image and "ollama" not in name:
             continue
+        # Init/sidecar containers often match "ollama" in the name but have no nvidia-smi
+        # (#1579 plato-privacy-mvp-s12-ollama-init-1). Only probe runtime Ollama services.
+        service = (row.get("service") or "").lower()
+        if "init" in name.split("-") or "init" in service.split("-") or name.endswith("-init"):
+            continue
         if row.get("ip"):
             project_ips.add(row["ip"])
         ok, tail = docker.exec_in(row["id"], ["nvidia-smi", "-L"])

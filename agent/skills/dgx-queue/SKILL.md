@@ -290,6 +290,7 @@ dgxq session end <id>                        # release it; then read dgxq report
 | exit 69 | daemon unreachable. Check tailnet, then `ssh dgx-spark systemctl --user status dgxq`. Tell the user. Do not run directly |
 | exit 77 | token missing or not allowed. See Credentials. Do not print it |
 | exit 75 | rate limited or over quota. Wait and retry, or cancel your own queued jobs |
+| `job_lost` / daemon Watchdog timeout | 0.19+: job threads refresh `last_tick` during `wait_for`, `WatchdogSec=300`, and jobs prefer a transient user systemd scope so RSS is not the dgxq.service cgroup. If it still happens, check `journalctl --user -u dgxq` for OOM/watchdog and tell the user |
 | job stays `queued` | `dgxq status` / `--brief`: held, **DRAINING/PAUSED (admit blocked)**, a bench ahead, thermal guard, sticky `BROKEN stack …`, or a crash-loop quarantine (needs the user: `ack-boot`). If doctor says stuck draining, a person must `dgxq resume` |
 | instant `stack_cascade` cancel / 422 stack broken | sticky break from an older stack failure — `dgxq stacks unblock PROJECT` then recreate/fix; do not blind-resubmit |
 | 409 label breaker / label inflight | same label failed too often (3 same-family or 4 any-kind in 2h) or still queued/running — fix cause; `--override-breaker` once; never rename-to-dodge |

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.19.0
+
+Last-72h fleet lessons: keep long runs alive under watchdog pressure; fewer false bench invalids
+
+Fixed
+
+- **Watchdog tick during wait_for**: job threads refresh `worker.last_tick` every poll so systemd keeps getting `WATCHDOG=1` while a healthy job runs (#1596/#1597 lost to WatchdogSec after a stale tick).
+- **WatchdogSec=300**: backup headroom in `deploy/dgxq.service`; supervise freshness window 120s.
+- **Job user scope**: start runner via `systemd-run --user --scope` (`dgxq-job-ID.scope`) so job RSS is not the dgxq.service ~30G peak; `DGXQ_JOB_SCOPE=0` or missing systemd-run falls back to session Popen.
+- **NVML skip init**: `ollama_gpu_problems` ignores `*-ollama-init*` sidecars without `nvidia-smi` (#1579).
+- **`[No data]` grace**: three consecutive samples before `foreign_gpu_process` (#1509), whether or not `/proc/pid` exists.
+
 ## 0.18.2
 
 Fixed

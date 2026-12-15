@@ -38,6 +38,9 @@ SW_THERMAL_MASK = 0x20
 SW_THERMAL_SUSTAIN_SAMPLES = 3
 SW_THERMAL_MAX_PCT = 1.0
 BENCH_COOL_TIMEOUT_S = 180.0
+# Consecutive [No data] compute-app samples before foreign_gpu_process (#1509). Covers both
+# vanished PIDs and live PIDs whose name has not resolved yet.
+NODATA_FOREIGN_SAMPLES = 3
 
 _env_float = common.env_float
 pgrp_of = common.pgrp_of
@@ -293,7 +296,7 @@ class Recorder(threading.Thread):
         self.unreadable = 0
         self._flagged = set()
         self._sw_thermal_streak: dict[str, int] = {}
-        self._pending_nodata_pids: set[int] = set()
+        self._nodata_streak: dict[int, int] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._file = open(self.path, "a", encoding="utf-8")
@@ -311,9 +314,9 @@ class Recorder(threading.Thread):
             own_projects = set(self.own_projects)
             job_pgid = self.job_pgid
             job_run_id = self.job_run_id
-            prev_pending_nodata = set(self._pending_nodata_pids)
+            prev_nodata = dict(self._nodata_streak)
         foreign = []
-        next_pending_nodata: set[int] = set()
+        next_nodata: dict[int, int] = {}
         if apps is None:
             self.unreadable += 1
         else:
@@ -323,9 +326,10 @@ class Recorder(threading.Thread):
                         or pid in in_stack
                         or owned_by_job(pid, job_pgid=job_pgid, job_run_id=job_run_id)):
                     continue
-                if name == "[No data]" and not (sysinfo.proc_root() / str(pid)).exists():
-                    if pid not in prev_pending_nodata:
-                        next_pending_nodata.add(pid)
+                if name == "[No data]":
+                    streak = prev_nodata.get(pid, 0) + 1
+                    next_nodata[pid] = streak
+                    if streak < NODATA_FOREIGN_SAMPLES:
                         continue
                 foreign.append({"pid": pid, "name": name, "mem_mb": mem})
         sample = {
@@ -342,7 +346,7 @@ class Recorder(threading.Thread):
         if tel.get("throttle_mask") is not None:
             sample["throttle_mask"] = tel["throttle_mask"]
         with self._lock:
-            self._pending_nodata_pids = next_pending_nodata
+            self._nodata_streak = next_nodata
             if self._file.closed:
                 return sample
             sample["phase"] = self.phase

@@ -99,8 +99,10 @@ class BenchThrottleAndCooldownTest(unittest.TestCase):
         finally:
             rec.stop()
 
-    def test_vanished_nodata_needs_two_samples(self):
+    def test_nodata_needs_three_consecutive_samples(self):
+        # 0.19: [No data] (vanished or live) needs NODATA_FOREIGN_SAMPLES before foreign (#1509).
         from dgxq import sysinfo
+        from dgxq.bench import NODATA_FOREIGN_SAMPLES
         rec = Recorder(self.tmp / "nodata.jsonl")
         try:
             rec.phase = "run"
@@ -109,14 +111,12 @@ class BenchThrottleAndCooldownTest(unittest.TestCase):
             with mock.patch.object(sysinfo, "gpu_telemetry", return_value=tel), \
                  mock.patch.object(sysinfo, "mem_and_swap_mb", return_value=(100000.0, 0.0)), \
                  mock.patch.object(sysinfo, "compute_apps", return_value=apps), \
-                 mock.patch.object(sysinfo, "proc_root", return_value=self.tmp / "empty_proc"), \
                  mock.patch("dgxq.bench.stacks.pids_in_projects", return_value=set()), \
-                 mock.patch("dgxq.bench.runtimes.run_id_of", return_value=None):
-                (self.tmp / "empty_proc").mkdir(exist_ok=True)
-                s1 = rec.sample()
-                self.assertEqual(s1["foreign_apps"], [])
-                s2 = rec.sample()
-                self.assertTrue(any(a["pid"] == 4242 for a in s2["foreign_apps"]))
+                 mock.patch("dgxq.bench.runtimes.run_id_of", return_value=None), \
+                 mock.patch("dgxq.bench.owned_by_job", return_value=False):
+                for _ in range(NODATA_FOREIGN_SAMPLES - 1):
+                    self.assertEqual(rec.sample()["foreign_apps"], [])
+                self.assertTrue(any(a["pid"] == 4242 for a in rec.sample()["foreign_apps"]))
         finally:
             rec.stop()
 
