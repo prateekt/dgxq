@@ -21,6 +21,7 @@ Plain-language guides (for humans): `docs/` in the dgxq repo (`README.md`, `conc
 8. Never run verification, destructive, or kill tests on the Spark unless the user says it is time, and never while a benchmark is running.
 9. **Job dirs and logs on the Spark are temporary and will be deleted** (age retention, size caps, or `forget`). Before you finish a turn after a job ends, **pull or return** every artifact and result you still need (`dgxq artifacts <id> --pull DIR` / `--cat PATH`, or put `show`/`report` numbers in the user reply). Never plan to “come back later” for files on the Spark.
 10. **Clean up your own finished jobs.** After you have pulled/returned what you need, run `dgxq forget <id>` (or `dgxq forget --mine --older-than 6h` for a backlog). Leaving job dirs for automatic housekeeping is not the agent default—especially after overnight fleets.
+11. **Bake-offs use `--bakeoff`.** Candidate/try-once model jobs must pass `--bakeoff` so their models are reclaimed after. Workhorse pulls use `dgxq pull --keep` (or pin). On disk pressure, inspect with `dgxq disk --host` / `dgxq reclaim --dry-run`; do not fill the root FS with untagged bake-offs.
 
 ## Picture first
 
@@ -106,7 +107,8 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq free [--json]` | is the GPU free? Exit codes below |
 | `dgxq wait-free [--timeout S] [--interval S] [-q]` | block until free (exit 0), or exit 124 on timeout |
 | `dgxq doctor [--json]` | GPU health, foreign GPU users, memory, swap, disk (jobs/work/repos sizes + retention/grace), Ollama residency, queue lanes, pins. Exits 1 when the box is not ready |
-| `dgxq disk [--json]` | Spark disk breakdown for dgxq state (`jobs/`, `logs/`, `staging/`, `work/`, `repos/`, …), free space, caps, and largest finished job dirs (yours first) with a forget hint |
+| `dgxq disk [--host] [--json]` | Spark disk breakdown for dgxq state plus free/used %; `--host` adds Ollama/HF/docker/watch-path inventory |
+| `dgxq reclaim [--dry-run\|--apply --yes] [--json]` | Plan or apply host reclaim (Docker cache/anon volumes, stage TTL, cold orphans). Auto-reclaim also runs on a schedule and under disk pressure |
 | `dgxq events [--limit N] [--all] [--json]` | recent unloads, alerts (`residue_left`, `unload_failed`, `thermal_pause`, `job_lost`, `lane_stuck`), adoption, retention. `--all` adds the routine `job_finished` and `queue_empty` lines |
 | `dgxq last [-n N] [--all] [--json]` | what happened to my last finished job: outcome, run and wait time, power, bench verdict, and for a failure the reason and last output line. Exit 66 when there is none |
 | `dgxq digest [--since 90m\|8h\|2d\|last] [--mark] [--mine] [--json]` | what happened while you were away: counts by outcome and owner, failures, benchmark validity, measured energy, alerts and holds. Non-admin tokens default to `--mine`. `--mark` remembers now so `--since last` starts there next time |
@@ -119,7 +121,7 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq status --all [--json]` | one line per registered target: free, busy, held, or unreachable. Exit 0 if any answered |
 | `dgxq models [--json]` | installed and resident models per Ollama endpoint (pinned, keep-warm), every process holding GPU memory by runtime (Ollama, vLLM, llama.cpp, LM Studio) with its model and owning job, and free RAM |
 | `dgxq fit MODEL [--extra-mb N] [--url URL] [--json]` | would the model fit in the memory free now? Exit 0 fits or already loaded, 1 does not fit, 66 not installed, 69 no endpoint answered. Use `--extra-mb` for context room. Run it before you queue a big model, it is the rule admission applies |
-| `dgxq pull MODEL [--url URL] [--no-wait]` | download a model as a queued no-GPU job (it runs beside GPU work, not beside a bench) and follow its log. Never `ollama pull` on the Spark yourself |
+| `dgxq pull MODEL [--keep] [--estimated-mb N] [--url URL] [--no-wait]` | download a model as a queued no-GPU job. **Ephemeral by default** (removed after unless `--keep` or pinned). Never `ollama pull` on the Spark yourself |
 | `dgxq usage [--since 7d] [--by project\|owner\|label\|kind\|model] [--rate PRICE] [--json] [--csv]` | GPU-hours, energy and energy above idle by project, owner and so on. It states how much of the GPU time had power measured (only `--timed` and `--bench` jobs do), so say that coverage when you quote an energy figure |
 | `dgxq progress PERCENT [-m TEXT]`, `dgxq progress --done N --total M` | inside a job: report how far along it is. Prefer writing `$DGXQ_PROGRESS` (or this command). The worker also scrapes nested JSON `{"progress":{...}}` from stdout when the file is unused, including MVP `success`/`registered` counts. Progress, log output, and GPU util≥5% all count as activity for stall detection |
 | `dgxq reserve --for 2h [--in 30m] --reason TEXT`, `dgxq reserve`, `dgxq reserve --release ID` | book the GPU for a window: other owners' gpu and bench jobs wait, yours run, light jobs are unaffected, and a running job is never stopped. A job whose history says it cannot finish before a window opens waits for it. `dgxq free` then exits 24. Owners get at most 12 h and 3 windows. Release it when you are done |
@@ -153,6 +155,7 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `--timeout S` | kill the job after S seconds (a per-lane default applies) |
 | `--stall-timeout S` | kill the job when its log/progress/GPU util is silent for S seconds. GPU/bench default 40m (`DGXQ_DEFAULT_STALL_TIMEOUT_S=0` disables) |
 | `--model NAME` | Ollama model the job needs. Its loaded state is recorded and restored |
+| `--bakeoff` | candidate/try-once job: after finish, reclaim models this job used unless pinned or also used by non-bakeoff jobs. **Required** for bake-offs; omit for production studies |
 | `--ollama-url URL` | Ollama endpoint on the Spark for `--model` (default `http://127.0.0.1:11434`) |
 | `--keep-warm S` | leave `--model` resident S seconds after the job (needs `--model`) so the next job on it does not reload it |
 | `--timed` | sample power on a non-bench job (labelled `shared`) |

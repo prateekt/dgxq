@@ -126,7 +126,11 @@ REASON_RULES = [
     ("refused_memory", re.compile(r"^memory admission|^model .* needs \d+ MB"), "not enough memory to start",
      "`dgxq models` shows what holds memory; `dgxq fit MODEL` says what fits"),
     ("refused_disk", re.compile(r"^disk admission"), "not enough disk space to start",
-     "`dgxq disk` and `dgxq doctor` show free disk; forget finished jobs if state dirs are large"),
+     "`dgxq disk --host` and `dgxq reclaim --dry-run`; forget finished jobs if state dirs are large"),
+    ("disk_watchdog", re.compile(r"^disk watchdog:", re.I),
+     "the job was stopped because free disk dipped below the run floor",
+     "`dgxq reclaim --dry-run` / `--apply --yes`, or free host model caches; floors are "
+     "DGXQ_DISK_RUN_FLOOR_MB and DGXQ_DISK_KILL_USED_PCT"),
     ("crash_loop", re.compile(r"crash-?loop|restart loop", re.I),
      "a container entered a crash-restart loop",
      "check the offending container's logs (`dgxq artifacts <id>` or `dgxq containers --logs SERVICE`) and fix the "

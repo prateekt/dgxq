@@ -322,7 +322,8 @@ def _mark(ok, advisory: bool = False) -> str:
 
 def cmd_disk(args) -> int:
     require_capabilities({"disk": "dgxq disk"})
-    data = api("GET", "/v1/disk")
+    q = "?host=1" if getattr(args, "host", False) else ""
+    data = api("GET", f"/v1/disk{q}")
     if args.json:
         print(json.dumps(data, indent=2))
         return 0
@@ -348,7 +349,50 @@ def cmd_disk(args) -> int:
             print(f"  #{row['id']} {row['bytes_mb']} MB  {row.get('owner') or '-'}  {label}{mine}")
     if data.get("forget_hint"):
         print(data["forget_hint"])
+    host = data.get("host") or {}
+    if host:
+        print(f"host: level={host.get('level') or data.get('level')}  "
+              f"free={host.get('free_mb')} MB  used={host.get('used_pct')}%")
+        for row in (host.get("roots") or [])[:8]:
+            print(f"  {row.get('mb')} MB  {row.get('path')}")
+        for row in (host.get("top_home") or [])[:8]:
+            print(f"  home {row.get('mb')} MB  {row.get('path')}")
     return 0
+
+
+def cmd_reclaim(args) -> int:
+    require_capabilities({"reclaim": "dgxq reclaim"})
+    apply = bool(getattr(args, "apply", False))
+    if apply and not getattr(args, "yes", False):
+        print("dgxq: reclaim --apply needs --yes", file=sys.stderr)
+        return EX_USAGE
+    body = {
+        "dry_run": not apply,
+        "apply": apply,
+        "yes": bool(getattr(args, "yes", False)),
+        "orphans": not bool(getattr(args, "no_orphans", False)),
+    }
+    data = api("POST", "/v1/reclaim", body)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    if data.get("dry_run", True) and "items" in data:
+        print(f"reclaim plan  level={data.get('level')}  est_mb={data.get('est_mb')}  "
+              f"delete={len(data.get('delete') or [])} keep={len(data.get('keep') or [])}")
+        for item in (data.get("items") or [])[:40]:
+            action = item.get("action")
+            tier = item.get("tier")
+            detail = item.get("path") or item.get("model") or item.get("detail") or ""
+            print(f"  [{tier}] {action}  {detail}")
+        if len(data.get("items") or []) > 40:
+            print(f"  … {len(data['items']) - 40} more")
+        print("run with: dgxq reclaim --apply --yes")
+        return 0
+    print(f"reclaim {'dry-run' if data.get('dry_run') else 'applied'}: "
+          f"deleted={len(data.get('deleted') or [])} "
+          f"errors={len(data.get('errors') or [])} "
+          f"reclaimed_mb={data.get('reclaimed_mb')}")
+    return 0 if not data.get("errors") else 1
 
 
 def cmd_doctor(args) -> int:
@@ -618,9 +662,12 @@ def cmd_fit(args) -> int:
 
 def cmd_pull(args) -> int:
     require_capabilities({"models": "dgxq pull"})
-    body = {"model": args.model, "owner": args.owner or default_owner()}
+    body = {"model": args.model, "owner": args.owner or default_owner(),
+            "keep": bool(getattr(args, "keep", False))}
     if args.url:
         body["url"] = args.url
+    if getattr(args, "estimated_mb", None) is not None:
+        body["estimated_mb"] = args.estimated_mb
     job = api("POST", "/v1/pull", body)
     print(f"dgxq: queued {describe(job)}", file=sys.stderr)
     if args.no_wait:

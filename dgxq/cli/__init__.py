@@ -55,6 +55,7 @@ from .inspect import (
     cmd_compare,
     cmd_digest,
     cmd_disk,
+    cmd_reclaim,
     cmd_doctor,
     cmd_events,
     cmd_fit,
@@ -130,6 +131,9 @@ def build_parser() -> argparse.ArgumentParser:
         lane.add_argument("--no-gpu", action="store_true",
                           help="non-GPU work (for example pytest): may run alongside a GPU job, never alongside a bench")
         p.add_argument("--model", help="Ollama model the job needs; its loaded state is recorded and restored")
+        p.add_argument("--bakeoff", action="store_true",
+                       help="candidate/try-once job: reclaim models this job used after it ends "
+                            "(unless pinned or also used by non-bakeoff jobs)")
         p.add_argument("--allow-noisy", action="store_true",
                        help="bench only: run even if the box is not quiet, and mark the result invalid")
         p.add_argument("--bench-wait", type=float, default=None,
@@ -422,8 +426,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("disk", help="Spark disk usage for dgxq state dirs and largest finished job trees")
+    p.add_argument("--host", action="store_true",
+                   help="include host inventory (Ollama/HF/docker/watch paths and top $HOME dirs)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_disk)
+
+    p = sub.add_parser("reclaim", help="plan or apply host disk reclaim (safe Docker/cache, stage TTL, orphans)")
+    p.add_argument("--dry-run", action="store_true", default=True,
+                   help="show KEEP/DELETE plan without deleting (default)")
+    p.add_argument("--apply", action="store_true",
+                   help="execute the reclaim plan")
+    p.add_argument("--yes", action="store_true",
+                   help="required with --apply")
+    p.add_argument("--no-orphans", action="store_true",
+                   help="skip cold-model orphan sweep")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_reclaim)
 
     p = sub.add_parser("events", help="recent daemon events: unloads, alerts, adoption, retention")
     p.add_argument("--limit", type=int, default=30)
@@ -483,6 +501,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("model")
     p.add_argument("--url", help="which Ollama endpoint (default: the first)")
     p.add_argument("--owner")
+    p.add_argument("--keep", action="store_true",
+                   help="retain the model after the pull (default: ephemeral — removed after unless pinned)")
+    p.add_argument("--estimated-mb", type=float, default=None, dest="estimated_mb",
+                   help="size hint for disk admission when the model is not yet listed")
     p.add_argument("--no-wait", action="store_true", help="queue it and print the job id")
     p.set_defaults(func=cmd_pull)
 

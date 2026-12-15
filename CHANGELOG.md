@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.20.0
+
+Host disk pressure and bake-off-aware reclaim so weeks of model pulls cannot silently fill the Spark
+
+Added
+
+- **`--bakeoff`**: candidate/try-once jobs reclaim unprotected models they used after finish; pins and non-bakeoff usage keep workhorses.
+- **Ephemeral `dgxq pull`**: default removes the model after the pull unless `--keep` or pinned; optional `--estimated-mb` for size admission.
+- **`dgxq reclaim --dry-run|--apply --yes`**: safe Docker/cache tier, stage TTL, orphan sweep (same tiers as janitor auto-reclaim).
+- **`dgxq disk --host`**: host inventory (Ollama/HF/watch paths, top `$HOME`).
+- **Usage ledger**: tracks bakeoff vs shared model use for keep decisions.
+- **Auto reclaim**: daily safe tier + stage TTL; warn/refuse triggers; post-bakeoff cleanup; `reclaim_auto` / `disk_pressure` / `reclaim_bakeoff` events.
+
+Changed
+
+- **Disk admit default** `DGXQ_DISK_MIN_FREE_MB=51200` (50G); also refuse at `DGXQ_DISK_REFUSE_USED_PCT=92`.
+- **Disk warn** at 100G free or 85% used; **run kill** at 10G free or 97% used (watchdog with grace/hold).
+- **Doctor** disk check aligned with admit floors (no hardcoded 1G).
+
 ## 0.19.0
 
 Last-72h fleet lessons: keep long runs alive under watchdog pressure; fewer false bench invalids

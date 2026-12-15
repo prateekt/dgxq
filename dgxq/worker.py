@@ -629,10 +629,10 @@ class Worker(threading.Thread):
             if avail is not None and avail < floor:
                 return False, (f"memory admission: {avail:.0f} MB available, floor {floor:.0f} MB; "
                                f"resident: {self._resident_summary()}")
-        min_free = _env_float("DGXQ_DISK_MIN_FREE_MB", 1024)
-        free = sysinfo.free_disk_mb(self.log_dir)
-        if min_free > 0 and free is not None and free < min_free:
-            return False, f"disk admission: {free:.0f} MB free, need {min_free:.0f} MB"
+        from . import hostdisk
+        disk_why = hostdisk.admit_refusal(self.log_dir)
+        if disk_why:
+            return False, disk_why
         if job["model"]:
             fit = self._fit_check(job)
             if fit:
@@ -945,6 +945,29 @@ class Worker(threading.Thread):
         self.store.finish(job_id, state, exit_code, reason,
                           reason_tail=tail(log_path) if state != "done" else None, ended_at=ended_at)
         log(f"job {job_id} {state} exit={exit_code} {reason or ''}".rstrip())
+        # Bake-off / ephemeral pull: reclaim unprotected models this job used.
+        try:
+            from . import reclaim, usage_ledger
+            fresh = self.store.get(job_id) or job
+            models = usage_ledger.models_from_job(fresh)
+            if models and not fresh.get("bakeoff"):
+                usage_ledger.record_job_models(self.store, fresh, models)
+            if fresh.get("bakeoff") or (str(fresh.get("label") or "").startswith("pull:")
+                                        and not fresh.get("keep_model")):
+                if models:
+                    self.store.merge_metrics(job_id, models_used=models)
+                report = reclaim.reclaim_after_job(self.store, fresh, home=self.home)
+                if report and not report.get("skipped"):
+                    self.store.merge_metrics(job_id, reclaim_bakeoff=report)
+                    deleted = [i.get("model") for i in report.get("deleted") or [] if i.get("model")]
+                    self.store.add_event(
+                        "info", "reclaim_bakeoff",
+                        f"job {job_id}: bakeoff reclaim removed {len(deleted)} model(s)"
+                        + (f": {', '.join(deleted[:5])}" if deleted else ""),
+                        {"job": job_id, "deleted": deleted[:20],
+                         "kept": [i.get("model") for i in report.get("kept") or [] if i.get("model")][:20]})
+        except Exception as exc:
+            log(f"job {job_id}: bakeoff reclaim failed: {exc!r}")
 
     def _acquire_stack(self, job, ws, phases):
         """Bring up the compose stack the job asked for, before its snapshot, so its containers are part of the
@@ -1392,6 +1415,10 @@ class Worker(threading.Thread):
         log_seen, log_changed = None, started  # idle time is measured on the monotonic clock, not file mtimes
         low_mem_since: float | None = None
         mem_pressure_warned = False
+        low_disk_since: float | None = None
+        disk_pressure_warned = False
+        disk_floor_hold_s = _env_float("DGXQ_DISK_RUN_FLOOR_HOLD_S", 30.0)
+        disk_floor_grace_s = _env_float("DGXQ_DISK_RUN_FLOOR_GRACE_S", 120.0)
         stop_reason = None
         rc = None
         try:
@@ -1476,6 +1503,35 @@ class Worker(threading.Thread):
                         low_mem_since = None
                 elif paused:
                     low_mem_since = None
+                # Disk watchdog: same grace/hold pattern as memory (host ENOSPC / near-full root).
+                if stop_reason is None and not paused:
+                    from . import hostdisk
+                    disk_path = getattr(self, "log_dir", None) or getattr(self, "home", None) or "."
+                    tripped, disk_free, disk_floor = hostdisk.run_watchdog_trip(disk_path)
+                    if tripped:
+                        in_grace = (now - started) < disk_floor_grace_s
+                        if in_grace:
+                            low_disk_since = None
+                            if not disk_pressure_warned:
+                                disk_pressure_warned = True
+                                free_txt = "unknown" if disk_free is None else f"{disk_free:.0f}"
+                                self.store.add_event(
+                                    "warn", "disk_pressure",
+                                    f"job {job_id}: {free_txt} MB free below disk run floor "
+                                    f"{disk_floor:.0f} MB during startup grace ({disk_floor_grace_s:g}s)",
+                                    {"job": job_id, "free_mb": disk_free, "floor_mb": disk_floor})
+                        elif low_disk_since is None:
+                            low_disk_since = now
+                        elif now - low_disk_since >= disk_floor_hold_s:
+                            info["disk_watchdog"] = {"free_mb": disk_free, "floor_mb": disk_floor,
+                                                     "hold_s": disk_floor_hold_s, "grace_s": disk_floor_grace_s}
+                            free_txt = "unknown" if disk_free is None else f"{disk_free:.0f}"
+                            stop_reason = ("failed",
+                                           f"disk watchdog: {free_txt} MB free, floor {disk_floor:.0f} MB")
+                    else:
+                        low_disk_since = None
+                elif paused:
+                    low_disk_since = None
                 if stop_reason:
                     self.thermal.release(job_id)  # a stopped group cannot act on SIGTERM until it continues
                     self.terminate(proc)

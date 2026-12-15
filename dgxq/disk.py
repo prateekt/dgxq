@@ -277,13 +277,69 @@ def _disk_pressure(parts: dict) -> str | None:
     return "; ".join(hints) if hints else None
 
 
-def usage_report(home, store, *, owner: str | None = None, admin: bool = False, top_n: int = 15) -> dict:
+def host_inventory(*, deep: bool = False, top_n: int = 15) -> dict:
+    """Host filesystem consumers outside the dgxq state dir (Ollama/HF/docker/watch paths)."""
+    from . import hostdisk
+    home = Path.home()
+    stats = hostdisk.disk_stats(home)
+    roots = []
+    watch = os.environ.get(
+        "DGXQ_DISK_WATCH_PATHS",
+        "~/.ollama:~/vlm_bench/ollama_models:~/.cache/huggingface:~/.cache/huggingface-q1:"
+        "~/vlm_bench/hf_cache:/usr/share/ollama",
+    )
+    for raw in watch.split(":"):
+        raw = raw.strip()
+        if not raw:
+            continue
+        path = Path(os.path.expanduser(raw))
+        if not path.exists():
+            continue
+        roots.append({"path": str(path), "mb": round(dir_bytes(path) / (1024 * 1024), 1)})
+    roots.sort(key=lambda r: -r["mb"])
+    top = []
+    if deep:
+        try:
+            # Depth-1 under $HOME (fast enough for --host)
+            for child in home.iterdir():
+                if child.name.startswith(".") and child.name not in (
+                        ".cache", ".ollama", ".local"):
+                    continue
+                if not child.is_dir():
+                    continue
+                top.append({"path": str(child), "mb": round(dir_bytes(child) / (1024 * 1024), 1)})
+            top.sort(key=lambda r: -r["mb"])
+            top = top[:top_n]
+        except OSError:
+            pass
+    docker_df = None
+    try:
+        import subprocess as _sp
+        out = _sp.run(["docker", "system", "df", "--format", "{{.Type}}\t{{.Size}}\t{{.Reclaimable}}"],
+                      capture_output=True, text=True, timeout=30)
+        if out.returncode == 0:
+            docker_df = out.stdout.strip()
+    except (OSError, Exception):
+        docker_df = None
+    return {
+        **stats,
+        "level": hostdisk.level(home),
+        "roots": roots[:top_n],
+        "top_home": top,
+        "docker_df": docker_df,
+    }
+
+
+def usage_report(home, store, *, owner: str | None = None, admin: bool = False, top_n: int = 15,
+                 host: bool = False) -> dict:
     """Breakdown of dgxq state directory sizes and largest finished job dirs."""
+    from . import hostdisk
     home = Path(home)
     parts = {}
     for name in ("jobs", "logs", "staging", "work", "repos", "venvs", "backups", "stacks"):
         parts[name + "_mb"] = round(dir_bytes(home / name) / (1024 * 1024), 2)
-    free = sysinfo.free_disk_mb(home)
+    stats = hostdisk.disk_stats(home)
+    free = stats.get("free_mb")
     largest = []
     jobs_root = home / "jobs"
     if jobs_root.is_dir():
@@ -308,9 +364,13 @@ def usage_report(home, store, *, owner: str | None = None, admin: bool = False, 
             largest.append(row)
     largest.sort(key=lambda r: (-int(r.get("mine") or 0), -r["bytes"]))
     mine_hint = [r["id"] for r in largest if r.get("mine")][:8]
-    return {
+    out = {
         "home": str(home),
         "free_mb": None if free is None else round(free, 1),
+        "used_mb": stats.get("used_mb"),
+        "used_pct": stats.get("used_pct"),
+        "total_mb": stats.get("total_mb"),
+        "level": hostdisk.level(home),
         "parts_mb": parts,
         "total_state_mb": round(sum(parts.values()), 2),
         "caps": {
@@ -325,6 +385,12 @@ def usage_report(home, store, *, owner: str | None = None, admin: bool = False, 
             "worktree_ttl_s": _env_float("DGXQ_WORKTREE_TTL_S", 2 * 86400),
             "venv_ttl_s": _env_float("DGXQ_VENV_TTL_S", 7 * 86400),
             "venvs_max_mb": _env_float("DGXQ_VENVS_MAX_MB", 4096.0),
+            "disk_min_free_mb": hostdisk.min_free_mb(),
+            "disk_warn_free_mb": hostdisk.warn_free_mb(),
+            "disk_run_floor_mb": hostdisk.run_floor_mb(),
+            "disk_warn_used_pct": hostdisk.warn_used_pct(),
+            "disk_refuse_used_pct": hostdisk.refuse_used_pct(),
+            "disk_kill_used_pct": hostdisk.kill_used_pct(),
         },
         "largest_jobs": largest[:top_n],
         "forget_hint": (
@@ -333,9 +399,13 @@ def usage_report(home, store, *, owner: str | None = None, admin: bool = False, 
             "after you pull artifacts, clean up with: dgxq forget ID   or   dgxq forget --mine --older-than 6h"
         ),
         "warning": ("data on the Spark can be deleted (grace/caps/forget). "
-                    "Pull or return what you need, then forget your own finished jobs."),
+                    "Pull or return what you need, then forget your own finished jobs. "
+                    "Host models: `dgxq reclaim --dry-run` / pin workhorses / use --bakeoff for candidates."),
         "pressure": _disk_pressure(parts),
     }
+    # Always attach a light host summary; deep scan on --host
+    out["host"] = host_inventory(deep=host, top_n=top_n)
+    return out
 
 
 def attach_disk_fields(job: dict, home) -> dict:

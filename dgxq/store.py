@@ -34,7 +34,7 @@ def _reason_from_tail(reason_tail: str) -> str | None:
         if _REASON_TAIL_HINT.search(line):
             return line[:240]
     return lines[-1][:240]
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -99,6 +99,9 @@ JOB_COLUMNS = {
     "bench_cool_below_c": "REAL",
     "after_any_ids": "TEXT",
     "submit_spec": "TEXT",
+    # version 16: bake-off jobs reclaim models after finish; pull --keep retains ephemeral pulls
+    "bakeoff": "INTEGER NOT NULL DEFAULT 0",
+    "keep_model": "INTEGER NOT NULL DEFAULT 0",
 }
 
 EVENTS_SQL = """
@@ -327,6 +330,8 @@ class Store:
         job["allow_noisy"] = bool(job["allow_noisy"])
         job["notify"] = bool(job.get("notify"))
         job["crash_loop_guard"] = True if job.get("crash_loop_guard") is None else bool(job["crash_loop_guard"])
+        job["bakeoff"] = bool(job.get("bakeoff"))
+        job["keep_model"] = bool(job.get("keep_model"))
         # strict: nothing else ran on the box while this job ran. shared: other lanes may have run alongside.
         job["isolation"] = "strict" if job["kind"] == "bench" else "shared"
         now = self.clock()

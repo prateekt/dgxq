@@ -69,7 +69,7 @@ RETRYABLE_FIELDS = frozenset({
     "bench_wait", "bench_cool_below_c", "expect_count", "require_inputs", "require_manifest",
     "stall_timeout", "lease_s", "max_wait", "keep_warm", "checkout", "requirements", "stack",
     "bench_fail_fast", "collect", "notify", "resumable", "max_attempts", "project", "label",
-    "model", "ollama_url",
+    "model", "ollama_url", "bakeoff", "keep_model",
 })
 NON_RETRYABLE_FIELDS = frozenset({
     "env", "owner", "idem_key", "check_only", "after_ids", "after_any_ids", "session",
@@ -526,6 +526,14 @@ def validate_submission(body: dict, admin: bool = True) -> dict:
             raise ValueError("ollama_url must be one of the daemon's configured Ollama endpoints")
         clean["ollama_url"] = normalized
     clean["override_breaker"] = bool(body.get("override_breaker"))
+    bakeoff = body.get("bakeoff", False)
+    if not isinstance(bakeoff, bool):
+        raise ValueError("bakeoff must be true or false")
+    clean["bakeoff"] = bakeoff
+    keep_model = body.get("keep_model", False)
+    if not isinstance(keep_model, bool):
+        raise ValueError("keep_model must be true or false")
+    clean["keep_model"] = keep_model
     return clean
 
 
@@ -994,12 +1002,34 @@ class Handler(BaseHTTPRequestHandler):
                 url = body.get("url") or (configured[0] if configured else None)
                 if not url or url.rstrip("/") not in configured:
                     raise ValueError("url must be one of the daemon's Ollama endpoints, and there must be one")
+                keep_model = bool(body.get("keep") or body.get("keep_model"))
+                # Pull size admission: refuse if download would breach the free-disk floor.
+                from . import hostdisk
+                size_b = ollama.model_size(url.rstrip("/"), model)
+                # Unknown size: estimate nothing; known remote size from tags only works if already listed.
+                # Use optional body.estimated_mb when client knows (HF etc.).
+                est_mb = body.get("estimated_mb")
+                if est_mb is not None:
+                    try:
+                        est_mb = float(est_mb)
+                    except (TypeError, ValueError):
+                        raise ValueError("estimated_mb must be a number") from None
+                elif size_b:
+                    est_mb = size_b / (1024 * 1024)
+                else:
+                    est_mb = 0.0
+                home = self.ctx.home or home_dir()
+                why = hostdisk.pull_size_refusal(home, float(est_mb or 0))
+                if why:
+                    return self.send_json(409, {"error": why})
                 package_dir = str(Path(__file__).resolve().parent.parent)
+                # model stays None on the row (historical pull jobs); reclaim reads pull:NAME from label.
                 job = {"argv": [sys.executable, "-m", "dgxq.pull", url.rstrip("/"), model], "label": f"pull:{model}",
                        "kind": "light", "model": None, "project": "dgxq", "cwd": None,
                        "env": {"PYTHONPATH": package_dir}, "stall_timeout": 600.0,
                        "owner": body.get("owner") if admin else name, "priority": int(body.get("priority") or 0),
-                       "timeout": float(body.get("timeout") or 6 * 3600)}
+                       "timeout": float(body.get("timeout") or 6 * 3600),
+                       "keep_model": keep_model, "bakeoff": not keep_model}
                 return self.submit_job(validate_submission(job))
             if method == "GET" and path == "/v1/stacks":
                 return self.send_json(200, {"stacks": stacks.listing(self.ctx.home or home_dir(), store)})
@@ -1141,8 +1171,37 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"cancelled": results})
             if method == "GET" and path == "/v1/disk":
                 name, admin = self.who()
+                host = query.get("host", ["0"])[0] in ("1", "true", "yes")
                 return self.send_json(200, disk.usage_report(
-                    self.ctx.home or home_dir(), store, owner=None if admin else name, admin=admin))
+                    self.ctx.home or home_dir(), store, owner=None if admin else name, admin=admin,
+                    host=host))
+            if method == "POST" and path == "/v1/reclaim":
+                name, admin = self.who()
+                body = self.read_json() or {}
+                dry_run = bool(body.get("dry_run", True))
+                apply = bool(body.get("apply"))
+                if apply:
+                    dry_run = False
+                if not dry_run and not admin and not body.get("yes"):
+                    # Non-admin may dry-run; apply needs yes=true (agents pass --yes).
+                    if not body.get("yes"):
+                        return self.send_json(400, {"error": "reclaim apply needs yes=true (or dry_run)"})
+                from . import reclaim
+                home = self.ctx.home or home_dir()
+                include_orphans = bool(body.get("orphans", True))
+                plan = reclaim.build_plan(
+                    store, home=home, include_safe=True, include_stage=True,
+                    include_orphans=include_orphans)
+                if dry_run:
+                    return self.send_json(200, plan)
+                report = reclaim.apply_plan(store, plan, dry_run=False)
+                store.add_event(
+                    "info", "reclaim",
+                    f"manual reclaim by {name}: deleted={len(report.get('deleted') or [])} "
+                    f"~{report.get('reclaimed_mb', 0):.0f} MB",
+                    {"owner": name, "deleted_n": len(report.get("deleted") or []),
+                     "reclaimed_mb": report.get("reclaimed_mb")})
+                return self.send_json(200, report)
             if method == "POST" and path == "/v1/jobs/forget":
                 name, admin = self.who()
                 body = self.read_json() or {}

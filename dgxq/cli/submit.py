@@ -95,6 +95,8 @@ def _needs(args, kind: str) -> dict:
         needs["crash-loop-guard"] = "--no-crash-loop-guard"
     if getattr(args, "override_breaker", False):
         needs["label-breaker"] = "--override-breaker"
+    if getattr(args, "bakeoff", False):
+        needs["bakeoff"] = "--bakeoff"
     # GPU/bench submits need the one-inflight gate; old daemons would silently thrash.
     if kind in ("gpu", "bench") and getattr(args, "label", None):
         needs["label-inflight"] = "-l/--label"
@@ -333,6 +335,7 @@ def cmd_submit(args, wait: bool = False) -> int:
         "crash_loop_guard": not getattr(args, "no_crash_loop_guard", False),
         "override_breaker": bool(getattr(args, "override_breaker", False)),
         "strict_after": bool(getattr(args, "strict_after", False)),
+        "bakeoff": bool(getattr(args, "bakeoff", False)),
     }
     if files:
         body["files"] = [{"name": f["name"], "data": base64.b64encode(f["data"]).decode("ascii"),

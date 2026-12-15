@@ -15,6 +15,7 @@ import os
 import signal
 import threading
 import time
+from pathlib import Path
 
 from . import capture, common, docker, ollama, orphans, sessions, sysinfo
 from .bench import is_ollama
@@ -656,7 +657,7 @@ class Janitor(threading.Thread):
         now_m = time.monotonic()
         if not force and self.last_housekeeping and now_m - self.last_housekeeping < self.housekeeping_s:
             return None
-        from . import housekeeping
+        from . import housekeeping, hostdisk, reclaim
         self.last_housekeeping = now_m
         report = housekeeping.run(self.store, self.home)
         parts = [f"removed {v} {k.replace('_removed', '')}" for k, v in report.items()
@@ -665,6 +666,32 @@ class Janitor(threading.Thread):
             parts.append(f"backed up the database to {report['backup']}")
         if parts:
             self.store.add_event("info", "housekeeping", "retention: " + "; ".join(parts), report)
+        # Host disk pressure + scheduled safe reclaim (models/bakeoffs handled post-job / refuse orphan).
+        lvl = hostdisk.level(self.home)
+        if lvl in ("warn", "refuse", "kill"):
+            self.store.add_event(
+                "warn" if lvl == "warn" else "alert", "disk_pressure",
+                f"host disk pressure: {lvl}",
+                {"level": lvl, **hostdisk.disk_stats(self.home)})
+        bench_running = any(j.get("kind") == "bench" for j in self.store.running())
+        try:
+            auto = reclaim.auto_reclaim(self.store, Path(self.home), bench_running=bench_running)
+        except Exception as exc:
+            auto = None
+            self.store.add_event("warn", "reclaim_auto", f"auto reclaim failed: {exc!r}", {})
+        if auto:
+            deleted_n = len(auto.get("deleted") or [])
+            self.store.add_event(
+                "info", "reclaim_auto",
+                f"auto reclaim ({lvl}): {deleted_n} action(s), "
+                f"~{auto.get('reclaimed_mb', 0):.0f} MB",
+                {"level": lvl, "triggers": auto.get("triggers"),
+                 "deleted_n": deleted_n, "reclaimed_mb": auto.get("reclaimed_mb"),
+                 "errors_n": len(auto.get("errors") or [])})
+            report["reclaim_auto"] = {
+                "level": lvl, "deleted_n": deleted_n,
+                "reclaimed_mb": auto.get("reclaimed_mb"),
+            }
         return report
 
     def stop(self):

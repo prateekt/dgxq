@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import disk as disk_mod, guardrails, ollama, orphans, reaper, runtimes, sysinfo, workspace
 
-MIN_FREE_DISK_MB = 1024
+# Admit floor comes from hostdisk.min_free_mb() (DGXQ_DISK_MIN_FREE_MB, default 50G).
 
 
 def _check(name, ok, detail, **extra):
@@ -236,10 +236,31 @@ def report(store, home, worker=None, janitor=None) -> dict:
         checks.append(_advisory("github_token", True,
                                 "not set; a private https://github.com checkout needs a mode-600 token file"))
 
-    free_disk = sysinfo.free_disk_mb(Path(home))
-    checks.append(_check("disk", free_disk is not None and free_disk >= MIN_FREE_DISK_MB,
-                         "unreadable" if free_disk is None else f"{free_disk:.0f} MB free",
-                         free_mb=free_disk))
+    from . import hostdisk
+    disk_stats = hostdisk.disk_stats(Path(home))
+    free_disk = disk_stats.get("free_mb")
+    used_pct = disk_stats.get("used_pct")
+    min_free = hostdisk.min_free_mb()
+    refuse_pct = hostdisk.refuse_used_pct()
+    disk_ok = True
+    if free_disk is None:
+        disk_ok = False
+    elif min_free > 0 and free_disk < min_free:
+        disk_ok = False
+    elif used_pct is not None and refuse_pct > 0 and used_pct >= refuse_pct:
+        disk_ok = False
+    disk_msg = "unreadable" if free_disk is None else (
+        f"{free_disk:.0f} MB free"
+        + (f", {used_pct:.0f}% used" if used_pct is not None else "")
+        + f" (admit floor {min_free:.0f} MB / {refuse_pct:.0f}%)")
+    checks.append(_check("disk", disk_ok, disk_msg, free_mb=free_disk, used_pct=used_pct,
+                         min_free_mb=min_free))
+    warn_lvl = hostdisk.level(Path(home))
+    if warn_lvl == "warn":
+        checks.append(_advisory("disk_pressure", False,
+                                f"host disk pressure ({warn_lvl}): run `dgxq disk --host` / "
+                                f"`dgxq reclaim --dry-run`",
+                                level=warn_lvl, **disk_stats))
     disk_usage = disk_mod.usage_report(home, store)
     jobs_mb = disk_usage["parts_mb"].get("jobs_mb", 0)
     jobs_cap = disk_usage["caps"].get("jobs_max_mb", 512)
@@ -250,6 +271,11 @@ def report(store, home, worker=None, janitor=None) -> dict:
         f"{disk_usage['caps'].get('log_retention_days')}d grace "
         f"{disk_usage['caps'].get('artifact_grace_h')}h — pull then `dgxq forget`",
         jobs_mb=jobs_mb, jobs_max_mb=jobs_cap))
+    host = disk_usage.get("host") or {}
+    if host.get("roots"):
+        top = ", ".join(f"{r['path']} {r['mb']:.0f}MB" for r in (host.get("roots") or [])[:4])
+        checks.append(_advisory("disk_host", True, f"host roots: {top}" if top else "host inventory empty",
+                                **{k: host[k] for k in ("free_mb", "used_pct") if k in host}))
 
     resident = {}
     for url in ollama.endpoints():
