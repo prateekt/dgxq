@@ -735,6 +735,23 @@ class Worker(threading.Thread):
                 with self.lock:
                     self.clean_notes.pop(job_id, None)
                 return
+        # Post-checkout / post-staging: re-check command, imports, require-inputs in the real tree
+        # before claiming the GPU lane (catches ModuleNotFound / bad cwd that submit skipped).
+        if job.get("checkout") or job.get("staged"):
+            try:
+                post = dict(job)
+                post["checkout"] = None  # force path checks against the real cwd now
+                problems = preflight.check(post, store=self.store)
+                if problems:
+                    reason = "preflight check: " + problems[0]
+                    self.store.update(job_id, tag="setup_failure")
+                    self.store.finish(job_id, "failed", None, reason, ended_at=self.store.clock())
+                    with self.lock:
+                        self.clean_notes.pop(job_id, None)
+                    log(f"job {job_id} {reason}")
+                    return
+            except Exception as exc:
+                log(f"job {job_id}: post-setup preflight error: {exc!r}")
         stack = None
         if job.get("stack"):
             stack = self._acquire_stack(job, ws, phases)
@@ -854,6 +871,7 @@ class Worker(threading.Thread):
                         self.store.update(job_id, run_started_at=self.store.clock())
                         if bench is not None:
                             bench.begin_run(proc.pid, run_id=run_id)
+                            run_info["bench_run"] = bench
                         log(f"job {job_id} started pid {proc.pid}: {job['label']}")
                         exit_code, state, reason = self.wait_for(job, proc, run_info, snap=snap, run_id=run_id)
                         rec = read_exit(exit_path)
@@ -915,6 +933,7 @@ class Worker(threading.Thread):
             actions["captured"] = merged
         phases["reaper_s"] = round(time.monotonic() - reap_t0, 3)
         paused_s = self.thermal.pop_total(job_id)
+        run_info.pop("bench_run", None)  # live BenchRun object — never persist
         if bench is not None:
             report = bench.finish(state, exit_code)
             if paused_s > 0:
@@ -932,6 +951,13 @@ class Worker(threading.Thread):
             run_info["power"] = bench.power_view()
             log(f"job {job_id} bench valid={report['valid']}"
                 + ("" if report["valid"] else f": {'; '.join(report['invalid_reasons'])}"))
+            # Promote result/progress/checkpoint into job_dir and pin expensive outputs (0.21).
+            try:
+                from . import disk as disk_mod
+                disk_mod.promote_bench_artifacts(job, Path(job.get("job_dir") or self.job_dir(job_id)), report)
+                disk_mod.maybe_pin_job(self.store, job, report, run_s=phases.get("run_s") or run_s)
+            except Exception as exc:
+                log(f"job {job_id}: artifact pin/promote failed: {exc!r}")
         if job.get("stack"):
             actions["stack"] = self._release_stack(job)
         actions["residue"] = self._residue(job, snap, actions)
@@ -996,17 +1022,48 @@ class Worker(threading.Thread):
                 log(f"job {job_id}: stack acquire interrupted by daemon stop; requeued")
                 return None
             reason = f"stack: {exc}"
+            # Preserve container log evidence before compose down wipes it (#1831).
+            try:
+                jd = Path(job.get("job_dir") or self.job_dir(job_id))
+                rows = docker.project_containers(job["stack"]["project"])
+                if rows:
+                    capture.capture_containers(jd, rows, collect=())
+            except Exception:
+                pass
             self.store.update(job_id, tag="setup_failure")
             self.store.finish(job_id, "failed", None, reason, reason_tail=str(exc)[-2000:],
                               ended_at=self.store.clock())
             self.store.add_event("warn", "stack_failed", f"job {job_id}: {reason}"[:300], {"job": job_id})
             project = job["stack"]["project"]
             breaker.mark_stack_broken(self.store, project, job_id)
-            breaker.cancel_queued_for_stack(self.store, project, job_id)
+            config_class = stacks.is_config_class_error(str(exc))
+            breaker.cancel_queued_for_stack(
+                self.store, project, job_id,
+                same_owner_only=config_class, owner=job.get("owner"))
             log(f"job {job_id} {reason}")
             return None
         breaker.clear_stack_broken(self.store, info["project"])
         phases["stack_s"] = info["up_s"]
+        # Post-up RAM check: stack RSS can drop avail below the SPARK_SAFETY-class floor (#1784).
+        post_mem = stacks.cold_start_mem_refusal(
+            info["project"], recreate=False,
+            already_up=not info.get("started_now"))
+        # After we just started it, re-check with recreate=True semantics (floor always applies).
+        if info.get("started_now") or info.get("recreated"):
+            floor = common.env_float("DGXQ_STACK_COLD_START_FLOOR_MB", 12288.0)
+            if floor > 0:
+                avail = sysinfo.mem_available_mb()
+                if avail is not None and avail < floor:
+                    post_mem = (f"stack post-up memory: {avail:.0f} MB available < "
+                                f"{floor:.0f} MB floor for {info['project']}")
+        if post_mem and (info.get("started_now") or info.get("recreated")):
+            stacks.release(self.home, self.store, info["project"], exclude_job=job_id)
+            reason = f"stack: {post_mem}"
+            self.store.update(job_id, tag="setup_failure")
+            self.store.finish(job_id, "failed", None, reason, ended_at=self.store.clock())
+            breaker.mark_stack_broken(self.store, info["project"], job_id)
+            log(f"job {job_id} {reason}")
+            return None
         if info.get("partial"):
             down = info.get("partial_down") or []
             detail = f" ({', '.join(down[:6])})" if down else ""
@@ -1478,6 +1535,13 @@ class Worker(threading.Thread):
                     if cl_reason:
                         info["crash_loop"] = cl_detail
                         stop_reason = ("failed", cl_reason)
+                # Bench hard contamination: abort mid-run so hours are not burned after already doomed (#1806).
+                if stop_reason is None and not paused:
+                    bench_run = info.get("bench_run")
+                    abort = bench_run.contamination_abort() if bench_run is not None else None
+                    if abort:
+                        info["contamination_abort"] = abort
+                        stop_reason = ("failed", f"bench contamination abort: {abort}")
                 # Memory watchdog skips while thermally paused (SIGSTOP holds RSS; avail is misleading).
                 if stop_reason is None and run_floor > 0 and not paused:
                     avail = sysinfo.mem_available_mb()

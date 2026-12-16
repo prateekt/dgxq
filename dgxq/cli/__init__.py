@@ -310,7 +310,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--purge-row", action="store_true",
                    help="also delete the DB row (history gone); default keeps slim metrics for show/report")
     p.add_argument("--force", action="store_true",
-                   help="forget even if a queued --after waiter still depends on this job")
+                   help="forget even if a queued --after waiter still depends on this job; "
+                        "with a pinned bench also requires --i-pulled")
+    p.add_argument("--i-pulled", action="store_true", dest="i_pulled",
+                   help="confirm artifacts were pulled before forgetting a pinned expensive/bench job")
     p.add_argument("--dry-run", action="store_true", help="list bytes that would be freed without deleting")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_forget)
@@ -535,11 +538,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_reserve)
 
-    p = sub.add_parser("stacks", help="compose stacks: list, tear down, recreate, build, or unblock cascade")
-    p.add_argument("action", nargs="?", choices=("list", "down", "recreate", "build", "unblock"), default="list",
-                   help="list (default), down/recreate/build/unblock PROJECT")
-    p.add_argument("project", nargs="?", help="compose project name for down/recreate/build/unblock")
-    p.add_argument("--file", help="compose file on the Spark (required for recreate/build; optional for down)")
+    p = sub.add_parser("stacks", help="compose stacks: list, check, tear down, recreate, build, or unblock cascade")
+    p.add_argument("action", nargs="?", choices=("list", "check", "down", "recreate", "build", "unblock"),
+                   default="list",
+                   help="list (default), check/down/recreate/build/unblock PROJECT")
+    p.add_argument("project", nargs="?", help="compose project name for check/down/recreate/build/unblock")
+    p.add_argument("--file", help="compose file on the Spark (required for check/recreate/build; optional for down)")
     p.add_argument("--env-file", dest="env_file", help="compose --env-file")
     p.add_argument("--wait", type=float, default=300.0, help="recreate: seconds to wait for healthy (default 300)")
     p.add_argument("--timeout", type=float, default=3600.0,

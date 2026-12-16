@@ -29,13 +29,20 @@ _SHELL = re.compile(r"^(ba|z|k)?sh$")
 _BAD_STAGED_REF = re.compile(r"\$\{?DGXQ_JOB_DIR\}?/staged\b")
 _shell_words: set[str] | None = None
 
-# Runs under the job's own interpreter: prints the top-level modules that cannot be found, and nothing else.
+# Runs under the job's own interpreter: prints modules (incl. dotted) that cannot be found.
+# argv[1]=cwd, argv[2]=pathsep-joined search dirs, argv[3:]=module names.
 _IMPORT_PROBE = (
-    "import importlib.util, sys\n"
-    "for p in reversed(sys.argv[1].split('\\x1f')):\n"
+    "import importlib.util, os, sys\n"
+    "cwd = sys.argv[1] or None\n"
+    "if cwd:\n"
+    "    try:\n"
+    "        os.chdir(cwd)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "for p in reversed(sys.argv[2].split('\\x1f')):\n"
     "    if p and p not in sys.path:\n"
     "        sys.path.insert(0, p)\n"
-    "for name in sys.argv[2:]:\n"
+    "for name in sys.argv[3:]:\n"
     "    try:\n"
     "        ok = importlib.util.find_spec(name) is not None\n"
     "    except Exception:\n"
@@ -117,6 +124,11 @@ def check(job: dict, store=None) -> list[str]:
         ok, why, _ = check_inputs(inputs)
         if not ok:
             problems.append(why)
+        for spec in inputs:
+            path = str(spec).split(":", 1)[0]
+            if Path(path).name.startswith("._"):
+                problems.append(
+                    f"require-input {path} is an AppleDouble sidecar (._*); use the real document path")
 
     problems += manifest_problems(job.get("require_manifest"), cwd, checkout)
 
@@ -157,6 +169,20 @@ def check(job: dict, store=None) -> list[str]:
             ef = ef if ef.is_absolute() else base / ef
             if not ef.is_file():
                 problems.append(f"the stack env file {stack['env_file']} does not exist")
+            else:
+                try:
+                    from . import stacks as stacks_mod
+                    env_path = str(ef)
+                    file = Path(os.path.expanduser(stack["file"]))
+                    file = file if file.is_absolute() else base / file
+                    if file.is_file():
+                        for prob in stacks_mod.host_contract_problems(
+                                stack["project"], str(file), env_path):
+                            problems.append(prob)
+                except Exception as exc:
+                    from . import stacks as stacks_mod
+                    if isinstance(exc, stacks_mod.StackError):
+                        problems.append(str(exc))
 
     problems += _bench_stack_problems(job, store=store)
     stack = job.get("stack")
@@ -233,15 +259,14 @@ def manifest_problems(spec, cwd, checkout=None) -> list[str]:
 def _command(argv, env, cwd, checkout, has_requirements, has_deps: bool = False, staged_names=()) -> list[str]:
     if not argv:
         return []
-    if any("{staged}" in str(a) for a in argv):
-        return []  # the files come with the submit and are written to the staging directory when the job starts
+    # {staged} paths are written at start — still check the interpreter and non-staged args.
     name = argv[0]
     if not str(name).strip():
         return ["the command is empty: it would run nothing (give it a program to run)"]
     path = env.get("PATH") or os.environ.get("PATH", "")
     if env.get("VIRTUAL_ENV"):
         path = f"{env['VIRTUAL_ENV']}/bin:{path}"
-    if "/" in name:
+    if "/" in name and "{staged}" not in str(name):
         if checkout and not Path(name).is_absolute():
             return []  # inside a checkout that does not exist yet
         target = Path(os.path.expanduser(name))
@@ -251,7 +276,7 @@ def _command(argv, env, cwd, checkout, has_requirements, has_deps: bool = False,
             return [f"the command {name} does not exist"]
         if not os.access(target, os.X_OK):
             return [f"the command {name} is not executable"]
-    elif shutil.which(name, path=path) is None:
+    elif "{staged}" not in str(name) and shutil.which(name, path=path) is None:
         if checkout and has_requirements:
             return []  # a console script from the virtualenv that is built when the job starts
         return [f"the command {name!r} is not on PATH on this machine"
@@ -259,6 +284,9 @@ def _command(argv, env, cwd, checkout, has_requirements, has_deps: bool = False,
                    if env.get("PATH") else "")]
     if checkout:
         return []  # the job's own files are not on this machine until the checkout is made
+    # Staged scripts: check non-staged python/shell args when the path is already local.
+    if any("{staged}" in str(a) for a in argv):
+        return []  # contents live in staging until start; post-staging preflight re-checks
     return _contents(argv, cwd, path, env, has_requirements, has_deps=has_deps, staged_names=staged_names)
 
 
@@ -544,30 +572,89 @@ def _python_script(argv, base_dir, path, job_env, has_requirements) -> list[str]
     if has_requirements:
         return problems  # its packages come from the requirements file, which is read when the job starts
     problems += _check_local_imports(tree, script, base_dir, job_env)
-    # Only top-level imports: an import inside try/except ImportError is optional and must not refuse the job.
-    names = set()
-    for node in tree.body:
+    # Walk the whole AST for import names (incl. dotted). Skip ImportError-guarded imports.
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        parent_try = None
         if isinstance(node, ast.Import):
-            names |= {alias.name.split(".")[0] for alias in node.names}
+            for alias in node.names:
+                names.add(alias.name)  # dotted OK for find_spec
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
-            names.add(node.module.split(".")[0])
+            names.add(node.module)
+    # Drop optional imports: those in a try whose except catches ImportError /
+    # ModuleNotFoundError (body or handler), and imports nested in those handlers.
+    guarded: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        catches_import_error = False
+        for handler in node.handlers:
+            types = []
+            if isinstance(handler.type, ast.Tuple):
+                types = list(handler.type.elts)
+            elif handler.type is not None:
+                types = [handler.type]
+            type_names = set()
+            for t in types:
+                if isinstance(t, ast.Name):
+                    type_names.add(t.id)
+                elif isinstance(t, ast.Attribute):
+                    type_names.add(t.attr)
+            if type_names & {"ImportError", "ModuleNotFoundError"}:
+                catches_import_error = True
+                for sub in ast.walk(handler):
+                    if isinstance(sub, ast.Import):
+                        guarded |= {a.name for a in sub.names}
+                    elif isinstance(sub, ast.ImportFrom) and sub.module:
+                        guarded.add(sub.module)
+        if catches_import_error:
+            for sub in list(node.body) + list(node.orelse):
+                for inner in ast.walk(sub):
+                    if isinstance(inner, ast.Import):
+                        guarded |= {a.name for a in inner.names}
+                    elif isinstance(inner, ast.ImportFrom) and inner.module:
+                        guarded.add(inner.module)
+    names -= guarded
     search_dirs = [script.parent]
     if base_dir.resolve() != script.parent.resolve():
         search_dirs.append(base_dir)
-    names = {
-        n for n in names
-        if not any((d / f"{n}.py").exists() or (d / n).is_dir() for d in search_dirs)
-    }
+    for raw in (job_env or {}).get("PYTHONPATH", "").split(os.pathsep):
+        if raw and "$" not in raw:
+            p = _resolve(raw, base_dir)
+            if p.is_dir():
+                search_dirs.append(p)
+    # Prefer probing packages that are not clearly local files.
+    probe_names = set()
+    for n in names:
+        top = n.split(".")[0]
+        if any((d / f"{top}.py").exists() or (d / top / "__init__.py").is_file() for d in search_dirs):
+            # Still probe dotted submodule if local package exists but submodule might not.
+            if "." in n:
+                probe_names.add(n)
+            continue
+        probe_names.add(n)
     interpreter = argv[0] if "/" in argv[0] else shutil.which(argv[0], path=path)
-    if not names or not interpreter:
+    if not probe_names or not interpreter:
         return problems
     env = dict(os.environ)
     env.update(job_env or {})
     env["PATH"] = path
+    # Resolve relative PYTHONPATH against job cwd, not the daemon.
+    if env.get("PYTHONPATH"):
+        parts = []
+        for raw in env["PYTHONPATH"].split(os.pathsep):
+            if not raw:
+                continue
+            p = Path(os.path.expanduser(raw))
+            if not p.is_absolute():
+                p = base_dir / p
+            parts.append(str(p))
+        env["PYTHONPATH"] = os.pathsep.join(parts)
     probe_paths = "\x1f".join(str(d) for d in search_dirs)
     try:
-        probe = subprocess.run([interpreter, "-c", _IMPORT_PROBE, probe_paths, *sorted(names)],
-                               capture_output=True, text=True, timeout=30, env=env)
+        probe = subprocess.run(
+            [interpreter, "-c", _IMPORT_PROBE, str(base_dir), probe_paths, *sorted(probe_names)],
+            capture_output=True, text=True, timeout=30, env=env, cwd=str(base_dir))
     except (OSError, subprocess.SubprocessError):
         return problems
     missing = sorted(probe.stdout.split())
@@ -1321,7 +1408,7 @@ def _last_fail_note(store, job: dict) -> str | None:
     now = store.clock()
     latest = None
     for ended in store.ended_since(now - window):
-        if ended.get("owner") != owner or ended.get("label") != label:
+        if ended.get("owner") != owner or not breaker._labels_match(ended.get("label"), label):
             continue
         if ended.get("state") not in ("failed", "lost"):
             continue
@@ -1329,20 +1416,31 @@ def _last_fail_note(store, job: dict) -> str | None:
             latest = ended
     if latest is None:
         return None
-    # A later done clears the warning.
+    # A later nontrivial done clears the warning.
     for ended in store.ended_since(now - window):
-        if ended.get("owner") != owner or ended.get("label") != label:
+        if ended.get("owner") != owner or not breaker._labels_match(ended.get("label"), label):
             continue
         if ended.get("state") == "done" and (ended.get("ended_at") or 0) > (latest.get("ended_at") or 0):
+            if (ended.get("kind") or "gpu") == "light":
+                continue
             return None
     primary = triage_mod.primary(latest) or {}
     kind = primary.get("kind") or "unknown"
     summary = primary.get("summary") or (latest.get("reason") or "failed")[:120]
     return (
         f"label '{label}' last failed as #{latest['id']} ({kind}: {summary}). "
-        f"Do not resubmit until the cause is fixed; the label breaker trips after "
-        f"{breaker.failures_needed()} same-family or {breaker.any_failures_needed()} any-kind failures."
+        f"Do not resubmit until the cause is fixed; renaming (-v2/-r2) does not dodge the breaker; "
+        f"it trips after {breaker.failures_needed()} same-family or "
+        f"{breaker.any_failures_needed()} any-kind failures."
     )
+
+
+NOTE_EXPECT_NO_INPUTS = (
+    "this bench has --expect-count but no --require-input; a missing secondary file "
+    "(manifest, xlsx, shard list) often fails only after a long queue wait — pin datasets with --require-input")
+NOTE_APPLEDOUBLE = (
+    "a --require-input path looks like an AppleDouble sidecar (._*); macOS resource forks are not documents — "
+    "point at the real file and skip ._* in discovery")
 
 
 def advise(job: dict, *, control: str | None = None, store=None) -> list[str]:
@@ -1358,6 +1456,14 @@ def advise(job: dict, *, control: str | None = None, store=None) -> list[str]:
     if fail_note:
         notes.append(fail_note)
     if job.get("kind") == "bench":
+        if job.get("expect_count") is not None and not (job.get("require_inputs") or []):
+            notes.append(NOTE_EXPECT_NO_INPUTS)
+        for spec in job.get("require_inputs") or []:
+            path = str(spec).split(":", 1)[0]
+            name = Path(path).name
+            if name.startswith("._"):
+                notes.append(NOTE_APPLEDOUBLE)
+                break
         return notes
     text = _job_text(job)
     if not text:

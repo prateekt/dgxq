@@ -155,7 +155,7 @@ def main(argv):
         return 0
     if cmd == "compose":
         project = argv[argv.index("-p") + 1]
-        action = [a for a in argv if a in ("up", "stop", "down", "ps")]
+        action = [a for a in argv if a in ("up", "stop", "down", "ps", "config", "build", "pull")]
         action = action[0] if action else ""
         proj = state.setdefault("compose", {}).setdefault(project, {"up": False})
         if action in ("up", "down", "stop"):
@@ -181,6 +181,9 @@ def main(argv):
                 for c in state["containers"] if c.get("project") == project
             ]
             print("\n".join(json.dumps(r) for r in rows))
+        elif action == "config":
+            # host_contract_problems / missing_images parse compose config JSON.
+            print(json.dumps({"services": {}, "volumes": {}, "networks": {}}))
         save(state)
         return 0
     return 0

@@ -242,8 +242,9 @@ class AcquireTest(StackBase):
             {"Service": "ollama-init", "State": "exited", "ExitCode": 0, "Health": ""},
             {"Service": "api", "State": "running", "Health": "unhealthy"},
         ]
-        # missing_images may call compose_full("config"); keep that off the up/down side_effect list.
+        # host_contract / missing_images may call compose_full("config"); keep that off the up/down list.
         with mock.patch.object(stacks, "missing_images", return_value=[]), \
+             mock.patch.object(stacks, "host_contract_problems", return_value=[]), \
              mock.patch.object(stacks.docker, "compose_full", side_effect=[
                  (1, "", "container p-ollama-init-1 exited (0)"),
                  (0, "", ""),  # compose down

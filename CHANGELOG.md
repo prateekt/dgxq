@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.21.0
+
+Stop endemic queue burns: hair-trigger bench INVALID after multi-hour runs, lost artifacts after forget, mmproj crash-loops after long waits, rename-dodged label thrash, setup/cwd deaths
+
+Added
+
+- **SW thermal validity**: default `DGXQ_BENCH_SW_THERMAL_MAX_PCT=5.0`; SW `0x20` no longer hard-flags on a 3-sample streak alone (HW bits still immediate). Mid-run **contamination abort** stops doomed benches.
+- **Count-match validity**: when `observed_count == expect_count` and the only issue is a non-zero exit (e.g. late score), the bench stays `valid: true` with `job_exit` recorded.
+- **Artifact pin**: auto-pin benches / long runs / count-matched jobs (`DGXQ_BENCH_ARTIFACT_PIN_H` default 7d). `forget` refuses pinned jobs unless `--force --i-pulled`; age/cap eviction skips pins; promote `result.json` into `$DGXQ_JOB_DIR`.
+- **`dgxq stacks check`**: host-contract preflight (bind mounts, `*_MMPROJ`/`*_BLOB`/`*_PATH` env, images, cold-start RAM).
+- **Stack cold-start mem gate**: `DGXQ_STACK_COLD_START_FLOOR_MB` default 12288 before cold `up` / recreate / post-up.
+- **Label fingerprint + normalize**: `-v2`/`-r2`/`-retryN` share a breaker key; fingerprint streak refuses rename-dodges; admission refusals do not burn breaker budget.
+- Triage: `stack_mount_missing`, `stack_cold_start_mem`, `appledouble`; crash_loop hint no longer defaults to recreate.
+
+Changed
+
+- **`stacks build` no longer clears** sticky `stack_broken` (images ≠ mmproj fix).
+- Config-class stack failures cascade-cancel **same owner only**.
+- Relative `--cwd` / `.` refused; client absolutizes; post-checkout/staging preflight before GPU lane.
+- Import probe walks full AST and `find_spec` for dotted modules under job cwd.
+
 ## 0.20.0
 
 Host disk pressure and bake-off-aware reclaim so weeks of model pulls cannot silently fill the Spark

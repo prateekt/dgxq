@@ -18,6 +18,9 @@ from .store import TERMINAL
 DAY_S = 86400.0
 FORGET_HINT_DEFAULT_MB = 100.0
 ARTIFACT_GRACE_DEFAULT_H = 12.0
+BENCH_ARTIFACT_PIN_DEFAULT_H = 7 * 24.0  # 7d — multi-hour benches must survive casual forget (#1806)
+PIN_AFTER_RUN_DEFAULT_S = 30 * 60.0
+PROMOTE_NAMES = ("result.json", "progress.json", "checkpoint.json", "score.json", "scores.json")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -25,6 +28,158 @@ def _env_float(name: str, default: float) -> float:
         return float(os.environ.get(name, default))
     except ValueError:
         return default
+
+
+def bench_pin_ttl_s() -> float:
+    return max(0.0, _env_float("DGXQ_BENCH_ARTIFACT_PIN_H", BENCH_ARTIFACT_PIN_DEFAULT_H) * 3600.0)
+
+
+def pin_after_run_s() -> float:
+    return max(0.0, _env_float("DGXQ_PIN_AFTER_RUN_S", PIN_AFTER_RUN_DEFAULT_S))
+
+
+def is_pinned(job: dict, *, now: float | None = None) -> bool:
+    """True while metrics.disk.pinned_until is in the future."""
+    disk_meta = (job.get("metrics") or {}).get("disk") or {}
+    until = disk_meta.get("pinned_until")
+    if until is None:
+        return False
+    try:
+        until_f = float(until)
+    except (TypeError, ValueError):
+        return False
+    clock = time.time() if now is None else now
+    return until_f > clock
+
+
+def pin_refusal(job: dict, *, force: bool = False, i_pulled: bool = False,
+                now: float | None = None) -> str | None:
+    """Return an error string when a pinned job must not be forgotten yet."""
+    if not is_pinned(job, now=now):
+        return None
+    disk_meta = (job.get("metrics") or {}).get("disk") or {}
+    pulled = disk_meta.get("pulled_at") is not None
+    if force and (pulled or i_pulled):
+        return None
+    until = disk_meta.get("pinned_until")
+    why = disk_meta.get("pin_reason") or "expensive/bench outputs"
+    if not force:
+        return (f"job {job['id']} is pinned until {until} ({why}); "
+                f"pull with `dgxq artifacts {job['id']} --pull DIR`, then "
+                f"`dgxq forget {job['id']} --force --i-pulled`")
+    return (f"job {job['id']} is pinned ({why}); pass --i-pulled after "
+            f"`dgxq artifacts {job['id']} --pull DIR` (or wait until pin expires)")
+
+
+def maybe_pin_job(store, job: dict, bench_report: dict | None, *, run_s: float | None = None) -> dict | None:
+    """Auto-pin benches / long runs / count-matched jobs. Returns disk meta update or None."""
+    ttl = bench_pin_ttl_s()
+    if ttl <= 0:
+        return None
+    kind = job.get("kind")
+    expect = None
+    observed = None
+    if isinstance(bench_report, dict):
+        expect = bench_report.get("expect_count")
+        observed = bench_report.get("observed_count")
+    count_matched = expect is not None and observed == expect
+    long_run = run_s is not None and run_s >= pin_after_run_s() > 0
+    if kind != "bench" and not long_run and not count_matched:
+        return None
+    reasons = []
+    if kind == "bench":
+        reasons.append("bench")
+    if long_run:
+        reasons.append(f"run_s={run_s:.0f}")
+    if count_matched:
+        reasons.append(f"count_matched={observed}")
+    now = store.clock()
+    pin_meta = {
+        "pinned_until": now + ttl,
+        "pinned_at": now,
+        "pin_reason": "+".join(reasons),
+    }
+    # merge_metrics only — never store.update(metrics=…) with a stale job copy
+    # (that wiped provenance / workspace on #1806-era pin).
+    fresh = store.get(job["id"]) or job
+    disk_meta = dict((fresh.get("metrics") or {}).get("disk") or {})
+    disk_meta.update(pin_meta)
+    store.merge_metrics(job["id"], disk=disk_meta)
+    store.add_event("info", "artifact_pinned",
+                    f"job {job['id']} artifacts pinned {ttl / 3600:.0f}h ({pin_meta['pin_reason']})",
+                    {"job": job["id"], **pin_meta})
+    return pin_meta
+
+
+def promote_bench_artifacts(job: dict, job_dir: Path, bench_report: dict | None = None) -> list[str]:
+    """Copy result/progress/checkpoint from cwd/worktree into job_dir when missing there.
+
+    Returns list of promoted relative names. Emits nothing to the store (caller may warn).
+    """
+    job_dir = Path(job_dir)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    candidates: list[Path] = []
+    cwd = job.get("cwd")
+    if cwd:
+        candidates.append(Path(os.path.expanduser(str(cwd))))
+    ws = (job.get("metrics") or {}).get("workspace") or {}
+    for key in ("cwd", "worktree"):
+        raw = ws.get(key)
+        if raw:
+            candidates.append(Path(raw))
+    promoted: list[str] = []
+    for name in PROMOTE_NAMES:
+        dest = job_dir / name
+        if dest.is_file():
+            continue
+        for base in candidates:
+            src = base / name
+            if src.is_file() and src.resolve() != dest.resolve():
+                try:
+                    shutil.copy2(src, dest)
+                    promoted.append(name)
+                    break
+                except OSError:
+                    pass
+    # Common nested outputs under logs/ or out/
+    for sub in ("logs", "out", "output", "results"):
+        for base in candidates:
+            src_dir = base / sub
+            if not src_dir.is_dir():
+                continue
+            for pattern in ("result.json", "score*.json", "*_result.json"):
+                for src in src_dir.glob(pattern):
+                    if not src.is_file():
+                        continue
+                    dest = job_dir / src.name
+                    if dest.exists():
+                        continue
+                    try:
+                        shutil.copy2(src, dest)
+                        promoted.append(f"{sub}/{src.name}")
+                    except OSError:
+                        pass
+    if isinstance(bench_report, dict):
+        expect = bench_report.get("expect_count")
+        observed = bench_report.get("observed_count")
+        if expect is not None and observed == expect and not (job_dir / "result.json").is_file():
+            # Caller can surface artifacts_missing_result via metrics if desired.
+            bench_report.setdefault("warnings", [])
+            if isinstance(bench_report["warnings"], list):
+                bench_report["warnings"].append("artifacts_missing_result: count matched but no result.json in job_dir")
+    return promoted
+
+
+def mark_pulled(store, job_id: int) -> None:
+    """Record that artifacts were pulled so a pinned forget --force --i-pulled is honest."""
+    job = store.get(job_id)
+    if job is None:
+        return
+    metrics = dict(job.get("metrics") or {})
+    disk_meta = dict(metrics.get("disk") or {})
+    disk_meta["pulled_at"] = store.clock()
+    metrics["disk"] = disk_meta
+    store.update(job_id, metrics=metrics)
 
 
 def dir_bytes(path: Path) -> int:
@@ -119,7 +274,8 @@ def dependents_blocking(store, job_id: int) -> list[int]:
 
 
 def forget_job(home, store, job_id: int, *, owner: str | None = None, admin: bool = False,
-               purge_row: bool = False, force: bool = False, dry_run: bool = False) -> dict:
+               purge_row: bool = False, force: bool = False, dry_run: bool = False,
+               i_pulled: bool = False) -> dict:
     """Remove bulky on-disk data for a finished job. Keeps the DB row unless purge_row."""
     home = Path(home)
     job = store.get(job_id)
@@ -129,6 +285,9 @@ def forget_job(home, store, job_id: int, *, owner: str | None = None, admin: boo
         raise PermissionError(f"job {job_id} belongs to {job.get('owner') or 'admin'}")
     if job["state"] not in TERMINAL:
         raise ValueError(f"job {job_id} is {job['state']}; only finished jobs can be forgotten")
+    pin_err = pin_refusal(job, force=force, i_pulled=i_pulled, now=store.clock())
+    if pin_err:
+        raise ValueError(pin_err)
     blockers = dependents_blocking(store, job_id)
     if blockers and not force:
         raise ValueError(
@@ -137,6 +296,7 @@ def forget_job(home, store, job_id: int, *, owner: str | None = None, admin: boo
     job_dir, log_path = job_paths(home, job_id)
     bytes_before = dir_bytes(job_dir) + dir_bytes(log_path)
     already = bool((job.get("metrics") or {}).get("disk", {}).get("artifacts_purged")) and bytes_before == 0
+    was_pinned = is_pinned(job, now=store.clock())
     result = {
         "id": job_id,
         "state": job["state"],
@@ -211,6 +371,10 @@ def forget_job(home, store, job_id: int, *, owner: str | None = None, admin: boo
     store.add_event("info", "job_forgotten",
                     f"job {job_id} forgotten ({result['bytes_mb']} MB)",
                     {"job": job_id, "bytes": bytes_before, "purge_row": False})
+    if was_pinned:
+        store.add_event("warn", "expensive_job_forgotten",
+                        f"pinned job {job_id} forgotten after force/pull ({result['bytes_mb']} MB)",
+                        {"job": job_id, "bytes": bytes_before, "label": job.get("label")})
     result["action"] = "forgotten"
     return result
 
@@ -218,7 +382,7 @@ def forget_job(home, store, job_id: int, *, owner: str | None = None, admin: boo
 def forget_many(home, store, *, ids: list[int] | None = None, mine: bool = False,
                 owner: str | None = None, admin: bool = False, older_than_s: float | None = None,
                 match: str | None = None, purge_row: bool = False, force: bool = False,
-                dry_run: bool = False) -> dict:
+                dry_run: bool = False, i_pulled: bool = False) -> dict:
     """Forget by explicit ids, or mine-scoped finished jobs with optional age/match filters."""
     home = Path(home)
     now = store.clock()
@@ -241,20 +405,31 @@ def forget_many(home, store, *, ids: list[int] | None = None, mine: bool = False
             if not purge_row and (job.get("metrics") or {}).get("disk", {}).get("artifacts_purged"):
                 if job_on_disk_bytes(home, job["id"]) == 0:
                     continue
+            # Bulk --mine never silently wipes pinned expensive benches (#1806).
+            if is_pinned(job, now=now) and not (force and i_pulled):
+                continue
             targets.append(job["id"])
     elif ids:
         targets = list(ids)
     else:
         raise ValueError("give job ids, or --mine with optional --older-than / --match")
     rows = []
+    skipped_pinned = []
+    if mine:
+        for job in store.recent(limit=5000, owner=None if admin else owner, states=TERMINAL):
+            if is_pinned(job, now=now) and job["id"] not in targets:
+                if not admin and owner and job.get("owner") != owner:
+                    continue
+                skipped_pinned.append(job["id"])
     for job_id in targets:
         try:
             rows.append(forget_job(home, store, job_id, owner=owner, admin=admin,
-                                   purge_row=purge_row, force=force, dry_run=dry_run))
+                                   purge_row=purge_row, force=force, dry_run=dry_run,
+                                   i_pulled=i_pulled))
         except (LookupError, PermissionError, ValueError) as exc:
             rows.append({"id": job_id, "error": str(exc)})
     freed = sum(r.get("bytes") or 0 for r in rows if not r.get("error") and not r.get("dry_run"))
-    return {
+    out = {
         "forgotten": rows,
         "count": len([r for r in rows if not r.get("error")]),
         "errors": len([r for r in rows if r.get("error")]),
@@ -262,6 +437,10 @@ def forget_many(home, store, *, ids: list[int] | None = None, mine: bool = False
         "bytes_freed_mb": round(freed / (1024 * 1024), 3),
         "dry_run": dry_run,
     }
+    if skipped_pinned:
+        out["skipped_pinned"] = skipped_pinned[:50]
+        out["skipped_pinned_n"] = len(skipped_pinned)
+    return out
 
 
 def _disk_pressure(parts: dict) -> str | None:

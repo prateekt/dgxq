@@ -139,7 +139,8 @@ class BenchTest(BenchBase):
         self.assertTrue(any("not quiet" in r for r in bench["invalid_reasons"]))
         self.assertTrue(any("allowed by --allow-noisy" in r for r in bench["invalid_reasons"]))
 
-    def test_intruder_during_run_marks_contaminated_without_killing_the_job(self):
+    def test_intruder_during_run_aborts_doomed_bench(self):
+        # 0.21: hard contamination aborts mid-run so multi-hour benches do not keep burning.
         self.box.set_env({"DGXQ_BENCH_SAMPLE_S": "0.2"})
         self.start()
         job_id = self.bench(["sleep", "2"])
@@ -148,7 +149,8 @@ class BenchTest(BenchBase):
         wait_for(lambda: self.store.get(job_id)["pid"])
         self.set_apps([[9999, "stray-trainer", 4000]])
         job = self.done(job_id)
-        self.assertEqual(job["state"], "done", {k: job.get(k) for k in ("state", "reason", "exit_code", "metrics")})
+        self.assertEqual(job["state"], "failed", {k: job.get(k) for k in ("state", "reason", "exit_code", "metrics")})
+        self.assertIn("contamination abort", job.get("reason") or "")
         bench = job["metrics"]["bench"]
         self.assertFalse(bench["valid"])
         kinds = [c["kind"] for c in bench["contamination"]]

@@ -36,7 +36,10 @@ SWAP_PRESSURE_MEM_AVAIL_MB = 8192
 HW_THROTTLE_MASK = 0x08 | 0x40 | 0x80
 SW_THERMAL_MASK = 0x20
 SW_THERMAL_SUSTAIN_SAMPLES = 3
-SW_THERMAL_MAX_PCT = 1.0
+# GB10 often sits near 1% SW thermal for long runs; 1.0% invalidated completed #1806.
+SW_THERMAL_MAX_PCT = 5.0
+# Hard contamination kinds that abort a running bench mid-run (default on).
+HARD_CONTAMINATION_KINDS = frozenset({"foreign_gpu_process", "swap_growth", "gpu_throttled"})
 BENCH_COOL_TIMEOUT_S = 180.0
 # Consecutive [No data] compute-app samples before foreign_gpu_process (#1509). Covers both
 # vanished PIDs and live PIDs whose name has not resolved yet.
@@ -297,6 +300,7 @@ class Recorder(threading.Thread):
         self._flagged = set()
         self._sw_thermal_streak: dict[str, int] = {}
         self._nodata_streak: dict[int, int] = {}
+        self.abort_reason: str | None = None  # set when hard contamination should stop the job
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._file = open(self.path, "a", encoding="utf-8")
@@ -370,21 +374,32 @@ class Recorder(threading.Thread):
             self.baseline_swap = sample["swap_mb"]
         for app in sample.get("foreign_apps") or []:
             self._flag(("foreign", app["pid"]), "foreign_gpu_process",
-                       f"foreign GPU process {app['name']} (pid {app['pid']}) during {self.phase}")
+                       f"foreign GPU process {app['name']} (pid {app['pid']}) during {self.phase}",
+                       hard=True)
         if sample.get("throttled"):
             raw_mask = sample.get("throttle_mask")
             mask_int = _parse_mask(raw_mask)
             if _is_sw_thermal_only(mask_int):
+                # Track streak only. SW-only invalidates at finish via pct (and mid-run only after
+                # enough samples so a first-sample 100% blip cannot abort a multi-hour run).
                 streak = self._sw_thermal_streak.get(self.phase, 0) + 1
                 self._sw_thermal_streak[self.phase] = streak
-                sustain = max(1, int(_env_float("DGXQ_BENCH_SW_THERMAL_SUSTAIN_S", SW_THERMAL_SUSTAIN_SAMPLES)))
-                if streak >= sustain:
+                max_pct = _env_float("DGXQ_BENCH_SW_THERMAL_MAX_PCT", SW_THERMAL_MAX_PCT)
+                min_samples = max(30, int(_env_float("DGXQ_BENCH_SW_THERMAL_MIN_SAMPLES", 60)))
+                acc = self.acc.get(self.phase) or {}
+                samples = int(acc.get("samples") or 0)
+                sw_n = int(acc.get("sw_thermal_samples") or 0)
+                if (samples >= min_samples and max_pct > 0
+                        and (100.0 * sw_n / samples) >= max_pct):
                     self._flag(("throttle", self.phase), "gpu_throttled",
-                               f"GPU throttled during {self.phase} (mask {raw_mask}, sustained {streak} samples)")
+                               f"GPU throttled during {self.phase} (mask {raw_mask}, "
+                               f"{sw_n}/{samples} samples, {100.0 * sw_n / samples:.1f}%)",
+                               hard=True)
             else:
                 self._sw_thermal_streak[self.phase] = 0
                 mask_note = f" (mask {raw_mask})" if raw_mask else ""
-                self._flag(("throttle", self.phase), "gpu_throttled", f"GPU throttled during {self.phase}{mask_note}")
+                self._flag(("throttle", self.phase), "gpu_throttled",
+                           f"GPU throttled during {self.phase}{mask_note}", hard=True)
         else:
             self._sw_thermal_streak[self.phase] = 0
         if (self.phase != "postflight"
@@ -398,13 +413,15 @@ class Recorder(threading.Thread):
             under_pressure = mem_avail is None or mem_avail < mem_pressure_mb
             if delta > hard_limit or (delta > soft_limit and under_pressure):
                 self._flag(("swap", self.phase), "swap_growth",
-                           f"swap grew {delta:.0f} MB during {self.phase}")
+                           f"swap grew {delta:.0f} MB during {self.phase}", hard=True)
 
-    def _flag(self, key, kind, detail) -> None:
+    def _flag(self, key, kind, detail, *, hard: bool = True) -> None:
         if key in self._flagged:
             return
         self._flagged.add(key)
         self.contamination.append({"kind": kind, "phase": self.phase, "detail": detail, "ts": round(time.time(), 3)})
+        if hard and kind in HARD_CONTAMINATION_KINDS and self.abort_reason is None:
+            self.abort_reason = f"{kind}: {detail}"
 
     def start(self) -> None:
         self.sample()  # the first sample is taken now, so the preflight phase always has one
@@ -455,6 +472,18 @@ class BenchRun:
             self.recorder.job_run_id = run_id
             self.recorder.own_projects = allowed_projects([(self.job.get("stack") or {}).get("project")])
         self.recorder.mark("run")
+
+    def contamination_abort(self) -> str | None:
+        """Hard contamination reason that should stop the running process mid-bench, if any.
+
+        Default on for benches. Opt out with env DGXQ_BENCH_ABORT_ON_CONTAMINATION=0.
+        `--allow-noisy` keeps the old mark-invalid-without-killing behaviour.
+        """
+        if self.job.get("allow_noisy"):
+            return None
+        if _env_float("DGXQ_BENCH_ABORT_ON_CONTAMINATION", 1.0) <= 0:
+            return None
+        return self.recorder.abort_reason
 
     def close(self) -> None:
         if self.closed:
@@ -688,8 +717,9 @@ class BenchRun:
                     if total > 0 and n > 0:
                         item["detail"] = f"{item['detail']} ({n}/{total} samples, {p_acc.get('throttled_pct', 0.0):.1f}%)"
         invalid = list(self.report.get("invalid_reasons") or [])
+        job_exit_note = None
         if state != "done":
-            invalid.append(f"job ended {state} (exit {exit_code})")
+            job_exit_note = f"job ended {state} (exit {exit_code})"
         if not run.get("samples"):
             invalid.append("no run samples")
         elif run.get("avg_power_w") is None:
@@ -707,6 +737,14 @@ class BenchRun:
         if expect is not None and observed != expect:
             keys_note = f" (result.json keys: {result_keys})" if observed is None and result_keys is not None else ""
             invalid.append(f"expected count {expect}, job reported {observed}{keys_note}")
+        # Completed measured set (#1806): score/exit failure alone must not erase validity when
+        # expect_count matched and nothing else contaminated the run.
+        count_matched = expect is not None and observed == expect
+        if job_exit_note is not None:
+            if count_matched and not invalid:
+                self.report["job_exit"] = job_exit_note
+            else:
+                invalid.append(job_exit_note)
         self.report.update({
             "valid": not invalid,
             "invalid_reasons": invalid,

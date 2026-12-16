@@ -84,6 +84,9 @@ def _evict_jobs_to_cap(store: Store, jobs_dir: Path, cap_bytes: int, home: Path,
         job = store.get(job_id)
         if job is not None and job["state"] not in TERMINAL:
             continue
+        # Never cap-evict pinned expensive/bench artifacts (#1806).
+        if job is not None and disk_mod.is_pinned(job, now=now):
+            continue
         ended = job.get("ended_at") if job is not None else None
         try:
             mtime = path.stat().st_mtime
@@ -245,11 +248,13 @@ def run(store: Store, home, now: float | None = None) -> dict:
                 age_ts = min(ended_at, mtime) if ended_at is not None else mtime
             except OSError:
                 continue
+            job = store.get(job_id)
+            if job is not None and disk_mod.is_pinned(job, now=now):
+                continue
             if age_ts < age_cutoff:
                 shutil.rmtree(path, ignore_errors=True)
                 (home / "logs" / f"{job_id}.log").unlink(missing_ok=True)
                 report["job_dirs_removed"] += 1
-                job = store.get(job_id)
                 if job is not None:
                     metrics = dict(job.get("metrics") or {})
                     disk_meta = dict(metrics.get("disk") or {})

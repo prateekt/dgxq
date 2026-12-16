@@ -330,6 +330,10 @@ def validate_submission(body: dict, admin: bool = True) -> dict:
     cwd = body.get("cwd")
     if cwd is not None and (not isinstance(cwd, str) or "\0" in cwd):
         raise ValueError("cwd must be a string without NUL bytes")
+    # Relative cwd (esp. ".") resolves against the daemon — refuse unless checkout supplies the tree.
+    if cwd and not body.get("checkout") and not Path(os.path.expanduser(cwd)).is_absolute():
+        raise ValueError(
+            f"cwd must be an absolute path on the Spark (got {cwd!r}; the client absolutizes --cwd)")
     timeout = body.get("timeout")
     if timeout is not None:
         if not _is_finite_number(timeout) or float(timeout) <= 0:
@@ -1088,11 +1092,37 @@ class Handler(BaseHTTPRequestHandler):
                     info = stacks.build(project, file, env_file=body.get("env_file"), timeout=timeout)
                 except stacks.StackError as exc:
                     return self.send_json(422, {"error": f"stack build failed: {exc}"})
-                from . import breaker as _breaker
-                _breaker.clear_stack_broken(store, project)
+                # Build does not clear sticky broken — images OK does not fix mmproj/mount (#1831).
+                # Use unblock/recreate after the host contract is actually fixed.
                 store.add_event("info", "stack_build", f"stack {project} built",
                                 {"project": project, "build_s": info.get("build_s")})
                 return self.send_json(200, info)
+            if method == "POST" and path == "/v1/stacks/check":
+                body = self.read_json() or {}
+                project = str(body.get("project") or "")
+                if not stacks.PROJECT_OK.match(project):
+                    raise ValueError("project must be a compose project name")
+                file = body.get("file")
+                if not isinstance(file, str) or not file:
+                    raise ValueError("check needs file (compose path on the Spark)")
+                env_file = body.get("env_file")
+                problems = []
+                try:
+                    problems.extend(stacks.host_contract_problems(
+                        project, file, env_file, require_config=True))
+                    missing = stacks.missing_images(project, file, env_file)
+                    if missing:
+                        problems.append(
+                            f"images missing: {', '.join(missing[:6])}"
+                            + ("…" if len(missing) > 6 else ""))
+                except stacks.StackError as exc:
+                    return self.send_json(422, {"error": str(exc), "ok": False, "problems": [str(exc)]})
+                mem = stacks.cold_start_mem_refusal(project, recreate=True, already_up=False)
+                if mem:
+                    problems.append(mem)
+                return self.send_json(200, {
+                    "project": project, "file": file, "ok": not problems, "problems": problems,
+                })
             if method == "POST" and path == "/v1/stacks/recreate":
                 _, admin = self.who()
                 if not admin:
@@ -1104,6 +1134,9 @@ class Handler(BaseHTTPRequestHandler):
                 file = body.get("file")
                 if not isinstance(file, str) or not file:
                     raise ValueError("recreate needs file (compose path on the Spark)")
+                mem = stacks.cold_start_mem_refusal(project, recreate=True, already_up=False)
+                if mem:
+                    return self.send_json(422, {"error": mem})
                 try:
                     stacks.force_down(
                         self.ctx.home or home_dir(), store, project,
@@ -1229,6 +1262,7 @@ class Handler(BaseHTTPRequestHandler):
                         purge_row=bool(body.get("purge_row")),
                         force=bool(body.get("force")),
                         dry_run=bool(body.get("dry_run")),
+                        i_pulled=bool(body.get("i_pulled")),
                     )
                 except ValueError as exc:
                     return self.send_json(400, {"error": str(exc)})
@@ -1420,6 +1454,10 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json(404, {"error": str(exc)})
                         if size > ARTIFACT_RAW_MAX:
                             return self.send_json(413, {"error": "artifact is larger than 64 MB: copy it another way"})
+                        try:
+                            disk.mark_pulled(store, job_id)
+                        except Exception:
+                            pass
                         return self.send_file(200, target, size, "application/octet-stream")
                     if rel is not None:
                         try:

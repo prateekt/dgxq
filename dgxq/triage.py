@@ -29,6 +29,9 @@ TAIL_RULES = [
      "ran out of memory",
      "`dgxq fit MODEL --extra-mb N` before queueing shows whether it fits; `dgxq models` shows what is resident and "
      "which GPU processes hold memory"),
+    ("appledouble", re.compile(r"FileDataError:.*\._|/(\._[^/\s'\"]+)|cannot open.*\._", re.I),
+     "AppleDouble sidecar (._*) was opened as a document",
+     "skip ._* files in dataset discovery; remove macOS resource forks from the Spark copy"),
     ("not_found", re.compile(r"FileNotFoundError: \[Errno 2\] No such file or directory: '([^']+)'|"
                              r"(?:bash|sh|zsh): (?:line \d+: )?([^\s:]+): (?:command not found|No such file or directory)"),
      "file or command not found: {0}",
@@ -65,6 +68,9 @@ TAIL_RULES = [
 ]
 
 REASON_RULES = [
+    ("appledouble", re.compile(r"FileDataError:.*\._|/(\._[^/\s'\"]+)|cannot open.*\._", re.I),
+     "AppleDouble sidecar (._*) was opened as a document",
+     "skip ._* files in dataset discovery; remove macOS resource forks from the Spark copy"),
     ("ingest_failed", re.compile(r"Failed to ingest\s+\d+\s+file|RuntimeError: Failed to ingest", re.I),
      "document ingest failed",
      "fix the dataset (Office lockfiles like ~$, bad SharePoint paths) before resubmitting; "
@@ -120,6 +126,16 @@ REASON_RULES = [
         r"^stack:.*(?:needs images that are not on the box|images missing or need a build)", re.I),
      "compose images are missing; the GPU lane will not build them",
      "run `dgxq stacks build PROJECT --file COMPOSE` (light/off-GPU), then retry; only use `--stack-build` if you must build during up"),
+    ("stack_mount_missing", re.compile(
+        r"^stack:.*(?:host contract|bind mount|mmproj|blob not found|stack env \w+ path missing)", re.I),
+     "the stack's host contract failed (missing mount, mmproj, blob, or env path)",
+     "fix the env/volume paths (`dgxq stacks check PROJECT --file COMPOSE`); do not recreate under low RAM"),
+    ("stack_cold_start_mem", re.compile(r"^stack:.*(?:cold-start memory|post-up memory)", re.I),
+     "not enough free RAM to bring up or keep the stack",
+     "free resident models / wait for headroom; do not cold-recreate a heavy privacy stack under pressure"),
+    ("crash_loop", re.compile(r"crash-?loop|restart loop", re.I),
+     "a container kept restarting",
+     "read the container log tail in the reason; fix the entrypoint/config (e.g. mmproj) — recreate alone will not help"),
     ("stack", re.compile(r"^stack: "), "the compose stack could not be brought up",
      "see the reason; if images are missing use `dgxq stacks build PROJECT --file COMPOSE` (not the GPU lane); "
      "otherwise `dgxq stacks recreate PROJECT --file COMPOSE` or `docker compose -f FILE config`"),
@@ -131,10 +147,6 @@ REASON_RULES = [
      "the job was stopped because free disk dipped below the run floor",
      "`dgxq reclaim --dry-run` / `--apply --yes`, or free host model caches; floors are "
      "DGXQ_DISK_RUN_FLOOR_MB and DGXQ_DISK_KILL_USED_PCT"),
-    ("crash_loop", re.compile(r"crash-?loop|restart loop", re.I),
-     "a container entered a crash-restart loop",
-     "check the offending container's logs (`dgxq artifacts <id>` or `dgxq containers --logs SERVICE`) and fix the "
-     "startup error before resubmitting"),
     ("session_ttl", re.compile(r"session TTL reached", re.I),
      "the session reached its lifetime limit",
      "start a new session with a longer --ttl, or extract artifacts before the limit"),

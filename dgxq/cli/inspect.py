@@ -743,6 +743,24 @@ def cmd_stacks(args) -> int:
         return 0
     if not args.project:
         die(f"dgxq stacks {action} needs a PROJECT name")
+    if action == "check":
+        if not args.file:
+            die("dgxq stacks check needs --file COMPOSE_PATH on the Spark")
+        require_capabilities({"stack-check": "dgxq stacks check"})
+        body = {"project": args.project, "file": args.file}
+        if args.env_file:
+            body["env_file"] = args.env_file
+        result = api("POST", "/v1/stacks/check", body)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            if result.get("ok"):
+                print(f"{args.project}: host contract ok")
+            else:
+                print(f"{args.project}: problems:")
+                for p in result.get("problems") or []:
+                    print(f"  - {p}")
+        return 0 if result.get("ok") else 1
     require_capabilities({"stack-lifecycle": f"dgxq stacks {action}"})
     if action == "down":
         body = {"project": args.project, "force": bool(args.force)}

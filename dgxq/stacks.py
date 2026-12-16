@@ -17,7 +17,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from . import docker, sysinfo
+from . import common, docker, sysinfo
 from .workspace import _lock
 
 PROJECT_OK = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -328,6 +328,14 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wante
                     "up_s": round(time.monotonic() - t0, 2)}
         # Nothing usable is up: bring it up (also the path after --stack-recreate).
         # Default --no-build: image builds must not occupy the exclusive GPU lane (overnight #1023/#1026).
+        mem_why = cold_start_mem_refusal(project, recreate=recreate, already_up=False)
+        if mem_why:
+            raise StackError(mem_why)
+        contract = host_contract_problems(project, str(file), env_file)
+        if contract:
+            raise StackError(
+                f"host contract for {project}: " + "; ".join(contract[:6])
+                + ("…" if len(contract) > 6 else ""))
         allow_build = bool(stack.get("build"))
         if not allow_build:
             missing = missing_images(project, str(file), env_file)
@@ -504,6 +512,213 @@ def missing_images(project: str, compose_file: str, env_file: str | None = None)
         if not docker.image_present(name):
             missing.append(name)
     return missing
+
+
+_HOST_FILE_ENV_RE = re.compile(
+    r"(?:MMPROJ|GGUF|BLOB|PATH|DIR|FILE|MODEL_PATH|WEIGHTS)$", re.I)
+_OLLAMA_BLOB_ROOTS = (
+    "/usr/share/ollama/.ollama/models/blobs",
+    "/usr/share/ollama/models/blobs",
+    os.path.expanduser("~/.ollama/models/blobs"),
+    "/var/lib/ollama/models/blobs",
+    # Compose named volume used by plato-privacy / mvp stacks (host mountpoint).
+    "/var/lib/docker/volumes/plato-privacy_ollama-models/_data/models/blobs",
+)
+_CONTAINER_BLOB_RE = re.compile(
+    r"^/root/\.ollama/models/blobs/(sha256-[0-9a-f]+)$", re.I)
+
+
+def _compose_config_json(project: str, compose_file: str, env_file: str | None = None) -> dict:
+    """Parsed `docker compose config --format json`. Raises StackError on failure."""
+    rc, out, err = docker.compose_full(
+        project, compose_file, "config", ["--format", "json"], timeout=90.0, env_file=env_file)
+    if rc != 0 or not (out or "").strip():
+        detail = (err or out or "no output").strip().splitlines()
+        why = "no response" if rc is None else f"exit {rc}"
+        raise StackError(
+            f"compose config failed for {project} ({why}): " + " | ".join(detail[-4:])[-400:])
+    try:
+        data = json.loads(out)
+    except ValueError as exc:
+        raise StackError(f"compose config JSON for {project} is unreadable: {exc}") from exc
+    if not isinstance(data, dict):
+        raise StackError(f"compose config for {project} is not an object")
+    return data
+
+
+def _env_file_values(path: str | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path:
+        return out
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        raw = line.strip()
+        if not raw or raw.startswith("#") or "=" not in raw:
+            continue
+        key, _, val = raw.partition("=")
+        key = key.strip()
+        val = val.strip().strip("'").strip('"')
+        if key:
+            out[key] = val
+    return out
+
+
+def _looks_like_host_path(value: str) -> bool:
+    if not value or value.startswith(("http://", "https://", "tcp://")):
+        return False
+    if value.startswith(("/", "~", "./", "../")):
+        return True
+    return False
+
+
+def _blob_exists(name: str) -> bool:
+    """True when an Ollama sha256-* blob exists under known model roots."""
+    blob = name if name.startswith("sha256-") else f"sha256-{name}" if name.startswith("sha256:") else name
+    if blob.startswith("sha256:"):
+        blob = "sha256-" + blob.split(":", 1)[1]
+    for root in _OLLAMA_BLOB_ROOTS:
+        try:
+            if (Path(root) / blob).is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _container_or_host_file_ok(val: str) -> bool | None:
+    """Return True/False when we can judge, or None to skip (not a file contract).
+
+    Container paths like `/root/.ollama/models/blobs/sha256-…` are judged via blob
+    roots / docker volumes — not the host `/root` tree (which agents cannot read).
+    """
+    m = _CONTAINER_BLOB_RE.match(val.strip())
+    if m:
+        return _blob_exists(m.group(1))
+    if val.startswith("/root/"):
+        # Other container-only paths: cannot verify on host; do not false-fail.
+        return None
+    return None
+
+
+def host_contract_problems(project: str, compose_file: str, env_file: str | None = None,
+                           *, require_config: bool = False) -> list[str]:
+    """Host-side readiness before `compose up`: bind sources, env files, MMPROJ/BLOB paths.
+
+    Returns human-readable problems (empty = ok). When ``require_config`` is true (CLI
+    ``stacks check``), a failed ``compose config`` is itself a problem; acquire keeps
+    bind checks best-effort so unit-test mocks that only stub up/down still work.
+    """
+    problems: list[str] = []
+    try:
+        data = _compose_config_json(project, compose_file, env_file)
+    except StackError as exc:
+        if require_config:
+            return [str(exc)]
+        data = {}
+    env_vals = _env_file_values(env_file)
+
+    # Top-level and per-service env_file entries.
+    for ef in data.get("env_file") or []:
+        path = ef if isinstance(ef, str) else (ef.get("path") if isinstance(ef, dict) else None)
+        if path and not Path(os.path.expanduser(path)).is_file():
+            problems.append(f"compose env_file missing: {path}")
+
+    services = data.get("services") or {}
+    if isinstance(services, dict):
+        for svc_name, svc in services.items():
+            if not isinstance(svc, dict):
+                continue
+            for ef in svc.get("env_file") or []:
+                path = ef if isinstance(ef, str) else (ef.get("path") if isinstance(ef, dict) else None)
+                if path and not Path(os.path.expanduser(path)).is_file():
+                    problems.append(f"service {svc_name} env_file missing: {path}")
+            for vol in svc.get("volumes") or []:
+                src = None
+                target = None
+                if isinstance(vol, str) and ":" in vol:
+                    src, _, rest = vol.partition(":")
+                    target = rest.split(":", 1)[0]
+                elif isinstance(vol, dict) and vol.get("type", "bind") == "bind":
+                    src = vol.get("source")
+                    target = vol.get("target")
+                if not src or src.startswith(("$", "{")):
+                    continue
+                # Named volumes are not host paths.
+                if not _looks_like_host_path(src) and not Path(src).is_absolute():
+                    continue
+                expanded = Path(os.path.expanduser(src))
+                if not expanded.exists():
+                    problems.append(
+                        f"bind mount source missing for {svc_name}: {src}"
+                        + (f" -> {target}" if target else ""))
+                elif target and str(target).rstrip("/").endswith((".gguf", ".bin", ".pt", ".safetensors")):
+                    if not expanded.is_file():
+                        problems.append(
+                            f"bind mount for {svc_name} expected a file at {src} (got a directory); "
+                            f"Docker may have created an empty dir")
+
+    # Env-file keys that look like host file contracts (mmproj / blobs / paths).
+    for key, val in env_vals.items():
+        if not _HOST_FILE_ENV_RE.search(key):
+            continue
+        if not val:
+            problems.append(f"stack env {key} is empty")
+            continue
+        if "BLOB" in key.upper() and (val.startswith("sha256") or len(val) >= 32):
+            if not _blob_exists(val) and not (Path(os.path.expanduser(val)).is_file() if _looks_like_host_path(val) else False):
+                problems.append(f"stack env {key} blob not found under Ollama model roots: {val}")
+            continue
+        if _looks_like_host_path(val):
+            container_ok = _container_or_host_file_ok(val)
+            if container_ok is True:
+                continue
+            if container_ok is False:
+                problems.append(
+                    f"stack env {key} container blob not found under Ollama model roots: {val}")
+                continue
+            if container_ok is None and val.startswith("/root/"):
+                continue
+            path = Path(os.path.expanduser(val))
+            try:
+                exists = path.exists()
+            except OSError:
+                problems.append(f"stack env {key} path not readable on host: {val}")
+                continue
+            if not exists:
+                problems.append(f"stack env {key} path missing: {val}")
+            elif path.is_file() and path.stat().st_size == 0:
+                problems.append(f"stack env {key} file is empty: {val}")
+    return problems
+
+
+def cold_start_mem_refusal(project: str, *, recreate: bool = False, already_up: bool = False) -> str | None:
+    """Refuse cold stack bring-up / recreate when host RAM is below the privacy-stack floor."""
+    if already_up and not recreate:
+        return None
+    floor = common.env_float("DGXQ_STACK_COLD_START_FLOOR_MB", 12288.0)
+    if floor <= 0:
+        return None
+    avail = sysinfo.mem_available_mb()
+    if avail is None:
+        return None
+    if avail < floor:
+        return (f"stack cold-start memory: {avail:.0f} MB available < "
+                f"{floor:.0f} MB floor for {project} "
+                f"(DGXQ_STACK_COLD_START_FLOOR_MB); free RAM or wait — do not recreate under pressure")
+    return None
+
+
+def is_config_class_error(reason: str | None) -> bool:
+    """True when the stack failure is host/config (mount, mmproj, env) not infra."""
+    text = (reason or "").lower()
+    needles = (
+        "bind mount", "env_file missing", "stack env ", "mmproj", "blob not found",
+        "path missing", "host contract", "cold-start memory",
+    )
+    return any(n in text for n in needles)
 
 
 def build(project: str, compose_file: str, env_file: str | None = None,

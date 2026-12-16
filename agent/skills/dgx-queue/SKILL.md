@@ -19,9 +19,10 @@ Plain-language guides (for humans): `docs/` in the dgxq repo (`README.md`, `conc
 6. If `dgxq` is missing, the daemon is unreachable, or the daemon is older than your flags (exit 78), stop and tell the user. Never fall back to running the work directly, and never switch a `--bench` to `--timed` without the user's say-so.
 7. Never print, paste, or commit credentials (see Credentials).
 8. Never run verification, destructive, or kill tests on the Spark unless the user says it is time, and never while a benchmark is running.
-9. **Job dirs and logs on the Spark are temporary and will be deleted** (age retention, size caps, or `forget`). Before you finish a turn after a job ends, **pull or return** every artifact and result you still need (`dgxq artifacts <id> --pull DIR` / `--cat PATH`, or put `show`/`report` numbers in the user reply). Never plan to “come back later” for files on the Spark.
-10. **Clean up your own finished jobs.** After you have pulled/returned what you need, run `dgxq forget <id>` (or `dgxq forget --mine --older-than 6h` for a backlog). Leaving job dirs for automatic housekeeping is not the agent default—especially after overnight fleets.
+9. **Job dirs and logs on the Spark are temporary and will be deleted** (age retention, size caps, or `forget`). Before you finish a turn after a job ends, **pull or return** every artifact and result you still need (`dgxq artifacts <id> --pull DIR` / `--cat PATH`, or put `show`/`report` numbers in the user reply). Never plan to “come back later” for files on the Spark. Benches / long runs are **auto-pinned** (~7d); that is not a license to skip pull.
+10. **Clean up your own finished jobs — but never wipe a pinned multi-hour bench before pull.** After you have pulled/returned what you need, run `dgxq forget <id>` (or `dgxq forget --mine --older-than 6h`). Pinned jobs refuse forget unless `--force --i-pulled`. Never `forget --mine` over recent benches without checking pins (0.21 lost `#1806` that way).
 11. **Bake-offs use `--bakeoff`.** Candidate/try-once model jobs must pass `--bakeoff` so their models are reclaimed after. Workhorse pulls use `dgxq pull --keep` (or pin). On disk pressure, inspect with `dgxq disk --host` / `dgxq reclaim --dry-run`; do not fill the root FS with untagged bake-offs.
+12. **Do not cold-recreate a heavy privacy stack under low RAM.** Daemon enforces `DGXQ_STACK_COLD_START_FLOOR_MB` (default 12288). Run `dgxq stacks check PROJECT --file COMPOSE [--env-file ENV]` before fleet submits — missing mmproj/bind mounts fail here, not after a 3h wait. Clear sticky breaks / wait for headroom before recreate.
 
 ## Picture first
 
@@ -43,8 +44,11 @@ flowchart TD
   wait -->|exit 75| wait
   wait --> show[show / report / artifacts --pull]
   show --> forget[forget id]
-  show -->|NVML or partial stack| recreate[stacks recreate PROJECT --file COMPOSE]
+  show -->|NVML or partial stack| memCheck{RAM near run floor?}
+  memCheck -->|no| recreate[stacks recreate PROJECT --file COMPOSE]
+  memCheck -->|yes| waitRam[unblock wait for headroom]
   recreate --> submit
+  waitRam --> submit
   show -->|abort backlog| cancel[cancel --mine --queued]
 ```
 
@@ -90,8 +94,9 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq session list [-n N] [--json]` / `dgxq session show <id> [--json]` | inspect open or recent sessions and their steps |
 | `dgxq cancel <id> [id ...]` | cancel one or more queued or running jobs |
 | `dgxq cancel --mine --queued [--match LABEL]` | cancel your queued backlog (optional label/command substring match); does not touch running jobs |
-| `dgxq forget <id> [id ...] [--dry-run] [--purge-row] [--force] [--json]` | delete bulky `jobs/<id>/` and `logs/<id>.log` for **finished** jobs you own; keeps the slim DB row (metrics, power, bench verdict) so `show`/`report`/`history` still work. `--purge-row` also deletes history. `--force` if a queued `--after` waiter still depends on it |
-| `dgxq forget --mine [--older-than 6h\|2d] [--match LABEL] [--dry-run] [--purge-row] [--json]` | batch-forget your own finished jobs (use after overnight fleets once you have pulled what you need) |
+| `dgxq forget <id> [id ...] [--dry-run] [--purge-row] [--force] [--i-pulled] [--json]` | delete bulky `jobs/<id>/` and `logs/<id>.log` for **finished** jobs you own; keeps the slim DB row. Pinned benches need `--force --i-pulled` after `artifacts --pull`. `--purge-row` also deletes history |
+| `dgxq forget --mine [--older-than 6h\|2d] [--match LABEL] [--dry-run] [--purge-row] [--json]` | batch-forget your own finished jobs; **skips pinned** expensive/bench dirs unless `--force --i-pulled` |
+| `dgxq stacks check PROJECT --file COMPOSE [--env-file ENV]` | host-contract preflight (bind mounts, MMPROJ/BLOB/PATH env, images, cold-start RAM) before a long wait |
 | `dgxq extend [<id>] --by DURATION \| --to DURATION [--max-wait DURATION] [--reason TEXT] [--json]` | ask for more time for a queued or running job. `--by 2h` adds, `--to 10h` sets the total (safe to repeat). Without an id it uses `$DGXQ_JOB_ID`, so a job can ask for its own time. A running job's limit can only grow; the worker reads it within a second |
 | `dgxq priority <id> <N> \| --by N [--reason TEXT] [--json]` | change the priority of a job that is still queued. `--by 2` moves it up from where it is. Prints the new queue position |
 | `dgxq list [--state S] [--match TEXT] [-n N] [--json]` | recent and current jobs |
@@ -295,10 +300,12 @@ dgxq session end <id>                        # release it; then read dgxq report
 | exit 75 | rate limited or over quota. Wait and retry, or cancel your own queued jobs |
 | `job_lost` / daemon Watchdog timeout | 0.19+: job threads refresh `last_tick` during `wait_for`, `WatchdogSec=300`, and jobs prefer a transient user systemd scope so RSS is not the dgxq.service cgroup. If it still happens, check `journalctl --user -u dgxq` for OOM/watchdog and tell the user |
 | job stays `queued` | `dgxq status` / `--brief`: held, **DRAINING/PAUSED (admit blocked)**, a bench ahead, thermal guard, sticky `BROKEN stack …`, or a crash-loop quarantine (needs the user: `ack-boot`). If doctor says stuck draining, a person must `dgxq resume` |
-| instant `stack_cascade` cancel / 422 stack broken | sticky break from an older stack failure — `dgxq stacks unblock PROJECT` then recreate/fix; do not blind-resubmit |
-| 409 label breaker / label inflight | same label failed too often (3 same-family or 4 any-kind in 2h) or still queued/running — fix cause; `--override-breaker` once; never rename-to-dodge |
+| instant `stack_cascade` cancel / 422 stack broken | sticky break from an older stack failure — fix host contract (`stacks check`), then `unblock` / recreate; `stacks build` alone does **not** clear broken |
+| 409 label breaker / label inflight | same label **or rename** (`-v2`/`-r2`) / same fingerprint failed too often — fix cause; `--override-breaker` once; renaming does not dodge |
 | hard `--after` refused on GPU/bench | pass `--strict-after` only for a real success gate; overnight fleets use `--after-any` |
-| bench `valid: false` | read the reasons in `dgxq show`. Fix the cause (foreign GPU user, throttle, swap) and rerun. Do not report it |
+| bench `valid: false` | read the reasons in `dgxq show`. SW thermal alone needs ≥5% (0.21); HW throttle / foreign / swap still invalidate. Mid-run contamination aborts. Do not report invalid |
+| `host contract` / `stack_mount_missing` / missing mmproj | env/volume file missing — set `VISION_LLAMA_MMPROJ_BLOB=sha256-…` (blob must exist in `plato-privacy_ollama-models`); leave `VISION_LLAMA_MMPROJ` empty or point at a mounted path. Host GGUF lives at `~/bom-eval/models/mmproj-*.gguf` — copy into the volume blob if missing. Do not recreate under low RAM |
+| forget refused: pinned | pull artifacts first, then `forget --force --i-pulled`; bulk `--mine` skips pins |
 | `residue_left` alert | `dgxq events`. Report it to the user with the job id |
 | job `lost` (125) | host reset, or a `--bench` run interrupted by a daemon restart (other jobs are adopted and carry on). Resubmit, or use `--resumable` for long jobs |
 | job fails in seconds | setup failure: check `dgxq logs <id>` for cwd, venv, or binary problems |
@@ -310,7 +317,8 @@ dgxq session end <id>                        # release it; then read dgxq report
 | `box not quiet`, with no queued or running job and no hold to free it | an unmanaged stack or process holds the box. Find it with `dgxq why-busy`; wait for it with `--bench-wait S` if it will end |
 | `exit 75` from `dgxq wait --slice` | the job is still running. Not a failure: run the same wait again |
 | `THERMAL` hold or `[THERMALLY PAUSED]` in `dgxq status` | run `dgxq doctor` to see separate `gpu=` (high 85 C) vs `acpi=` (high 98 C) readings and `mode`. Default `DGXQ_THERMAL_MODE=gate` holds new GPU/bench starts only and never pauses running or `--no-gpu` jobs; opt-in `pause` auto-releases if pausing fails to cool the tripped sensor |
-| `dgxq doctor` flags container Ollama `vram` (`size_vram=0`) or NVML failure | an Ollama container lost GPU access and is running models on CPU. Jobs with `--needs-stack` fail fast as `setup_failure` with triage `nvml_container`. Recreate: `dgxq stacks recreate PROJECT --file COMPOSE` (or submit with `--stack-recreate`). Do not invent a light `compose down` job |
+| `dgxq doctor` flags container Ollama `vram` (`size_vram=0`) or NVML failure | an Ollama container lost GPU access and is running models on CPU. Jobs with `--needs-stack` fail fast as `setup_failure` with triage `nvml_container`. Recreate: `dgxq stacks recreate PROJECT --file COMPOSE` (or submit with `--stack-recreate`) **only when RAM has headroom** (hard rule 12). Do not invent a light `compose down` job |
+| doctor memory failing / available near run floor | do not cold-recreate a large privacy MVP stack; `stacks unblock` if sticky, wait for free RAM, then recreate. Cold recreate under pressure has caused unclean boots |
 | `setup_failure` / triage `stack_partial` | a partly-up compose stack was refused. Recreate it, or pass `--stack-recreate` on the next submit. `--allow-partial-stack` is the escape hatch only |
 | `artifact path not found` / empty `artifacts` | the job dir was already forgotten or reclaimed by age/size caps; nothing to recover on the Spark. Pull earlier next time; `show`/`report` may still have slim metrics |
 
@@ -332,6 +340,7 @@ dgxq wait $id1 $id2 --slice 600          # poll in slices; exit 75 means still r
 dgxq digest --since 12h --mine           # never-ran vs ran-invalid; repeat_label; hints
 # Fix the root cause (schema, paths, certs, stack, ingest ~$ lockfiles) BEFORE retrying.
 dgxq stacks unblock plato-privacy        # if sticky stack_broken still blocks new submits
+# only if doctor memory is healthy / RAM has headroom (hard rule 12):
 dgxq stacks recreate plato-privacy --file docker-compose.privacy.yaml   # if stack_failed / stack_cascade
 dgxq retry --mine --failed --match night --dry-run   # see what would queue
 dgxq retry --mine --failed --match night             # latest failed per label; needs override-breaker if tripped

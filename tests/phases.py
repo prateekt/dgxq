@@ -26,7 +26,7 @@ PHASES = [
       "test_audit_reason",       "test_v09_agent_ergonomics", "test_v10_disk_hygiene", "test_v11_reliability",
       "test_v12_overnight", "test_v13_zero_waste", "test_v14_mvp_ready",
       "test_v15_waste_stop", "test_v16_production", "test_v17_post_run", "test_v18_run_lessons",
-      "test_v19_run_lessons", "test_v20_host_disk"]),
+      "test_v19_run_lessons", "test_v20_host_disk", "test_v21_endemic"]),
     ("ops", "Deploy, documentation and the harness",
      "A deploy is verified and reversible, the documentation lists every command and flag, and the test sandbox "
      "never touches the real machine.",

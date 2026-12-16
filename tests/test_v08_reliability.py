@@ -71,20 +71,40 @@ class BenchThrottleAndCooldownTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="dgxq-v08-bench-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def test_sw_thermal_requires_sustained_samples(self):
+    def test_sw_thermal_sustain_alone_does_not_flag(self):
+        """0.21: SW 0x20 no longer hard-flags on a 3-sample streak; only pct threshold does."""
+        from dgxq.bench import _add, _new_acc
         rec = Recorder(self.tmp / "sw.jsonl")
         try:
             rec.phase = "run"
             sample = {"swap_mb": 0.0, "mem_avail_mb": 100000.0, "throttled": True,
-                      "throttle_mask": "0x20", "foreign_apps": []}
-            with mock.patch.dict(os.environ, {"DGXQ_BENCH_SW_THERMAL_SUSTAIN_S": "3",
-                                              "DGXQ_BENCH_SW_THERMAL_MAX_PCT": "50"}):
-                rec._check(sample)
-                rec._check(sample)
+                      "throttle_mask": "0x20", "foreign_apps": [], "power_w": 50.0,
+                      "util": 80.0, "temp_c": 70.0}
+            with mock.patch.dict(os.environ, {"DGXQ_BENCH_SW_THERMAL_MAX_PCT": "50"}):
+                for _ in range(5):
+                    _add(rec.acc.setdefault("run", _new_acc()), sample)
+                    rec._check(sample)
                 self.assertEqual(rec.contamination, [])
-                rec._check(sample)
-            self.assertIn("gpu_throttled", [c["kind"] for c in rec.contamination])
-            self.assertTrue(any("sustained" in (c.get("detail") or "") for c in rec.contamination))
+                self.assertIsNone(rec.abort_reason)
+        finally:
+            rec.stop()
+
+    def test_sw_thermal_pct_flags_hard(self):
+        from dgxq.bench import _add, _new_acc
+        rec = Recorder(self.tmp / "sw-pct.jsonl")
+        try:
+            rec.phase = "run"
+            sample = {"swap_mb": 0.0, "mem_avail_mb": 100000.0, "throttled": True,
+                      "throttle_mask": "0x20", "foreign_apps": [], "power_w": 50.0,
+                      "util": 80.0, "temp_c": 70.0}
+            with mock.patch.dict(os.environ, {"DGXQ_BENCH_SW_THERMAL_MAX_PCT": "5",
+                                              "DGXQ_BENCH_SW_THERMAL_MIN_SAMPLES": "30"}):
+                # Mid-run SW flag needs min_samples and pct >= threshold.
+                for _ in range(40):
+                    _add(rec.acc.setdefault("run", _new_acc()), sample)
+                    rec._check(sample)
+                self.assertIn("gpu_throttled", [c["kind"] for c in rec.contamination])
+                self.assertIsNotNone(rec.abort_reason)
         finally:
             rec.stop()
 
@@ -96,6 +116,7 @@ class BenchThrottleAndCooldownTest(unittest.TestCase):
                       "throttle_mask": "0x48", "foreign_apps": []}
             rec._check(sample)
             self.assertIn("gpu_throttled", [c["kind"] for c in rec.contamination])
+            self.assertIsNotNone(rec.abort_reason)
         finally:
             rec.stop()
 

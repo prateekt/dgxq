@@ -458,6 +458,9 @@ def resolve_workspace_and_stack(args, *, local: bool, checkout_local: dict | Non
         die("--stack-recreate / --allow-partial-stack / --stack-build go with --needs-stack FILE")
 
     cwd = args.cwd if checkout else (args.cwd or (os.getcwd() if local else None))
+    # Relative cwd (especially ".") resolves against the daemon, not the laptop — absolutize on submit.
+    if cwd and not checkout and not os.path.isabs(os.path.expanduser(cwd)):
+        cwd = os.path.abspath(os.path.expanduser(cwd))
     env = {k: os.environ[k] for k in FORWARD_ENV if k in os.environ} if local else {}
     for item in args.env or []:
         key, sep, value = item.partition("=")

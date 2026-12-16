@@ -587,6 +587,7 @@ def cmd_forget(args) -> int:
         "purge_row": bool(getattr(args, "purge_row", False)),
         "force": bool(getattr(args, "force", False)),
         "dry_run": bool(getattr(args, "dry_run", False)),
+        "i_pulled": bool(getattr(args, "i_pulled", False)),
     }
     if mine:
         body["mine"] = True

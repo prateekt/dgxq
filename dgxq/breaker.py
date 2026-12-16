@@ -12,11 +12,20 @@ stack_broken checks live here too so submit can refuse before enqueue.
 
 from __future__ import annotations
 
+import hashlib
+import re
+
 from . import common, triage
 
 DEFAULT_FAILURES = 3
 DEFAULT_ANY_FAILURES = 4
 DEFAULT_WINDOW_S = 2 * 3600.0
+DEFAULT_FINGERPRINT_N = 2
+NONTRIVIAL_DONE_S = 30.0
+
+# Strip agent rename-dodges: foo-v2, foo_r3, foo-retry2, foo-attempt1.
+# Require the v/r/try/retry/attempt token — do not peel bare trailing digits (q0 ≠ q1).
+_LABEL_SUFFIX_RE = re.compile(r"[-_.](?:v|r|try|retry|attempt)\d+$", re.I)
 
 # Coarse families so prep/stack/ingest thrash trips the same-kind path even when
 # exact triage kinds differ (setup → missing_package → stack_env_missing).
@@ -35,11 +44,43 @@ _FAMILY = {
     "stack": "stack",
     "stack_partial": "stack",
     "stack_images_missing": "stack",
+    "stack_mount_missing": "stack",
+    "stack_cold_start_mem": "stack",
     "nvml_container": "stack",
     "crash_loop": "stack",
     "ingest_failed": "ingest",
     "schema_mapper": "ingest",
 }
+
+# Admission refusals (submit-time memory/disk) must not burn breaker budget.
+# Runtime watchdogs (memory_watchdog / disk_watchdog mid-job) still count — those are real thrash.
+_ADMISSION_KINDS = frozenset({
+    "refused_memory", "refused_disk", "stack_cold_start_mem",
+})
+
+
+def normalize_label(label: str | None) -> str | None:
+    """Strip trailing -vN / -rN / -retryN so rename-dodges share a breaker key."""
+    if not label:
+        return label
+    base = label
+    # Peel repeatedly: foo-v2-r3 → foo
+    for _ in range(4):
+        nxt = _LABEL_SUFFIX_RE.sub("", base)
+        if nxt == base or not nxt:
+            break
+        base = nxt
+    return base or label
+
+
+def fingerprint_of(job: dict) -> str:
+    """Stable fingerprint of what failed: stack project or argv hash + reason family."""
+    stack = job.get("stack") if isinstance(job.get("stack"), dict) else {}
+    project = (stack or {}).get("project") or ""
+    argv = job.get("argv") or []
+    argv_key = hashlib.sha256(("\0".join(str(a) for a in argv)).encode()).hexdigest()[:12]
+    fam = _kind(job) or "unknown"
+    return f"{project}|{argv_key}|{fam}"
 
 
 def failures_needed() -> int:
@@ -78,20 +119,33 @@ def _kind(job: dict) -> str | None:
     primary = triage.primary(job) or {}
     kind = primary.get("kind")
     if kind:
-        return family(str(kind))
+        fam = family(str(kind))
+        # Admission refusals are not app thrash — exclude from breaker.
+        if str(kind) in _ADMISSION_KINDS or fam in _ADMISSION_KINDS:
+            return None
+        return fam
     if job.get("tag"):
         return family(f"tag:{job['tag']}") or f"tag:{job['tag']}"
     if job.get("reason"):
+        reason = str(job["reason"])
+        if reason.startswith(("memory admission", "disk admission", "memory watchdog", "disk watchdog")):
+            return None
         # First word-ish class from the reason, stable enough for a streak.
-        head = str(job["reason"]).strip().split(":", 1)[0].strip().lower()
+        head = reason.strip().split(":", 1)[0].strip().lower()
         raw = f"reason:{head[:40]}" if head else "unknown"
         return family(raw) or raw
     return "unknown"
 
 
+def _labels_match(a: str | None, b: str | None) -> bool:
+    if not a or not b:
+        return False
+    return a == b or normalize_label(a) == normalize_label(b)
+
+
 def recent_failures(store, owner: str | None, label: str | None, *, now: float | None = None,
                     window: float | None = None) -> list[dict]:
-    """Finished failed/lost jobs for owner+label inside the window, oldest first."""
+    """Finished failed/lost jobs for owner+normalized-label inside the window, oldest first."""
     if not owner or not label:
         return []
     now = store.clock() if now is None else now
@@ -99,7 +153,7 @@ def recent_failures(store, owner: str | None, label: str | None, *, now: float |
     since = now - window
     out = []
     for job in store.ended_since(since):
-        if job.get("owner") != owner or job.get("label") != label:
+        if job.get("owner") != owner or not _labels_match(job.get("label"), label):
             continue
         if job.get("state") not in ("failed", "lost"):
             continue
@@ -110,14 +164,21 @@ def recent_failures(store, owner: str | None, label: str | None, *, now: float |
 
 
 def _last_done_at(store, owner: str, label: str, *, since: float) -> float | None:
+    """Last nontrivial done for this owner+label family. Echo/no-gpu under 30s does not clear."""
     last_done_at = None
     for job in store.ended_since(since):
-        if job.get("owner") != owner or job.get("label") != label:
+        if job.get("owner") != owner or not _labels_match(job.get("label"), label):
             continue
-        if job.get("state") == "done":
-            ended = job.get("ended_at") or 0
-            if last_done_at is None or ended > last_done_at:
-                last_done_at = ended
+        if job.get("state") != "done":
+            continue
+        if (job.get("kind") or "gpu") == "light":
+            continue
+        run_s = ((job.get("metrics") or {}).get("phases") or {}).get("run_s")
+        if run_s is not None and float(run_s) < NONTRIVIAL_DONE_S:
+            continue
+        ended = job.get("ended_at") or 0
+        if last_done_at is None or ended > last_done_at:
+            last_done_at = ended
     return last_done_at
 
 
@@ -134,6 +195,52 @@ def _failures_after_done(store, owner: str, label: str, *, now: float | None = N
             continue
         failures.append(job)
     return failures
+
+
+def fingerprint_streak(store, owner: str | None, body: dict | None = None, *,
+                       now: float | None = None, window: float | None = None) -> dict | None:
+    """Refuse when the same failure fingerprint hit N times in the window (rename-proof)."""
+    if not owner or not body:
+        return None
+    needed = max(1, common.env_int("DGXQ_LABEL_BREAKER_FINGERPRINT_N", DEFAULT_FINGERPRINT_N))
+    now = store.clock() if now is None else now
+    window = window_s() if window is None else window
+    probe = {"argv": body.get("argv") or [], "stack": body.get("stack") or {},
+             "reason": body.get("reason") or "probe", "state": "failed"}
+    # Fingerprint without a real failure reason uses stack+argv only (family unknown → use stack/prep probe).
+    target_fp_base = fingerprint_of({**probe, "reason": "stack: probe"})
+    # Match any recent failure with same owner + same project/argv stem.
+    project = ((body.get("stack") or {}) if isinstance(body.get("stack"), dict) else {}).get("project") or ""
+    argv_key = hashlib.sha256(("\0".join(str(a) for a in (body.get("argv") or []))).encode()).hexdigest()[:12]
+    since = now - window
+    hits = []
+    for job in store.ended_since(since):
+        if job.get("owner") != owner or job.get("state") not in ("failed", "lost"):
+            continue
+        if _kind(job) is None:
+            continue
+        fp = fingerprint_of(job)
+        # Same stack project or same argv hash, any family.
+        jstack = (job.get("stack") or {}) if isinstance(job.get("stack"), dict) else {}
+        jproj = jstack.get("project") or ""
+        jargv = hashlib.sha256(("\0".join(str(a) for a in (job.get("argv") or []))).encode()).hexdigest()[:12]
+        if project and jproj == project:
+            hits.append(job)
+        elif not project and jargv == argv_key:
+            hits.append(job)
+    if len(hits) < needed:
+        return None
+    tip = hits[-needed:]
+    return {
+        "kind": "fingerprint",
+        "count": len(tip),
+        "last_id": tip[-1]["id"],
+        "failures": [j["id"] for j in tip],
+        "window_s": window,
+        "needed": needed,
+        "mode": "fingerprint",
+        "fingerprint": target_fp_base,
+    }
 
 
 def streak(store, owner: str | None, label: str | None, *, now: float | None = None,
@@ -187,20 +294,23 @@ def any_streak(store, owner: str | None, label: str | None, *, now: float | None
 
 
 def streak_hit(store, owner: str | None, label: str | None, *, now: float | None = None,
-               window: float | None = None) -> dict | None:
-    """Prefer same-family trip; fall back to any-fail."""
+               window: float | None = None, body: dict | None = None) -> dict | None:
+    """Prefer same-family trip; fall back to any-fail; then fingerprint (rename-proof)."""
     hit = streak(store, owner, label, now=now, window=window)
     if hit is not None:
         return hit
-    return any_streak(store, owner, label, now=now, window=window)
+    hit = any_streak(store, owner, label, now=now, window=window)
+    if hit is not None:
+        return hit
+    return fingerprint_streak(store, owner, body, now=now, window=window)
 
 
 def check(store, owner: str | None, label: str | None, *, override: bool = False,
-          now: float | None = None) -> dict | None:
+          now: float | None = None, body: dict | None = None) -> dict | None:
     """Return a refusal payload when the breaker is tripped, else None. Override skips the check."""
     if override:
         return None
-    hit = streak_hit(store, owner, label, now=now)
+    hit = streak_hit(store, owner, label, now=now, body=body)
     if hit is None:
         return None
     if hit.get("mode") == "any_fail":
@@ -209,9 +319,15 @@ def check(store, owner: str | None, label: str | None, *, override: bool = False
             f"in the last {int(hit['window_s']) // 60}m (last #{hit['last_id']}). "
             f"Fix the root cause, then retry, or pass --override-breaker once."
         )
+    elif hit.get("mode") == "fingerprint":
+        error = (
+            f"label breaker: same failure fingerprint hit {hit['count']}× "
+            f"in the last {int(hit['window_s']) // 60}m (last #{hit['last_id']}; renaming the label "
+            f"does not dodge this). Fix the root cause, then retry, or pass --override-breaker once."
+        )
     else:
         error = (
-            f"label breaker: '{label}' failed {hit['count']}× as {hit['kind']} "
+            f"label breaker: '{label}' (and renames like -v2/-r2) failed {hit['count']}× as {hit['kind']} "
             f"in the last {int(hit['window_s']) // 60}m (last #{hit['last_id']}). "
             f"Fix the root cause, then retry, or pass --override-breaker once."
         )
@@ -219,11 +335,11 @@ def check(store, owner: str | None, label: str | None, *, override: bool = False
 
 
 def inflight(store, owner: str | None, label: str | None) -> dict | None:
-    """Return the queued/running job with the same owner+label, if any."""
+    """Return the queued/running job with the same owner+normalized-label, if any."""
     if not owner or not label:
         return None
     for job in list(store.running()) + list(store.queued()):
-        if job.get("owner") == owner and job.get("label") == label:
+        if job.get("owner") == owner and _labels_match(job.get("label"), label):
             return job
     return None
 
@@ -285,7 +401,7 @@ def refuse_submit(store, body: dict, *, override: bool = False,
     """
     owner = body.get("owner")
     label = body.get("label")
-    refusal = check(store, owner, label, override=override)
+    refusal = check(store, owner, label, override=override, body=body)
     if refusal:
         return refusal, 409
     if enforce_inflight:
@@ -372,8 +488,13 @@ def list_stack_broken(store, *, now: float | None = None) -> list[dict]:
     return sorted(out, key=lambda r: r["project"])
 
 
-def cancel_queued_for_stack(store, project: str, failed_job_id: int) -> list[int]:
-    """Cancel every queued job that needs the same compose project. Returns cancelled ids."""
+def cancel_queued_for_stack(store, project: str, failed_job_id: int,
+                            *, same_owner_only: bool = False, owner: str | None = None) -> list[int]:
+    """Cancel queued jobs that need the same compose project. Returns cancelled ids.
+
+    When same_owner_only (config-class failures: missing mmproj/mount), only cancel that
+    owner's queued jobs so other owners are not wiped by a host-contract miss.
+    """
     reason = f"stack_cascade: {project} failed on job {failed_job_id}"
     cancelled = []
     for job in store.queued():
@@ -382,6 +503,8 @@ def cancel_queued_for_stack(store, project: str, failed_job_id: int) -> list[int
             continue
         if job["id"] == failed_job_id:
             continue
+        if same_owner_only and owner is not None and job.get("owner") != owner:
+            continue
         state = store.request_cancel(job["id"], force=True, reason=reason)
         if state == "cancelled":
             cancelled.append(job["id"])
@@ -389,6 +512,7 @@ def cancel_queued_for_stack(store, project: str, failed_job_id: int) -> list[int
         store.add_event(
             "warn", "stack_cascade",
             f"stack {project} failed on job {failed_job_id}; cancelled {len(cancelled)} queued job(s)",
-            {"project": project, "job": failed_job_id, "cancelled": cancelled},
+            {"project": project, "job": failed_job_id, "cancelled": cancelled,
+             "same_owner_only": same_owner_only},
         )
     return cancelled
