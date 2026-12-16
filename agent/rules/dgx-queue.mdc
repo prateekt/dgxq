@@ -30,7 +30,8 @@ dgxq disk                                                       # state-dir size
 - Use `--bench` for any number you will report. Read `dgxq show <id>` first and never report a result marked `valid: false`.
 - Run `dgxq status --brief` before you start. If the box is held, a person has it. Tell the user.
 - Cancel only your own jobs. **Forget** only your own finished jobs.
-- **Pull or return** every artifact/result you still need before you finish a turn after a job ends (`artifacts --pull` / `--cat`, or numbers in the reply). Then `dgxq forget <id>` (or `forget --mine --older-than …`). Do not leave finished job dirs for the janitor as the default plan.
+- **Pull or return** every artifact/result you still need before you finish a turn after a job ends (`artifacts --pull` / `--cat`, or numbers in the reply). Then `dgxq forget <id>` (or `forget --mine --older-than …`). Do not leave finished job dirs for the janitor as the default plan. After an unclean boot, read digest `unclean_boot_summary` (recovered vs lost) and pull pinned jobs before forget.
+- Long / multi-arm benches: write `$DGXQ_PROGRESS` (`done`/`total`) so `status` / ETA work. VLLM `EngineCore` kids of a job-owned `DGXQ_RUN_ID` container are not foreign (0.22+).
 - A time limit is not final. If a job of yours will outrun it (`dgxq status` shows the time left and flags a job at risk), ask for more before it is killed: `dgxq extend <id> --by 2h --reason "..."`. Re-rank your own queued job with `dgxq priority <id> N`. Ask for what you need, and say why.
 - Containers a job starts are removed when the job ends. Copy results and metrics out inside the job (to `$DGXQ_JOB_DIR`, with `--collect`, or a `session exec` step) before it exits or the session ends. To keep a stack up for hours, use `dgxq session start --hold --reason TEXT`, never a `sleep` job, and run `dgxq session end <id>` when done.
 

@@ -365,6 +365,21 @@ def _local_module_file(module: str, search_dirs: list[Path]) -> tuple[Path | Non
     return None, pkg_found
 
 
+def _local_dotted_resolves(module: str, search_dirs: list[Path]) -> bool:
+    """True when every segment of a package-local import exists under job cwd / PYTHONPATH."""
+    path, pkg_found = _local_module_file(module, search_dirs)
+    if path is not None:
+        return True
+    parts = [p for p in module.split(".") if p]
+    if not parts:
+        return False
+    # Single-segment top that exists as a namespace dir without __init__ still counts.
+    if len(parts) == 1:
+        return any((d / parts[0]).is_dir() or (d / f"{parts[0]}.py").is_file() for d in search_dirs)
+    # Top package present but submodule file missing → refuse before GPU claim.
+    return False
+
+
 def _defined_symbols(mod_path: Path) -> set[str] | None:
     """Top-level symbols defined in `mod_path` via read-only AST, or None if the module uses dynamic exports."""
     try:
@@ -623,13 +638,24 @@ def _python_script(argv, base_dir, path, job_env, has_requirements) -> list[str]
             p = _resolve(raw, base_dir)
             if p.is_dir():
                 search_dirs.append(p)
-    # Prefer probing packages that are not clearly local files.
+    # Prefer probing packages that are not clearly local files. For package-local
+    # modules under job cwd, also verify the full dotted path resolves as a file /
+    # package (not only that the top-level package exists).
     probe_names = set()
     for n in names:
         top = n.split(".")[0]
-        if any((d / f"{top}.py").exists() or (d / top / "__init__.py").is_file() for d in search_dirs):
-            # Still probe dotted submodule if local package exists but submodule might not.
-            if "." in n:
+        local_top = any(
+            (d / f"{top}.py").exists() or (d / top / "__init__.py").is_file() or (d / top).is_dir()
+            for d in search_dirs
+        )
+        if local_top:
+            if not _local_dotted_resolves(n, search_dirs):
+                problems.append(
+                    f"{argv[1]} imports {n}, which does not resolve under the job cwd "
+                    f"(missing package-local module)"
+                )
+            elif "." in n:
+                # find_spec still catches broken namespace / missing submodule edge cases.
                 probe_names.add(n)
             continue
         probe_names.add(n)
@@ -737,6 +763,30 @@ def _logical_shell_segments(script: str) -> list[str]:
         if seg:
             segments.append(seg)
     return segments
+
+
+def _tar_payload_problem(path: Path) -> str | None:
+    """Empty or non-tar payloads that fail only after a long queue wait."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return "is unreadable"
+    if size <= 0:
+        return "is empty (0 bytes)"
+    try:
+        head = path.read_bytes()[:262]
+    except OSError:
+        return "is unreadable"
+    # gzip / bzip2 / xz compressed tar, or POSIX ustar magic at offset 257.
+    if head.startswith(b"\x1f\x8b") or head.startswith(b"BZh") or head.startswith(b"\xfd7zXZ"):
+        return None
+    if len(head) >= 262 and head[257:262] in (b"ustar", b"ustar\x00"[:5]):
+        return None
+    # Raw tar often has ustar; some old archives lack magic — allow if size looks non-trivial
+    # and first block is not all zeros.
+    if size >= 512 and any(head[:512]):
+        return None
+    return "looks empty or corrupt (not a readable tar/compressed-tar)"
 
 
 def _tar_extract_target(tokens: list[str]) -> tuple[str | None, str | None]:
@@ -864,6 +914,10 @@ def _check_shell_invocations(script: str, base_dir: Path | None, path: str, job_
                             )
                         else:
                             problems.append(f"tar archive {archive} does not exist in {cur_dir}")
+                    else:
+                        bad = _tar_payload_problem(arch_path)
+                        if bad:
+                            problems.append(f"tar archive {archive} {bad}")
                 try:
                     target_dir = _resolve(dest, cur_dir) if (dest and _is_static_path(dest)) else cur_dir
                     mutated_dirs.add(target_dir.resolve())
@@ -1441,6 +1495,23 @@ NOTE_EXPECT_NO_INPUTS = (
 NOTE_APPLEDOUBLE = (
     "a --require-input path looks like an AppleDouble sidecar (._*); macOS resource forks are not documents — "
     "point at the real file and skip ._* in discovery")
+NOTE_EXPECT_NO_PROGRESS = (
+    "this bench has --expect-count but the command does not look like it writes $DGXQ_PROGRESS / "
+    "`dgxq progress`; agents cannot answer ETA on multi-arm runs — write "
+    '{"done":N,"total":M} to $DGXQ_PROGRESS (or `dgxq progress --done N --total M`)')
+
+_PROGRESS_WRITER = re.compile(
+    r"DGXQ_PROGRESS|dgxq\s+progress|progress\.json|progress\.write\b|write_progress\b",
+    re.I,
+)
+
+
+def _looks_like_progress_writer(job: dict) -> bool:
+    text = _job_text(job) or ""
+    if not text:
+        # python -c / bare argv often never opens a script file — still search argv.
+        text = " ".join(str(a) for a in (job.get("argv") or []))
+    return bool(_PROGRESS_WRITER.search(text))
 
 
 def advise(job: dict, *, control: str | None = None, store=None) -> list[str]:
@@ -1458,6 +1529,8 @@ def advise(job: dict, *, control: str | None = None, store=None) -> list[str]:
     if job.get("kind") == "bench":
         if job.get("expect_count") is not None and not (job.get("require_inputs") or []):
             notes.append(NOTE_EXPECT_NO_INPUTS)
+        if job.get("expect_count") is not None and not _looks_like_progress_writer(job):
+            notes.append(NOTE_EXPECT_NO_PROGRESS)
         for spec in job.get("require_inputs") or []:
             path = str(spec).split(":", 1)[0]
             name = Path(path).name

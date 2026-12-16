@@ -226,6 +226,13 @@ def digest(store, since_ts: float, owner: str | None = None) -> dict:
         hints.append(f"{refuse_n} submit refuses in window — stop thrashing; unblock/recreate or fix the root cause")
     if attention.get("override_breaker"):
         hints.append("override_breaker was used — audit why the breaker fired before repeating the override")
+    if attention.get("unclean_boot") or attention.get("unclean_boot_summary") or attention.get("boot_quarantine"):
+        hints.append(
+            "unclean boot — check `unclean_boot_summary` for recovered vs lost ids; "
+            "pull artifacts if pinned before forget"
+        )
+    if attention.get("job_lost"):
+        hints.append("job_lost on daemon restart — resumable jobs requeue; others need pull-if-pinned then retry")
 
     attention_rows = sorted(attention.values(), key=lambda r: (r["severity"] != "alert", -r["last_ts"]))
     return {

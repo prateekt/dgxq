@@ -386,6 +386,22 @@ class Worker(threading.Thread):
                 self._start_thread(job, self._run_session_resume, f"dgxq-session-{job['id']}")
         if hasattr(self.store, "reconcile_session_steps"):
             self.store.reconcile_session_steps()
+        # Unclean-boot clarity for digest/doctor: recovered vs lost in one line (pull if pinned).
+        if self.boot_report.get("unclean") or self.boot_report.get("host_reset"):
+            lost_ids = [j["id"] for j in lost if j["id"] not in requeued]
+            recovered_ids = [j["id"] for j, _ in finished]
+            adopted_ids = [j["id"] for j in adopt] + [j["id"] for j in resume_sessions]
+            self.store.add_event(
+                "alert" if lost_ids else "info",
+                "unclean_boot_summary",
+                (f"boot handoff: recovered {len(recovered_ids)}, adopted {len(adopted_ids)}, "
+                 f"requeued {len(requeued)}, lost {len(lost_ids)}"
+                 + ("; pull artifacts if pinned before forget" if lost_ids or recovered_ids else "")),
+                {"recovered": recovered_ids, "adopted": adopted_ids,
+                 "requeued": sorted(requeued), "lost": lost_ids,
+                 "unclean": bool(self.boot_report.get("unclean")),
+                 "host_reset": bool(self.boot_report.get("host_reset"))},
+            )
 
     def _can_requeue(self, job) -> bool:
         """A resumable job goes back in the queue after a loss, up to max_attempts total. Bench never resumes:
@@ -1606,6 +1622,8 @@ class Worker(threading.Thread):
                     log_changed = time.monotonic()
                 elif self._scrape_progress(job_id, log_path, scrape_state):
                     log_changed = time.monotonic()
+                elif self._scrape_result_progress(job_id, progress_state):
+                    log_changed = time.monotonic()
                 self._check_progress_plateau(job_id, plateau_state, now)
                 seen = self._log_stamp(log_path)
                 if seen != log_seen:
@@ -1720,6 +1738,22 @@ class Worker(threading.Thread):
         if time.monotonic() - state["wrote"] < 2.0:
             return False
         report, state["offset"] = progress.scrape_log(log_path, state["offset"], self.store.clock())
+        if not report:
+            return False
+        state["wrote"] = time.monotonic()
+        self.store.update(job_id, progress=report)
+        return True
+
+    def _scrape_result_progress(self, job_id, state) -> bool:
+        """Best-effort progress from result.json / arm summary dirs when $DGXQ_PROGRESS is unused."""
+        if time.monotonic() - state.get("result_scrape", 0.0) < 15.0:
+            return False
+        state["result_scrape"] = time.monotonic()
+        # Prefer explicit progress file; do not overwrite a fresher write.
+        if state.get("mtime") is not None:
+            return False
+        job_dir = self.job_dir(job_id)
+        report = progress.from_result_artifacts(job_dir, self.store.clock())
         if not report:
             return False
         state["wrote"] = time.monotonic()

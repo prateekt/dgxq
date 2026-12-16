@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -33,23 +34,47 @@ BUSY_UTIL = 50
 INVALID_SWAP_GROWTH_MB = 512
 INVALID_SWAP_GROWTH_HARD_MB = 2048
 SWAP_PRESSURE_MEM_AVAIL_MB = 8192
+# Ignore swap growth for this long after run phase starts (122B load pages in on GB10).
+SWAP_LOAD_GRACE_S = 600.0
 HW_THROTTLE_MASK = 0x08 | 0x40 | 0x80
 SW_THERMAL_MASK = 0x20
 SW_THERMAL_SUSTAIN_SAMPLES = 3
 # GB10 often sits near 1% SW thermal for long runs; 1.0% invalidated completed #1806.
 SW_THERMAL_MAX_PCT = 5.0
 # Hard contamination kinds that abort a running bench mid-run (default on).
-HARD_CONTAMINATION_KINDS = frozenset({"foreign_gpu_process", "swap_growth", "gpu_throttled"})
+# swap_growth still invalidates at finish but must not abort mid-load (#1892/#1895).
+HARD_CONTAMINATION_KINDS = frozenset({"foreign_gpu_process", "gpu_throttled"})
 BENCH_COOL_TIMEOUT_S = 180.0
 # Consecutive [No data] compute-app samples before foreign_gpu_process (#1509). Covers both
 # vanished PIDs and live PIDs whose name has not resolved yet.
 NODATA_FOREIGN_SAMPLES = 3
+# Host-visible GPU workers from a job-owned vLLM container (cgroup miss during load).
+_VLLM_OWNED_NAME = re.compile(r"(?i)^(?:VLLM::)?EngineCore$|^vllm$")
 
 _env_float = common.env_float
 pgrp_of = common.pgrp_of
 
-# container id → DGXQ_RUN_ID from docker inspect (ad-hoc `docker run -e DGXQ_RUN_ID=…`)
-_container_run_ids: dict[str, str | None] = {}
+# container id → DGXQ_RUN_ID from docker inspect (ad-hoc `docker run -e DGXQ_RUN_ID=…`).
+# Only successful lookups are cached; a miss is re-probed next sample (Env may appear mid-load).
+_container_run_ids: dict[str, str] = {}
+
+
+def is_vllm_engine_name(name: str | None) -> bool:
+    """True for VLLM::EngineCore / EngineCore / vllm process names nvidia-smi reports."""
+    return bool(name and _VLLM_OWNED_NAME.match(str(name).strip()))
+
+
+def _cid_matches(cid: str, owned: set[str]) -> bool:
+    if not cid or not owned:
+        return False
+    if cid in owned:
+        return True
+    for item in owned:
+        if not item:
+            continue
+        if cid.startswith(item) or item.startswith(cid):
+            return True
+    return False
 
 
 def container_run_id_of(pid: int) -> str | None:
@@ -65,24 +90,52 @@ def container_run_id_of(pid: int) -> str | None:
     if cid in _container_run_ids:
         return _container_run_ids[cid]
     rid = None
+    full = ""
     for row in docker.inspect([cid]):
         full = str(row.get("id") or "")
         if full.startswith(cid) or cid.startswith(full[:12]):
             rid = row.get("run_id") or None
             break
-    _container_run_ids[cid] = rid
+    if rid:
+        _container_run_ids[cid] = rid
+        if full:
+            _container_run_ids[full[:12]] = rid
+            _container_run_ids[full] = rid
     return rid
 
 
-def owned_by_job(pid: int, job_pgid=None, job_run_id: str | None = None, max_depth: int = 32) -> bool:
+def containers_with_run_id(job_run_id: str) -> set[str]:
+    """Container ids (full + short) whose Config.Env has DGXQ_RUN_ID matching this job."""
+    if not job_run_id:
+        return set()
+    ids = docker.all_ids() or []
+    if not ids:
+        return set()
+    owned: set[str] = set()
+    for row in docker.inspect(ids):
+        if row.get("run_id") != job_run_id:
+            continue
+        full = str(row.get("id") or "")
+        if full:
+            owned.add(full)
+            owned.add(full[:12])
+            _container_run_ids[full[:12]] = job_run_id
+            _container_run_ids[full] = job_run_id
+    return owned
+
+
+def owned_by_job(pid: int, job_pgid=None, job_run_id: str | None = None, max_depth: int = 32,
+                 own_container_ids: set[str] | None = None, proc_name: str | None = None) -> bool:
     """True when `pid` or an ancestor belongs to the job (same pgrp or DGXQ_RUN_ID).
 
     VLLM/EngineCore and other multiprocessing GPU workers often leave the job process group and
     drop env; walking parents still attributes them to the bench that started them (#1164).
     Workers inside an ad-hoc docker container that was started with ``-e DGXQ_RUN_ID=…`` are
     owned via the container's Env (host /proc ancestor walk never reaches the job).
+    When cgroup attribution misses during load, ``VLLM::EngineCore`` is still owned if this job
+    has at least one live container carrying the matching ``DGXQ_RUN_ID``.
     """
-    if job_pgid is None and not job_run_id:
+    if job_pgid is None and not job_run_id and not own_container_ids:
         return False
     seen: set[int] = set()
     cur: int | None = int(pid)
@@ -96,6 +149,14 @@ def owned_by_job(pid: int, job_pgid=None, job_run_id: str | None = None, max_dep
             return True
         cur = runtimes.ppid_of(cur)
     if job_run_id is not None and container_run_id_of(pid) == job_run_id:
+        return True
+    cid = stacks.container_of(pid)
+    if cid and own_container_ids and _cid_matches(cid, own_container_ids):
+        return True
+    # Host-visible EngineCore during container load: cgroup may be empty, but the job started
+    # a matching DGXQ_RUN_ID container this run — treat as owned (#1892/#1895/#1899).
+    if (proc_name and is_vllm_engine_name(proc_name) and own_container_ids
+            and (job_run_id is not None or own_container_ids)):
         return True
     return False
 
@@ -203,13 +264,16 @@ def quiet_check(own_pgid=None, max_load=None, allow_projects=(), own_run_id=None
     else:
         from . import orphans  # local: orphans imports this module
         in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], allowed_projects(allow_projects))
-        def own(pid):
-            return pid in in_stack or owned_by_job(pid, job_pgid=own_pgid, job_run_id=own_run_id)
+        own_cids = containers_with_run_id(own_run_id) if own_run_id else set()
+        def own(pid, name=None):
+            return pid in in_stack or owned_by_job(
+                pid, job_pgid=own_pgid, job_run_id=own_run_id,
+                own_container_ids=own_cids, proc_name=name)
         for pid, name, _mem in apps:
-            if is_ollama(name, pid) or own(pid):
+            if is_ollama(name, pid) or own(pid, name):
                 continue
             offenders.append(f"foreign GPU process {name} (pid {pid})")
-        for orphan in orphans.find(apps, exclude=own):
+        for orphan in orphans.find(apps, exclude=lambda p: own(p)):
             offenders.append(orphans.describe(orphan))
     load = sysinfo.load_per_cpu()
     if load is not None and load > limit:
@@ -301,6 +365,9 @@ class Recorder(threading.Thread):
         self._sw_thermal_streak: dict[str, int] = {}
         self._nodata_streak: dict[int, int] = {}
         self.abort_reason: str | None = None  # set when hard contamination should stop the job
+        self._run_phase_started: float | None = None  # monotonic; swap grace during model load
+        self._own_container_ids: set[str] = set()
+        self._own_cids_refreshed: float = 0.0
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._file = open(self.path, "a", encoding="utf-8")
@@ -321,14 +388,30 @@ class Recorder(threading.Thread):
             prev_nodata = dict(self._nodata_streak)
         foreign = []
         next_nodata: dict[int, int] = {}
+        own_cids: set[str] = set()
         if apps is None:
             self.unreadable += 1
         else:
+            # Refresh job-owned container ids periodically and whenever a VLLM name appears,
+            # so Env that shows up mid-load is attributed before contamination abort.
+            now_mono = time.monotonic()
+            need_refresh = (job_run_id and (
+                now_mono - self._own_cids_refreshed >= 5.0
+                or any(is_vllm_engine_name(n) for _, n, _ in apps)))
+            if need_refresh:
+                own_cids = containers_with_run_id(job_run_id)
+                with self._lock:
+                    self._own_container_ids = own_cids
+                    self._own_cids_refreshed = now_mono
+            else:
+                with self._lock:
+                    own_cids = set(self._own_container_ids)
             in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], own_projects)
             for pid, name, mem in apps:
                 if (is_ollama(name, pid)
                         or pid in in_stack
-                        or owned_by_job(pid, job_pgid=job_pgid, job_run_id=job_run_id)):
+                        or owned_by_job(pid, job_pgid=job_pgid, job_run_id=job_run_id,
+                                       own_container_ids=own_cids, proc_name=name)):
                     continue
                 if name == "[No data]":
                     streak = prev_nodata.get(pid, 0) + 1
@@ -365,6 +448,8 @@ class Recorder(threading.Thread):
         """Switch phase and take one sample right away, so every phase has at least one sample."""
         with self._lock:
             self.phase = phase
+            if phase == "run" and self._run_phase_started is None:
+                self._run_phase_started = time.monotonic()
         self.sample()
 
     def _check(self, sample) -> None:
@@ -405,15 +490,27 @@ class Recorder(threading.Thread):
         if (self.phase != "postflight"
                 and self.baseline_swap is not None
                 and sample.get("swap_mb") is not None):
+            # During early model load, GB10 often pages ~2 GB into swap without real mem pressure;
+            # still record contamination after grace, but never mid-run abort on swap alone.
+            grace = _env_float("DGXQ_BENCH_SWAP_LOAD_GRACE_S", SWAP_LOAD_GRACE_S)
+            started = self._run_phase_started
+            in_load_grace = (
+                self.phase == "run"
+                and started is not None
+                and (time.monotonic() - started) < grace
+            )
+            if in_load_grace:
+                return
             delta = sample["swap_mb"] - self.baseline_swap
             soft_limit = _env_float("DGXQ_BENCH_SWAP_GROWTH_MB", INVALID_SWAP_GROWTH_MB)
             hard_limit = _env_float("DGXQ_BENCH_SWAP_HARD_MB", max(INVALID_SWAP_GROWTH_HARD_MB, soft_limit))
             mem_pressure_mb = _env_float("DGXQ_BENCH_SWAP_MEM_AVAIL_MB", SWAP_PRESSURE_MEM_AVAIL_MB)
             mem_avail = sample.get("mem_avail_mb")
             under_pressure = mem_avail is None or mem_avail < mem_pressure_mb
-            if delta > hard_limit or (delta > soft_limit and under_pressure):
+            # Soft+pressure or hard growth: contaminate for finish invalidation (not abort).
+            if (delta > soft_limit and under_pressure) or delta > hard_limit:
                 self._flag(("swap", self.phase), "swap_growth",
-                           f"swap grew {delta:.0f} MB during {self.phase}", hard=True)
+                           f"swap grew {delta:.0f} MB during {self.phase}", hard=False)
 
     def _flag(self, key, kind, detail, *, hard: bool = True) -> None:
         if key in self._flagged:

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.22.0
+
+Lessons from post-0.21 Spark runs: stop aborting owned VLLM kids mid-load, prefer real exceptions in failure reasons, soften GB10 swap-during-load, and surface progress/boot hygiene
+
+Fixed
+
+- **VLLM / EngineCore ownership**: do not permanently cache a miss for container `DGXQ_RUN_ID`; refresh job-owned container ids; treat `VLLM::EngineCore` / `EngineCore` as owned when this job has a live container carrying the matching run id (cgroup miss during load). Mid-run contamination abort no longer kills H2H benches that started their own vLLM.
+- **Failure `reason` from log tail**: prefer `KeyboardInterrupt` / `Error` / `Traceback` / `FileNotFoundError` over `resource_tracker` / `UserWarning` noise. `show` surfaces triage when reason is weak.
+- **Swap during 122B load**: `swap_growth` still invalidates at finish but is no longer a mid-run abort kind; load-window grace (`DGXQ_BENCH_SWAP_LOAD_GRACE_S`, default 600s) skips swap flags early in `run`.
+
+Added
+
+- **Progress advise**: benches with `--expect-count` but no `$DGXQ_PROGRESS` / `dgxq progress` writer get a submit note. Best-effort scrape of `result.json` / arm dirs into progress when the file is unused.
+- **Unclean-boot summary**: reconcile emits `unclean_boot_summary` (recovered / adopted / requeued / lost); digest/doctor hint to pull if pinned.
+- **Stage/tar preflight**: refuse empty or corrupt staged tar payloads; shell `tar -xf` checks empty/corrupt archives before GPU claim. Stronger package-local dotted import resolve under job cwd.
+
 ## 0.21.0
 
 Stop endemic queue burns: hair-trigger bench INVALID after multi-hour runs, lost artifacts after forget, mmproj crash-loops after long waits, rename-dodged label thrash, setup/cwd deaths

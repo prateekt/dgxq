@@ -97,6 +97,55 @@ def _num(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def from_result_artifacts(job_dir, now: float) -> dict | None:
+    """Best-effort progress from result.json or per-arm summary dirs when $DGXQ_PROGRESS is unused.
+
+    Multi-arm benches often only write finals; scraping count / arm folders lets status show ETA.
+    """
+    root = Path(job_dir)
+    # result.json with common count keys
+    for name in ("result.json", "scores.json", "score.json"):
+        path = root / name
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        hit = _from_obj(data, now)
+        if hit:
+            hit.setdefault("message", hit.get("message") or f"from {name}")
+            return hit
+        for key in ("count", "observed_count", "n", "n_ok", "n_docs", "total", "items", "done"):
+            if _num(data.get(key)):
+                done = float(data[key])
+                total = None
+                for tk in ("total", "expect_count", "n_total", "registered"):
+                    if _num(data.get(tk)) and float(data[tk]) > 0:
+                        total = float(data[tk])
+                        break
+                if total and total > 0:
+                    return _from_obj({"done": done, "total": total, "message": f"from {name}"}, now)
+                # Count alone → message only (no fake percent).
+                return {"percent": None, "message": f"{name}: {int(done)}", "updated_at": now,
+                        "done": done}
+    # Arm / shard summary directories: count child dirs or *.json results
+    for sub in ("arms", "results", "shards", "outputs"):
+        folder = root / sub
+        if not folder.is_dir():
+            continue
+        try:
+            children = [p for p in folder.iterdir() if p.is_dir() or p.suffix == ".json"]
+        except OSError:
+            continue
+        if not children:
+            continue
+        done = float(len(children))
+        return {"percent": None, "message": f"{sub}/: {int(done)} artifacts",
+                "updated_at": now, "done": done}
+    return None
+
+
 def write(path, percent=None, message=None, done=None, total=None) -> None:
     """Atomically replace the progress file, so the worker never reads half of it."""
     body = {k: v for k, v in (("percent", percent), ("message", message), ("done", done), ("total", total))

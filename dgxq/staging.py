@@ -77,10 +77,30 @@ def validate_files(items, allow_reserved: bool = False) -> list[dict]:
         if total > limit_bytes():
             raise StageError(f"the files total more than {limit_bytes() // (1024 * 1024)} MB "
                              "(the daemon's DGXQ_STAGE_MAX_MB)")
+        if len(raw) == 0:
+            raise StageError(f"file {name!r} is empty (0 bytes) — refuse before GPU claim")
+        lower = name.lower()
+        if lower.endswith((".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tar.xz")):
+            bad = _staged_tar_problem(name, raw)
+            if bad:
+                raise StageError(bad)
         mode = "x" if item.get("mode") == "x" else ""
         out.append({"name": name, "data": raw, "mode": mode, "bytes": len(raw),
                     "sha256": hashlib.sha256(raw).hexdigest()})
     return out
+
+
+def _staged_tar_problem(name: str, raw: bytes) -> str | None:
+    """Refuse empty/corrupt staged tar payloads before they burn a GPU wait."""
+    if not raw:
+        return f"file {name!r} is an empty tar archive"
+    if raw.startswith(b"\x1f\x8b") or raw.startswith(b"BZh") or raw.startswith(b"\xfd7zXZ"):
+        return None
+    if len(raw) >= 262 and raw[257:262] == b"ustar":
+        return None
+    if len(raw) >= 512 and any(raw[:512]):
+        return None
+    return f"file {name!r} looks empty or corrupt (not a readable tar/compressed-tar)"
 
 
 def _root(home) -> Path:

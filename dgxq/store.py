@@ -18,20 +18,44 @@ from . import fairness, progress, triage
 DAY_S = 86400.0
 TERMINAL = ("done", "failed", "cancelled", "lost")
 
-_REASON_TAIL_HINT = re.compile(
+_REASON_TAIL_STRONG = re.compile(
     r"(Error|Exception|Traceback|ImportError|ModuleNotFound|No module named|error:|FATAL|"
-    r"failed|Cannot|unable to|No such|not found|Permission denied)",
+    r"KeyboardInterrupt|FileNotFoundError|OSError|RuntimeError|SystemExit|AttributeError|"
+    r"failed|Cannot|unable to|No such|not found|Permission denied|"
+    r"terminated|SIGTERM|SIGKILL|exit code|Killed)",
+    re.I,
+)
+# Multiprocessing / warning noise that used to win over the real exception (#1892 digest unknown).
+_REASON_TAIL_NOISE = re.compile(
+    r"resource_tracker|UserWarning|DeprecationWarning|PendingDeprecationWarning|"
+    r"FutureWarning|RuntimeWarning|warnings\.warn|"
+    r"^\s*File \"[^\"]+\", line \d+|^\s*~+\^~*|^\s*During handling of another|"
+    r"^\s*The above exception was the direct cause",
     re.I,
 )
 
 
 def _reason_from_tail(reason_tail: str) -> str | None:
-    """Pick a useful failure line from the log tail for empty-reason jobs (#1037)."""
+    """Pick a useful failure line from the log tail for empty-reason jobs (#1037).
+
+    Prefer exception / Error / KeyboardInterrupt lines over ``resource_tracker`` and
+    ``UserWarning`` noise that often sits as the chronologically last line.
+    """
     lines = [ln.strip() for ln in str(reason_tail).strip().splitlines() if ln.strip()]
     if not lines:
         return None
+    strong = []
+    for line in lines:
+        noisy = bool(_REASON_TAIL_NOISE.search(line))
+        hit = bool(_REASON_TAIL_STRONG.search(line))
+        if noisy and not hit:
+            continue
+        if hit:
+            strong.append(line)
+    if strong:
+        return strong[-1][:240]
     for line in reversed(lines):
-        if _REASON_TAIL_HINT.search(line):
+        if not _REASON_TAIL_NOISE.search(line):
             return line[:240]
     return lines[-1][:240]
 SCHEMA_VERSION = 16

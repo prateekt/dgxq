@@ -217,10 +217,12 @@ class BenchTest(BenchBase):
         try:
             rec2.phase = "baseline_unloaded"
             rec2._check({"swap_mb": 3000.0, "mem_avail_mb": 100000.0, "throttled": False, "foreign_apps": []})
-            # Swap growth above hard limit (> 2048 MB) flags even when mem_avail recovered.
+            # Swap growth above hard limit (> 2048 MB) flags even when mem_avail recovered,
+            # but 0.22 does not mid-run-abort on swap alone (122B load on GB10).
             rec2.phase = "run"
             rec2._check({"swap_mb": 5500.0, "mem_avail_mb": 30000.0, "throttled": False, "foreign_apps": []})
             self.assertEqual([c["kind"] for c in rec2.contamination], ["swap_growth"])
+            self.assertIsNone(rec2.abort_reason)
         finally:
             rec2.stop()
 

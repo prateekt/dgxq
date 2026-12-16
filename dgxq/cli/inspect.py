@@ -6,6 +6,7 @@ import argparse
 import csv
 import io
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -480,11 +481,25 @@ def job_outcome(job: dict) -> list[str]:
                 extra = f" (expected {expect})" if expect is not None else ""
                 lines.append(f"  observed_count: {bench['observed_count']}{extra}")
     if job["state"] != "done":
-        if job.get("reason"):
-            lines.append(f"  reason: {str(job['reason'])[:240]}")
+        reason = (job.get("reason") or "").strip()
+        # Prefer triage summary when reason is weak multiprocessing/warning noise.
+        primary = triage.primary(job) or {}
+        weak_reason = bool(reason) and bool(
+            re.search(r"resource_tracker|warnings\.warn|UserWarning", reason, re.I)
+        )
+        if reason and not weak_reason:
+            lines.append(f"  reason: {reason[:240]}")
+        elif primary.get("summary"):
+            lines.append(f"  reason: {str(primary['summary'])[:240]}"
+                         + (f" (log: {reason[:80]})" if weak_reason and reason else ""))
+        elif reason:
+            lines.append(f"  reason: {reason[:240]}")
         tail_lines = (job.get("reason_tail") or "").strip().splitlines()
         if tail_lines:
-            lines.append(f"  last output: {tail_lines[-1][:200]}")
+            from ..store import _reason_from_tail
+            picked = _reason_from_tail("\n".join(tail_lines))
+            last = (picked or tail_lines[-1])[:200]
+            lines.append(f"  last output: {last}")
     disk_warn = (metrics.get("disk") or {}).get("warning")
     if not disk_warn:
         for note in job.get("notes") or []:

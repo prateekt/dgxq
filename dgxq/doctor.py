@@ -113,9 +113,22 @@ def report(store, home, worker=None, janitor=None) -> dict:
                              "quarantined: a job ignored SIGKILL; refusing GPU jobs until restart"
                              if worker.quarantined else "not quarantined"))
         boot_q = worker.boot.quarantine()
-        checks.append(_check("boot", boot_q is None,
-                             "crash loop: unclean host resets; GPU and bench refused until `dgxq ack-boot`"
-                             if boot_q else "no unclean-boot quarantine"))
+        boot_detail = (
+            "crash loop: unclean host resets; GPU and bench refused until `dgxq ack-boot`"
+            if boot_q else "no unclean-boot quarantine"
+        )
+        # Surface latest unclean_boot_summary (recovered vs lost) when present.
+        try:
+            for ev in reversed(store.events(limit=200) or []):
+                if ev.get("kind") == "unclean_boot_summary":
+                    boot_detail += f"; last handoff: {ev.get('message') or ''}"[:220]
+                    break
+                if ev.get("kind") == "unclean_boot":
+                    boot_detail += f"; last unclean: {ev.get('message') or ''}"[:180]
+                    break
+        except Exception:
+            pass
+        checks.append(_check("boot", boot_q is None, boot_detail))
         th = worker.thermal.probe()
         mode = th["mode"]
         if th["split_sensors"]:
