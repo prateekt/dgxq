@@ -575,7 +575,7 @@ def _looks_like_host_path(value: str) -> bool:
 
 
 def _blob_exists(name: str) -> bool:
-    """True when an Ollama sha256-* blob exists under known model roots."""
+    """True when an Ollama sha256-* blob exists under known model roots or compose volumes."""
     blob = name if name.startswith("sha256-") else f"sha256-{name}" if name.startswith("sha256:") else name
     if blob.startswith("sha256:"):
         blob = "sha256-" + blob.split(":", 1)[1]
@@ -584,6 +584,17 @@ def _blob_exists(name: str) -> bool:
             if (Path(root) / blob).is_file():
                 return True
         except OSError:
+            continue
+    # Host /var/lib/docker is root-only; agents in the docker group can still probe the volume.
+    for vol in ("plato-privacy_ollama-models", "plato-privacy-mvp-s12_ollama-models"):
+        try:
+            rc, _ = docker._run(
+                ["run", "--rm", "-v", f"{vol}:/models:ro", "alpine:3.20",
+                 "test", "-f", f"/models/models/blobs/{blob}"],
+                timeout=45.0)
+            if rc == 0:
+                return True
+        except Exception:
             continue
     return False
 
@@ -664,10 +675,16 @@ def host_contract_problems(project: str, compose_file: str, env_file: str | None
     for key, val in env_vals.items():
         if not _HOST_FILE_ENV_RE.search(key):
             continue
+        ku = key.upper()
         if not val:
+            # Empty VISION_LLAMA_MMPROJ is fine when VISION_LLAMA_MMPROJ_BLOB is set
+            # (entrypoint resolves /root/.ollama/models/blobs/$BLOB inside the container).
+            sibling_blob = env_vals.get(f"{key}_BLOB") or env_vals.get(key.replace("MMPROJ", "MMPROJ_BLOB"))
+            if ku.endswith("MMPROJ") and not ku.endswith("MMPROJ_BLOB") and sibling_blob:
+                continue
             problems.append(f"stack env {key} is empty")
             continue
-        if "BLOB" in key.upper() and (val.startswith("sha256") or len(val) >= 32):
+        if "BLOB" in ku and (val.startswith("sha256") or len(val) >= 32):
             if not _blob_exists(val) and not (Path(os.path.expanduser(val)).is_file() if _looks_like_host_path(val) else False):
                 problems.append(f"stack env {key} blob not found under Ollama model roots: {val}")
             continue
