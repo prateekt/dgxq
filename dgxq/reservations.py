@@ -57,9 +57,10 @@ def upcoming(store, now=None):
     return next((r for r in listing(store, now) if r["start"] > now), None)
 
 
-def create(store, owner, seconds, reason, start_in=0.0, by=None, admin=False) -> dict:
+def create(store, owner, seconds, reason, start_in=0.0, by=None, admin=False, actor=None) -> dict:
     owner = (owner or "").strip()
     reason = (reason or "").strip()
+    actor_clean = (actor or "").strip()[:120] or None
     if not owner:
         raise ValueError("a reservation needs an owner: whose jobs may run in the window")
     if not reason:
@@ -87,6 +88,8 @@ def create(store, owner, seconds, reason, start_in=0.0, by=None, admin=False) ->
         seq = int(store.kv_get("reservation_seq") or 0) + 1
         store.kv_set("reservation_seq", seq)
         booking = {"id": seq, "owner": owner, "start": start, "end": end, "reason": reason[:200], "by": by}
+        if actor_clean:
+            booking["actor"] = actor_clean
         rows.append(booking)
         _save(store, rows)
     store.add_event("info", "reservation", f"{owner} reserved the GPU from {start:.0f} to {end:.0f}: {reason[:120]}",
@@ -109,6 +112,19 @@ def release(store, reservation_id: int, by=None, admin=False) -> bool:
     return True
 
 
+def _holder_matches(job: dict, res: dict) -> bool:
+    if job.get("owner") != res["owner"]:
+        return False
+    res_actor = res.get("actor")
+    if res_actor and job.get("actor") != res_actor:
+        return False
+    return True
+
+
+def _holder_label(res: dict) -> str:
+    return f"{res['owner']} ({res['actor']})" if res.get("actor") else str(res["owner"])
+
+
 def blocks(store, job: dict, now=None, estimate=None) -> str | None:
     """Why this job may not start now because of a reservation, or None. Only gpu and bench jobs are affected.
     `estimate` is the job's expected run time in seconds, when history gives one."""
@@ -116,9 +132,9 @@ def blocks(store, job: dict, now=None, estimate=None) -> str | None:
         return None
     now = store.clock() if now is None else now
     current = active(store, now)
-    if current and job.get("owner") != current["owner"]:
-        return f"reserved for {current['owner']} until {current['end']:.0f}"
+    if current and not _holder_matches(job, current):
+        return f"reserved for {_holder_label(current)} until {current['end']:.0f}"
     coming = upcoming(store, now)
-    if coming and job.get("owner") != coming["owner"] and estimate and now + estimate > coming["start"]:
-        return f"would run into the reservation for {coming['owner']} at {coming['start']:.0f}"
+    if coming and not _holder_matches(job, coming) and estimate and now + estimate > coming["start"]:
+        return f"would run into the reservation for {_holder_label(coming)} at {coming['start']:.0f}"
     return None

@@ -16,6 +16,20 @@ umask 077
 REMOTE_DIR="${REMOTE_DIR:-dgxq}"
 HEALTH_WAIT_S="${HEALTH_WAIT_S:-45}"
 HEALTH_POLL_S="${HEALTH_POLL_S:-1}"
+WHEN_IDLE=0
+WHEN_IDLE_DRAIN="${WHEN_IDLE_DRAIN:-1}"
+WHEN_IDLE_TIMEOUT_S="${WHEN_IDLE_TIMEOUT_S:-21600}"
+WHEN_IDLE_POLL_S="${WHEN_IDLE_POLL_S:-30}"
+WHEN_IDLE_MAX_ERRORS="${WHEN_IDLE_MAX_ERRORS:-10}"
+WHEN_IDLE_BACKOFF_MAX_S="${WHEN_IDLE_BACKOFF_MAX_S:-60}"
+SELF_SCRIPT="${BASH_SOURCE[0]:-$0}"
+for arg in "$@"; do
+  case "$arg" in
+    --when-idle) WHEN_IDLE=1 ;;
+    --no-drain) WHEN_IDLE_DRAIN=0 ;;
+    *) echo "[activate] unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
 cd "$HOME" || exit 1
 cur="$HOME/$REMOTE_DIR"
 next="$cur.next"
@@ -85,10 +99,21 @@ cleanup_lock() {
   fi
   rm -f "$lockdir/pid" 2>/dev/null || true
   rmdir "$lockdir" 2>/dev/null || true
+  if [ "${DGXQ_ACTIVATE_SELF_DELETE:-0}" = "1" ] && [ -f "$SELF_SCRIPT" ]; then
+    rm -f "$SELF_SCRIPT" 2>/dev/null || true
+  fi
 }
 trap cleanup_lock EXIT INT TERM HUP
 
-running_jobs() { "$dgxq_bin" status 2>/dev/null </dev/null | grep -cE '^RUNNING +#[0-9]' || true; }
+running_jobs() {
+  local json
+  json="$("$dgxq_bin" status --json 2>/dev/null </dev/null || true)"
+  if [ -n "$json" ] && printf '%s' "$json" | python3 -c 'import json,sys; json.load(sys.stdin)' >/dev/null 2>&1; then
+    printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("running_all") or ([d["running"]] if d.get("running") else []); print(len(r))'
+    return 0
+  fi
+  "$dgxq_bin" status 2>/dev/null </dev/null | grep -cE '^RUNNING +#[0-9]' || true
+}
 
 [ -d "$next" ] || refuse "nothing is staged at $next"
 
@@ -102,15 +127,19 @@ if [ -f "$next/MANIFEST.sha256" ]; then
 fi
 
 # 1. Drain (closing the TOCTOU window where a job starts mid-swap) and never restart under a running job.
+# With --when-idle, poll locally on the Spark using wall-clock time until running=0 (draining new claims
+# when WHEN_IDLE_DRAIN=1) with retry on transient status errors.
 # Ownership of resume: if control is already draining (e.g. push.sh --when-idle drained first), we still claim
 # drained_by_us so a healthy activate always resumes. Leaving drained is only for failed rollback verify.
 if "$dgxq_bin" status >/dev/null 2>&1 </dev/null; then
   prev_control="$("$dgxq_bin" status --json 2>/dev/null </dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("control",""))' 2>/dev/null || true)"
   if [ "$prev_control" = "open" ] || [ "$prev_control" = "draining" ] || [ "${DGXQ_DEPLOY_DRAINED:-0}" = "1" ]; then
     if [ "$prev_control" = "open" ]; then
-      if "$dgxq_bin" drain >/dev/null 2>&1 </dev/null; then
-        drained_by_us=1
-        say "drained queue for swap"
+      if [ "$WHEN_IDLE" = 0 ] || [ "$WHEN_IDLE_DRAIN" = 1 ]; then
+        if "$dgxq_bin" drain >/dev/null 2>&1 </dev/null; then
+          drained_by_us=1
+          say "drained queue for swap"
+        fi
       fi
     else
       # Already draining (when-idle) or deploy told us it drained: own the resume on success.
@@ -118,8 +147,49 @@ if "$dgxq_bin" status >/dev/null 2>&1 </dev/null; then
       say "queue already draining; will resume after a healthy swap"
     fi
   fi
-  n="$(running_jobs)"
-  [ "${n:-0}" -eq 0 ] || refuse "$n job(s) running (queued work may have claimed during the deploy window). Retry when the queue is idle."
+  if [ "$WHEN_IDLE" = 1 ]; then
+    wait_start="$(date +%s)"
+    err_count=0
+    while true; do
+      now_ts="$(date +%s)"
+      elapsed=$((now_ts - wait_start))
+      if ! "$dgxq_bin" status >/dev/null 2>&1 </dev/null; then
+        err_count=$((err_count + 1))
+        if [ "$err_count" -ge "$WHEN_IDLE_MAX_ERRORS" ]; then
+          refuse "dgxq status failed ${err_count} consecutive times while waiting for idle"
+        fi
+        backoff=$((5 << (err_count - 1)))
+        [ "$backoff" -gt "$WHEN_IDLE_BACKOFF_MAX_S" ] && backoff="$WHEN_IDLE_BACKOFF_MAX_S"
+        say "transient status error (${err_count}/${WHEN_IDLE_MAX_ERRORS}); retrying in ${backoff}s (${elapsed}s elapsed)"
+        sleep "$backoff"
+        continue
+      fi
+      err_count=0
+      n="$(running_jobs)"
+      if [ "${n:-0}" -eq 0 ]; then
+        if [ "$drained_by_us" = 0 ]; then
+          if "$dgxq_bin" drain >/dev/null 2>&1 </dev/null; then
+            drained_by_us=1
+            say "drained queue for swap"
+          fi
+          n="$(running_jobs)"
+          if [ "${n:-0}" -ne 0 ]; then
+            say "post-drain race (${n} running); continuing wait"
+            continue
+          fi
+        fi
+        break
+      fi
+      if [ "$elapsed" -ge "$WHEN_IDLE_TIMEOUT_S" ]; then
+        refuse "$n job(s) still running after ${WHEN_IDLE_TIMEOUT_S}s (${elapsed}s elapsed). Queue resumed; nothing changed."
+      fi
+      say "waiting for running=0 (${n} running, ${elapsed}s elapsed)"
+      sleep "$WHEN_IDLE_POLL_S"
+    done
+  else
+    n="$(running_jobs)"
+    [ "${n:-0}" -eq 0 ] || refuse "$n job(s) running (queued work may have claimed during the deploy window). Retry when the queue is idle."
+  fi
 else
   say "the current daemon is not answering; continuing, since nothing it ran can still be tracked"
 fi

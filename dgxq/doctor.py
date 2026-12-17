@@ -24,21 +24,30 @@ def _advisory(name, ok, detail, **extra):
     return _check(name, ok, detail, advisory=True, **extra)
 
 
-def earlyoom_running() -> bool:
-    """True when an earlyoom process is in /proc. Read from /proc so it needs no systemctl and works in a sandbox."""
+def earlyoom_cmdline() -> str | None:
+    """Return the earlyoom process command line from /proc when running, else None."""
     try:
         entries = list(sysinfo.proc_root().iterdir())
     except OSError:
-        return False
+        return None
     for entry in entries:
         if not entry.name.isdigit():
             continue
         try:
             if (entry / "comm").read_text().strip() == "earlyoom":
-                return True
+                try:
+                    raw = (entry / "cmdline").read_bytes()
+                    return " ".join(p for p in raw.decode("utf-8", errors="replace").split("\0") if p)
+                except OSError:
+                    return ""
         except OSError:
             continue
-    return False
+    return None
+
+
+def earlyoom_running() -> bool:
+    """True when an earlyoom process is in /proc. Read from /proc so it needs no systemctl and works in a sandbox."""
+    return earlyoom_cmdline() is not None
 
 
 def container_gpu_checks() -> list[dict]:
@@ -68,9 +77,12 @@ def _host_state(checks: list[dict]) -> dict:
     """The live readings guardrails needs, taken from the advisory checks just made."""
     by_name = {c["name"]: c for c in checks}
     floors = [c for c in checks if c["name"].startswith("floor:")]
-    return {"daemon_oom": by_name.get("daemon_oom_score", {}).get("score"),
-            "earlyoom": by_name.get("earlyoom", {}).get("ok", False),
-            "floors_set": bool(floors) and all(c["ok"] for c in floors)}
+    state = {"daemon_oom": by_name.get("daemon_oom_score", {}).get("score"),
+             "earlyoom": by_name.get("earlyoom", {}).get("ok", False),
+             "floors_set": bool(floors) and all(c["ok"] for c in floors)}
+    if "earlyoom_prefer" in by_name:
+        state["earlyoom_prefer"] = by_name["earlyoom_prefer"].get("ok", True)
+    return state
 
 
 def oom_and_floor_checks() -> list[dict]:
@@ -86,9 +98,17 @@ def oom_and_floor_checks() -> list[dict]:
                                  "" if daemon < 0 else
                                  "; at or above 0 the kernel OOM killer can pick the daemon. Set OOMScoreAdjust=-900 "
                                  "in the unit (deploy/dgxq.service)"), score=daemon))
-    early = earlyoom_running()
+    early_cmd = earlyoom_cmdline()
+    early = early_cmd is not None
     out.append(_advisory("earlyoom", early, "earlyoom running" if early else
                          "earlyoom not running: a runaway process can freeze the host before the kernel reacts"))
+    if early and early_cmd:
+        missing = [tok for tok in ("llama-server", "EngineCore") if tok not in early_cmd]
+        out.append(_advisory(
+            "earlyoom_prefer", not missing,
+            "earlyoom --prefer covers llama-server and EngineCore" if not missing else
+            f"earlyoom cmdline omits {', '.join(missing)} from --prefer; add them so GB10 GPU servers "
+            "are reaped before NVRM wedges"))
     for var in ("DGXQ_MEM_FLOOR_MB", "DGXQ_RUN_MEM_FLOOR_MB"):
         try:
             value = float(os.environ.get(var, "0") or 0)
@@ -99,7 +119,7 @@ def oom_and_floor_checks() -> list[dict]:
     return out
 
 
-def report(store, home, worker=None, janitor=None) -> dict:
+def report(store, home, worker=None, janitor=None, *, owner: str | None = None) -> dict:
     from . import reservations
     checks = []
     db_ok = store.integrity_ok()
@@ -274,7 +294,7 @@ def report(store, home, worker=None, janitor=None) -> dict:
                                 f"host disk pressure ({warn_lvl}): run `dgxq disk --host` / "
                                 f"`dgxq reclaim --dry-run`",
                                 level=warn_lvl, **disk_stats))
-    disk_usage = disk_mod.usage_report(home, store)
+    disk_usage = disk_mod.usage_report(home, store, owner=owner)
     jobs_mb = disk_usage["parts_mb"].get("jobs_mb", 0)
     jobs_cap = disk_usage["caps"].get("jobs_max_mb", 512)
     checks.append(_advisory(

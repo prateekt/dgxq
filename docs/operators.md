@@ -37,6 +37,21 @@ deploy/push.sh --activate --when-idle
 
 `--when-idle` drains the queue first (so nothing new can claim), waits until **running=0 and queued=0**, stages, re-checks, then swaps the tree, restarts the daemon, verifies the new version, and rolls back on failure. A brief “RUNNING none” with jobs still queued is **not** idle.
 
+## Mac power watchdog (optional)
+
+See [mac-watchdog.md](mac-watchdog.md). Core dgxq works without a plug. With `pip install 'dgxq[mac]'` and a Tapo P115 on the DGX brick:
+
+```bash
+dgxq power status
+dgxq watchdog health
+dgxq watchdog run --once
+# After UEFI Auto Boot is confirmed:
+dgxq watchdog enable-cycles
+dgxq watchdog install
+```
+
+Agents: on exit 69, check `~/.config/dgxq/watchdog_status.json` before inventing workarounds. Do not auto `ack-boot`.
+
 ## Credentials (never print these)
 
 | What | Where |

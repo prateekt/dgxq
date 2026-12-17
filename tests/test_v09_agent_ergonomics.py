@@ -206,7 +206,7 @@ class BulkCancelTest(HttpQueue):
         self.assertIn(f"#{a}", out)
         self.assertIn(f"#{b}", out)
         c = self.store.submit(argv=["sleep", "60"], label="nightly-x", owner="admin@test")
-        code, out, err = self.run_cli("cancel", "--mine", "--queued", "--match", "nightly")
+        code, out, err = self.run_cli("cancel", "--mine", "--queued", "--owner", "admin@test", "--match", "nightly")
         self.assertEqual(code, 0, err)
         self.assertIn(f"#{c}", out)
 

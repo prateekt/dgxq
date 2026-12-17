@@ -9,6 +9,9 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 
@@ -93,13 +96,70 @@ def load_per_cpu() -> float | None:
 
 # -- nvidia-smi ------------------------------------------------------------
 
+_SMI_META_LOCK = threading.Lock()
+_SMI_INFLIGHT: dict[str, threading.Lock] = {}
+_SMI_STATE: dict[str, dict] = {}
+
+
+def _smi_reset(exe: str | None = None) -> None:
+    """Clear nvidia-smi circuit-breaker state (used by tests)."""
+    with _SMI_META_LOCK:
+        if exe is None:
+            _SMI_STATE.clear()
+        else:
+            _SMI_STATE.pop(exe, None)
+
+
 def _smi(args, timeout=10.0):
-    """Run nvidia-smi. Returns (returncode, stdout) or (None, "") when it cannot run."""
+    """Run nvidia-smi. Returns (returncode, stdout) or (None, "") when it cannot run.
+
+    Uses a per-executable single-flight lock and timeout backoff so concurrent threads never
+    pile up D-state nvidia-smi processes against a wedged NVRM rw-semaphore.
+    """
+    exe = smi_exe()
+    now = time.monotonic()
+    with _SMI_META_LOCK:
+        st = _SMI_STATE.setdefault(exe, {"until": 0.0, "fails": 0, "warned": False})
+        if now < st["until"]:
+            return None, ""
+        lock = _SMI_INFLIGHT.get(exe)
+        if lock is None:
+            lock = threading.Lock()
+            _SMI_INFLIGHT[exe] = lock
+    wait_s = min(1.0, max(0.05, float(timeout or 1.0)))
+    if not lock.acquire(timeout=wait_s):
+        return None, ""
     try:
-        out = subprocess.run([smi_exe(), *args], capture_output=True, text=True, timeout=timeout)
+        # Re-check cooldown after acquiring the lock (another caller may have just timed out).
+        with _SMI_META_LOCK:
+            if time.monotonic() < st["until"]:
+                return None, ""
+        out = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
+        with _SMI_META_LOCK:
+            st["fails"] = 0
+            st["until"] = 0.0
+            st["warned"] = False
         return out.returncode, out.stdout
+    except subprocess.TimeoutExpired:
+        try:
+            base = max(0.0, float(os.environ.get("DGXQ_SMI_BACKOFF_BASE_S", "15") or 0))
+            cap = max(base, float(os.environ.get("DGXQ_SMI_BACKOFF_MAX_S", "60") or base))
+        except ValueError:
+            base, cap = 15.0, 60.0
+        with _SMI_META_LOCK:
+            st["fails"] += 1
+            if base > 0:
+                delay = min(cap, base * (2 ** min(st["fails"] - 1, 4)))
+                st["until"] = time.monotonic() + delay
+                if not st["warned"]:
+                    st["warned"] = True
+                    print(f"[dgxq] warn: {exe} timed out after {timeout}s; backing off {delay:.0f}s "
+                          "to avoid piling up D-state processes", file=sys.stderr, flush=True)
+        return None, ""
     except (OSError, subprocess.SubprocessError):
         return None, ""
+    finally:
+        lock.release()
 
 
 def gpu_power_util():
@@ -191,6 +251,9 @@ def gpu_telemetry() -> dict:
     field = _THROTTLE_CACHE.get(exe, "clocks_throttle_reasons.active")
     fields = ("power.draw,utilization.gpu,temperature.gpu" + (f",{field}" if field else ""))
     rc, out = _smi([f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
+    if rc is None:
+        # Timeout, backoff, or missing binary — do not fan out 3-4 extra nvidia-smi calls.
+        return {"power_w": None, "util": None, "temp_c": None, "throttled": None}
     if rc != 0:
         if field == "clocks_throttle_reasons.active":
             # Newer drivers (e.g. Blackwell/GB10) use clocks_event_reasons.active instead.
@@ -198,6 +261,8 @@ def gpu_telemetry() -> dict:
                 "--query-gpu=power.draw,utilization.gpu,temperature.gpu,clocks_event_reasons.active",
                 "--format=csv,noheader,nounits",
             ])
+            if rc2 is None:
+                return {"power_w": None, "util": None, "temp_c": None, "throttled": None}
             if rc2 == 0:
                 _THROTTLE_CACHE[exe] = "clocks_event_reasons.active"
                 rc, out, field = rc2, out2, "clocks_event_reasons.active"

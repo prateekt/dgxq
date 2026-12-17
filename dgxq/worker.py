@@ -46,7 +46,8 @@ def log(message: str) -> None:
 _scope_fallback_logged = False
 
 
-def start_job_runner(job_id: int, exit_path: Path, argv: list, *, cwd, env: dict, logfile) -> subprocess.Popen:
+def start_job_runner(job_id: int, exit_path: Path, argv: list, *, cwd, env: dict, logfile,
+                     max_mem_mb: int | None = None) -> subprocess.Popen:
     """Start runner.py for a job, preferring a transient user scope so job RSS leaves dgxq.service.
 
     systemd-run --user --scope puts the process tree in dgxq-job-ID.scope (avoids the ~30G unit peak
@@ -59,10 +60,24 @@ def start_job_runner(job_id: int, exit_path: Path, argv: list, *, cwd, env: dict
     if use_scope and shutil.which("systemd-run"):
         scope_unit = f"dgxq-job-{int(job_id)}.scope"
         scope_cmd = [
-            "systemd-run", "--user", "--scope", "--collect",
+            "systemd-run", "--user", "--scope", "--collect", "--quiet",
             f"--unit={scope_unit}",
-            "--", *runner_cmd,
         ]
+        cap = max_mem_mb
+        if cap is None:
+            default_cap = int(_env_float("DGXQ_DEFAULT_JOB_MEMORY_MAX_MB", 0) or 0)
+            if default_cap > 0:
+                cap = default_cap
+        if cap is not None and int(cap) > 0:
+            scope_cmd.extend(["-p", f"MemoryMax={int(cap)}M"])
+            swap_raw = os.environ.get("DGXQ_JOB_MEMORY_SWAP_MAX_MB")
+            if swap_raw is not None and swap_raw.strip() != "":
+                try:
+                    swap_cap = int(float(swap_raw))
+                    scope_cmd.extend(["-p", f"MemorySwapMax={max(0, swap_cap)}M"])
+                except ValueError:
+                    pass
+        scope_cmd.extend(["--", *runner_cmd])
         try:
             return subprocess.Popen(
                 scope_cmd, cwd=cwd or None, env=env, stdin=subprocess.DEVNULL,
@@ -636,7 +651,16 @@ class Worker(threading.Thread):
                     names = ", ".join(m["model"] for m in cleaned["unloaded"])
                     self.store.add_event("info", "clean_slate", f"unloaded {names} before job {job['id']} started",
                                          {"job": job["id"], **cleaned})
-        floor = job["mem_floor_mb"] if job["mem_floor_mb"] is not None else _env_float("DGXQ_MEM_FLOOR_MB", 0)
+        host_floor = _env_float("DGXQ_MEM_FLOOR_MB", 0)
+        if job.get("mem_floor_mb") is not None:
+            floor = float(job["mem_floor_mb"])
+        elif job.get("kind") == "light" and not job.get("model"):
+            if "DGXQ_LIGHT_MEM_FLOOR_MB" in os.environ:
+                floor = _env_float("DGXQ_LIGHT_MEM_FLOOR_MB", 512)
+            else:
+                floor = min(host_floor, 512.0) if host_floor > 0 else 0.0
+        else:
+            floor = host_floor
         if floor > 0:
             avail = sysinfo.mem_available_mb()
             if avail is not None and avail < floor and self.janitor is not None:
@@ -878,7 +902,8 @@ class Worker(threading.Thread):
                             # Prefer a transient user scope so job RSS is not dgxq.service's 30G peak.
                             proc = start_job_runner(
                                 job_id, exit_path, job["argv"],
-                                cwd=job["cwd"] or None, env=env, logfile=logfile)
+                                cwd=job["cwd"] or None, env=env, logfile=logfile,
+                                max_mem_mb=job.get("max_mem_mb"))
                         except OSError as exc:
                             logfile.write(f"dgxq: cannot start job: {exc}\n".encode())
                             exit_code, state, reason = 127, "failed", f"cannot start: {exc}"
@@ -1017,9 +1042,11 @@ class Worker(threading.Thread):
         the job."""
         job_id = job["id"]
         base = Path(ws["cwd"]) if ws else (Path(os.path.expanduser(job["cwd"])) if job.get("cwd") else None)
+        job_stack_floor = job.get("stack_mem_floor_mb")
         try:
             info = stacks.acquire(self.home, self.store, job_id, job["stack"], base,
-                                  stop_wanted=lambda: self._stop_wanted(job_id))
+                                  stop_wanted=lambda: self._stop_wanted(job_id),
+                                  mem_floor_mb=float(job_stack_floor) if job_stack_floor is not None else None)
         except stacks.StackError as exc:
             stacks.release(self.home, self.store, job["stack"]["project"], exclude_job=job_id)
             if self.store.is_cancel_requested(job_id):
@@ -1051,6 +1078,10 @@ class Worker(threading.Thread):
                               ended_at=self.store.clock())
             self.store.add_event("warn", "stack_failed", f"job {job_id}: {reason}"[:300], {"job": job_id})
             project = job["stack"]["project"]
+            if stacks.is_mismatch_error(exc):
+                # Caller-side env_file/compose mismatch: the running stack is healthy; do not break or cascade.
+                log(f"job {job_id} {reason} (stack mismatch; not marking broken)")
+                return None
             breaker.mark_stack_broken(self.store, project, job_id)
             config_class = stacks.is_config_class_error(str(exc))
             breaker.cancel_queued_for_stack(
@@ -1061,12 +1092,15 @@ class Worker(threading.Thread):
         breaker.clear_stack_broken(self.store, info["project"])
         phases["stack_s"] = info["up_s"]
         # Post-up RAM check: stack RSS can drop avail below the SPARK_SAFETY-class floor (#1784).
+        eff_stack_floor = (float(job_stack_floor) if job_stack_floor is not None
+                           else common.env_float("DGXQ_STACK_COLD_START_FLOOR_MB", 12288.0))
         post_mem = stacks.cold_start_mem_refusal(
             info["project"], recreate=False,
-            already_up=not info.get("started_now"))
+            already_up=not info.get("started_now"),
+            floor_mb=eff_stack_floor)
         # After we just started it, re-check with recreate=True semantics (floor always applies).
         if info.get("started_now") or info.get("recreated"):
-            floor = common.env_float("DGXQ_STACK_COLD_START_FLOOR_MB", 12288.0)
+            floor = eff_stack_floor
             if floor > 0:
                 avail = sysinfo.mem_available_mb()
                 if avail is not None and avail < floor:
@@ -1154,7 +1188,7 @@ class Worker(threading.Thread):
             return None, job
         phases["setup_s"] = ws["setup_s"]
         if self.store.is_cancel_requested(job_id):
-            self.store.finish(job_id, "cancelled", None, "cancelled by request", ended_at=self.store.clock())
+            self.store.finish(job_id, "cancelled", None, self.store.cancel_reason(job_id), ended_at=self.store.clock())
             return None, job
         return ws, {**job, "cwd": ws["cwd"]}
 
@@ -1268,7 +1302,7 @@ class Worker(threading.Thread):
             ended_at = self.store.clock()
             if not proc.exit_known and state != "cancelled":
                 if self.store.is_cancel_requested(job_id):
-                    state, reason = "cancelled", "cancelled by request"
+                    state, reason = "cancelled", self.store.cancel_reason(job_id)
                 else:
                     state, reason = "lost", "daemon restarted; the job ended while dgxq was down and left no exit record"
                 exit_code = None

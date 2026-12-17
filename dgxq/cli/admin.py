@@ -6,12 +6,14 @@ import json
 import os
 import sys
 import time
+from urllib.parse import quote
 
 from .client import (
     EX_NOINPUT,
     EX_USAGE,
     call_api as api,
     config_dir,
+    default_actor,
     default_owner,
     die,
     require_capabilities,
@@ -121,7 +123,8 @@ def cmd_reserve(args) -> int:
             start = time.strftime("%a %H:%M", time.localtime(r["start"]))
             end = time.strftime("%a %H:%M", time.localtime(r["end"]))
             state = "NOW" if r["start"] <= time.time() else "later"
-            print(f"#{r['id']:<4} {state:<6} {start} to {end}  {r['owner']}: {r['reason']}")
+            who = f"{r['owner']} ({r['actor']})" if r.get("actor") else r["owner"]
+            print(f"#{r['id']:<4} {state:<6} {start} to {end}  {who}: {r['reason']}")
         return 0
     from .. import reservations
     try:
@@ -133,15 +136,70 @@ def cmd_reserve(args) -> int:
         die("--reason is required: it is shown to everyone who asks for the box", EX_USAGE)
     body = {"seconds": seconds, "start_in": start_in, "reason": args.reason,
             "owner": args.owner or default_owner()}
+    act = getattr(args, "actor", None) or default_actor()
+    if act:
+        body["actor"] = act
     booking = api("POST", "/v1/reserve", body)
     if args.json:
         print(json.dumps(booking, indent=2))
         return 0
     start = time.strftime("%a %H:%M", time.localtime(booking["start"]))
     end = time.strftime("%a %H:%M", time.localtime(booking["end"]))
-    print(f"reservation #{booking['id']}: {booking['owner']} from {start} to {end}. Release it with "
+    who = f"{booking['owner']} ({booking['actor']})" if booking.get("actor") else booking["owner"]
+    print(f"reservation #{booking['id']}: {who} from {start} to {end}. Release it with "
           f"`dgxq reserve --release {booking['id']}` when you are done.")
     return 0
+
+
+def cmd_block(args) -> int:
+    require_capabilities({"blocks": "dgxq block"})
+    sub = args.block_cmd
+    if sub == "list":
+        qs = "?all=1" if getattr(args, "all", False) else ""
+        rows = api("GET", f"/v1/blocks{qs}")["blocks"]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        if not rows:
+            print("no active blocks")
+            return 0
+        now = time.time()
+        for b in rows:
+            exp = "never"
+            if b.get("expires_at") is not None:
+                rem = int(b["expires_at"] - now)
+                exp = "expired" if rem <= 0 else time.strftime("%Y-%m-%d %H:%M", time.localtime(b["expires_at"]))
+            print(f"#{b['id']:<4} {b['field']:<7} {b['pattern']!r:<28} expires={exp:<16} by={b.get('created_by') or '-'}  {b['reason']}")
+        return 0
+    if sub == "add":
+        if not args.reason:
+            die("--reason is required when adding a block", EX_USAGE)
+        body: dict = {
+            "pattern": args.pattern,
+            "field": args.field or "any",
+            "reason": args.reason,
+            "cancel": bool(getattr(args, "cancel", False)),
+        }
+        if getattr(args, "ttl", None) is not None:
+            body["ttl_s"] = args.ttl
+        res = api("POST", "/v1/blocks", body)
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        blk = res["block"]
+        print(f"block #{blk['id']} added ({blk['field']} ~ {blk['pattern']!r}): {blk['reason']}")
+        for c in res.get("cancelled") or []:
+            print(f"  cancelled #{c['id']}: {c['state']}")
+        return 0
+    if sub == "rm":
+        res = api("DELETE", f"/v1/blocks/{quote(str(args.ref), safe='')}")
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        blk = res["removed"]
+        print(f"block #{blk['id']} removed ({blk['pattern']!r})")
+        return 0
+    die(f"unknown block command: {sub}", EX_USAGE)
 
 
 def cmd_pin(args) -> int:

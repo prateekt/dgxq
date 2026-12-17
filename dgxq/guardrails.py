@@ -51,6 +51,17 @@ def recommendations(state: dict | None = None) -> list[dict]:
     items = [dict(item) for item in RECOMMENDATIONS]
     if state is not None:
         items = [i for i in items if not _satisfied(i["id"], state)]
+        if state.get("earlyoom") and state.get("earlyoom_prefer") is False:
+            items.append({
+                "id": "earlyoom-prefer",
+                "text": "Include llama-server and EngineCore in earlyoom --prefer (and -m 5,2 -s 20,10) so "
+                        "runaway GPU servers are killed before all 16 GB swap wedges NVRM, while letting "
+                        "high-RAM jobs use ~115 GiB RAM.",
+                "command": "sudo sed -i \"s|^EARLYOOM_ARGS=.*|EARLYOOM_ARGS=\\\"-r 3600 -m 5,2 -s 20,10 "
+                           "--prefer '(ollama|vllm|llama-server|EngineCore|python3)' "
+                           "--avoid '(systemd|sshd|dgxq)'\\\"|\" /etc/default/earlyoom "
+                           "&& sudo systemctl restart earlyoom",
+            })
     extra = [s.strip() for s in os.environ.get("DGXQ_WATCH_SERVICES", "").split(",") if s.strip()]
     for unit in extra:
         items.append({

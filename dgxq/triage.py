@@ -12,6 +12,11 @@ from pathlib import Path
 
 # (kind, pattern over the log tail, summary, hint). First match wins, so specific patterns come first.
 TAIL_RULES = [
+    ("ollama_upgrade_needed", re.compile(
+        r"pull model manifest:\s*412|412:\s*the model you are attempting to pull requires a newer version of ollama|"
+        r"ollama.*HTTP\s*412", re.I),
+     "Ollama rejected the model manifest (HTTP 412: host Ollama is too old)",
+     "upgrade Ollama on the Spark to a version that supports this model manifest, then retry `dgxq pull`"),
     ("ingest_failed", re.compile(r"Failed to ingest\s+\d+\s+file|RuntimeError: Failed to ingest", re.I),
      "document ingest failed",
      "fix the dataset (Office lockfiles like ~$, bad SharePoint paths) before resubmitting"),
@@ -139,6 +144,11 @@ REASON_RULES = [
     ("stack", re.compile(r"^stack: "), "the compose stack could not be brought up",
      "see the reason; if images are missing use `dgxq stacks build PROJECT --file COMPOSE` (not the GPU lane); "
      "otherwise `dgxq stacks recreate PROJECT --file COMPOSE` or `docker compose -f FILE config`"),
+    ("ollama_upgrade_needed", re.compile(
+        r"pull model manifest:\s*412|412:\s*the model you are attempting to pull requires a newer version of ollama|"
+        r"ollama.*HTTP\s*412", re.I),
+     "Ollama rejected the model manifest (HTTP 412: host Ollama is too old)",
+     "upgrade Ollama on the Spark to a version that supports this model manifest, then retry `dgxq pull`"),
     ("refused_memory", re.compile(r"^memory admission|^model .* needs \d+ MB"), "not enough memory to start",
      "`dgxq models` shows what holds memory; `dgxq fit MODEL` says what fits"),
     ("refused_disk", re.compile(r"^disk admission"), "not enough disk space to start",

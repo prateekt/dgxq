@@ -58,6 +58,7 @@ If you are unsure whether you will quote the number later, use `--bench`.
 | [docs/stacks.md](docs/stacks.md) | Docker Compose stacks (bring up / recreate) |
 | [docs/benchmarks.md](docs/benchmarks.md) | Valid vs invalid power numbers |
 | [docs/operators.md](docs/operators.md) | Doctor, hold, deploy, credentials |
+| [docs/mac-watchdog.md](docs/mac-watchdog.md) | Optional Mac plug + recovery monitor |
 | [docs/architecture.md](docs/architecture.md) | Client, daemon, worker, machines |
 
 Cursor agents: read [agent/skills/dgx-queue/SKILL.md](agent/skills/dgx-queue/SKILL.md) before any Spark work (full command and flag list).

@@ -14,7 +14,7 @@ Plain-language guides (for humans): `docs/` in the dgxq repo (`README.md`, `conc
 1. Every command that uses the GPU, loads a model, or measures performance on the Spark is submitted with `dgxq run` or `dgxq submit`. Never run it directly, and never over a bare `ssh`.
 2. Never call `ollama run`, `ollama pull`, `docker run`, `docker compose up`, `nvidia-smi -pl`, or a GPU `python` script on the Spark yourself. Wrap it in `dgxq run`.
 3. A number you will report (power, runtime, RAM, tokens per second) comes from a `--bench` job. Nothing else counts as a benchmark.
-4. Cancel only your own jobs. Do not `dgxq stop-all`, `pause`, `drain`, `resume`, or `ack-boot` unless the user asked for it. Do not use `dgxq owner` or `dgxq serve` unless you are operating the daemon.
+4. Cancel only your own jobs — never cancel another chat's job without `--force` and a `--reason` (and only when asked). Never wrap, move, or replace `bin/dgxq` or `~/.local/bin/dgxq`; to stop a runaway label/project permanently, ask the operator to use `dgxq block add`. Do not `dgxq stop-all`, `pause`, `drain`, `resume`, `block add`, `block rm`, or `ack-boot` unless the user asked for it. Do not use `dgxq owner` or `dgxq serve` unless you are operating the daemon.
 5. Do not restart the Docker daemon. Leave unrelated containers running.
 6. If `dgxq` is missing, the daemon is unreachable, or the daemon is older than your flags (exit 78), stop and tell the user. Never fall back to running the work directly, and never switch a `--bench` to `--timed` without the user's say-so.
 7. Never print, paste, or commit credentials (see Credentials).
@@ -92,8 +92,8 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq session exec <id> [--cwd DIR] [--timeout S] [--shell] -- <cmd>` | run one command inside your open session and stream its output (a failed step leaves the session open for debugging) |
 | `dgxq session end <id> [--no-wait]` | close your session, save container logs/collected files, and tear down its stack immediately |
 | `dgxq session list [-n N] [--json]` / `dgxq session show <id> [--json]` | inspect open or recent sessions and their steps |
-| `dgxq cancel <id> [id ...]` | cancel one or more queued or running jobs |
-| `dgxq cancel --mine --queued [--match LABEL]` | cancel your queued backlog (optional label/command substring match); does not touch running jobs |
+| `dgxq cancel <id> [id ...] [--reason TEXT] [--actor TAG] [--force]` | cancel one or more queued or running jobs (`--reason` and `--actor` are recorded on the job/audit; `--force` is needed to cancel a running job of another actor) |
+| `dgxq cancel --mine --queued [--match LABEL] [--owner OWNER] [--actor TAG] [--reason TEXT]` | cancel your queued backlog (filtered by owner and optional actor even with the admin token; admin can pass `--all --queued` for all owners) |
 | `dgxq forget <id> [id ...] [--dry-run] [--purge-row] [--force] [--i-pulled] [--json]` | delete bulky `jobs/<id>/` and `logs/<id>.log` for **finished** jobs you own; keeps the slim DB row. Pinned benches need `--force --i-pulled` after `artifacts --pull`. `--purge-row` also deletes history |
 | `dgxq forget --mine [--older-than 6h\|2d] [--match LABEL] [--dry-run] [--purge-row] [--json]` | batch-forget your own finished jobs; **skips pinned** expensive/bench dirs unless `--force --i-pulled` |
 | `dgxq stacks check PROJECT --file COMPOSE [--env-file ENV]` | host-contract preflight (bind mounts, MMPROJ/BLOB/PATH env, images, cold-start RAM) before a long wait |
@@ -129,7 +129,7 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq pull MODEL [--keep] [--estimated-mb N] [--url URL] [--no-wait]` | download a model as a queued no-GPU job. **Ephemeral by default** (removed after unless `--keep` or pinned). Never `ollama pull` on the Spark yourself |
 | `dgxq usage [--since 7d] [--by project\|owner\|label\|kind\|model] [--rate PRICE] [--json] [--csv]` | GPU-hours, energy and energy above idle by project, owner and so on. It states how much of the GPU time had power measured (only `--timed` and `--bench` jobs do), so say that coverage when you quote an energy figure |
 | `dgxq progress PERCENT [-m TEXT]`, `dgxq progress --done N --total M` | inside a job: report how far along it is. Prefer writing `$DGXQ_PROGRESS` (or this command). Submit warns when `--expect-count` is set but the command does not look like a progress writer. The worker also scrapes nested JSON `{"progress":{...}}` from stdout and best-effort `result.json` / arm dirs when the file is unused. Progress, log output, and GPU util≥5% all count as activity for stall detection |
-| `dgxq reserve --for 2h [--in 30m] --reason TEXT`, `dgxq reserve`, `dgxq reserve --release ID` | book the GPU for a window: other owners' gpu and bench jobs wait, yours run, light jobs are unaffected, and a running job is never stopped. A job whose history says it cannot finish before a window opens waits for it. `dgxq free` then exits 24. Owners get at most 12 h and 3 windows. Release it when you are done |
+| `dgxq reserve --for 2h [--in 30m] [--actor TAG] --reason TEXT`, `dgxq reserve`, `dgxq reserve --release ID` | book the GPU for a window: other owners' gpu and bench jobs wait, yours run, light jobs are unaffected, and a running job is never stopped. Pass `--actor` (or set `DGXQ_ACTOR`) to scope the reservation to one agent/session under a shared owner. A job whose history says it cannot finish before a window opens waits for it. `dgxq free` then exits 24. Owners get at most 12 h and 3 windows. Release it when you are done |
 | `dgxq stacks [list] [--json]` | compose stacks dgxq brought up for jobs, whether it started them, and which jobs still need them |
 | `dgxq stacks down PROJECT [--force] [--file COMPOSE]` | tear down a compose project and clear dgxq stack state. Refuses while a running job holds it unless `--force` |
 | `dgxq stacks build PROJECT --file COMPOSE [--timeout S]` | build/pull compose images **off the GPU lane** (operators / light work). Use this when acquire says images are missing — never let a cold build hold gpu/bench |
@@ -143,8 +143,11 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq retry --mine --failed [--match TEXT] [--since 12h] [--override-breaker] [--dry-run] [--json]` | after fixing the root cause: retry the **latest failed job per label** in the window (drops hard `--after` chains). Cap `bulk-retry`. Do **not** bulk-retry while the same triage streak is still broken unless `--override-breaker` |
 | `dgxq hold --for DURATION --reason TEXT` / `dgxq hold --release` | person takes the box (admin). Do not use unless the user asked |
 | `dgxq pause` / `dgxq resume` / `dgxq drain --wait` / `dgxq stop-all` / `dgxq ack-boot` | operator queue controls. Do not use unless the user asked |
+| `dgxq block add PATTERN --reason TEXT [--field label\|project\|argv\|any] [--ttl 2h] [--cancel]` / `dgxq block list` / `dgxq block rm REF` | admin-only daemon-side submit denylist (substring or glob). Refuses matching submits with HTTP 403 and the operator reason. Do not use `add`/`rm` unless asked |
 | `dgxq owner add\|list\|revoke` | admin owner tokens. Do not use unless operating the daemon |
 | `dgxq serve` | systemd entry point for the daemon. Never run this as an agent workflow step |
+| `dgxq power status\|on\|off\|cycle [--yes]` | optional Mac Tapo/Kasa plug for the DGX (`pip install 'dgxq[mac]'`). Core dgxq works without a plug |
+| `dgxq watchdog health\|status\|run\|chart\|install\|uninstall\|enable-cycles\|disable-cycles\|maintenance\|unblock-label` | Mac recovery monitor; hard cycles only after `enable-cycles`. Read `~/.config/dgxq/watchdog_status.json` on exit 69. Never auto `ack-boot` |
 | `dgxq --version` | print the client version |
 
 ### Flags for `run` and `submit`
@@ -154,8 +157,14 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `-l, --label NAME` | short name. Always set one |
 | `--cwd DIR` | working directory on the Spark |
 | `-e, --env KEY=VALUE` | job environment variable, repeatable |
-| `--shell` | run the command through `bash -lc` |
+| `--shell` | run the command through `bash -lc` (note: `rg` is not installed on Spark; use `grep -rn`) |
 | `--project NAME`, `--owner NAME` | default to the git repo or directory name, and `user@host` |
+| `--actor TAG` | optional caller/session tag (default `DGXQ_ACTOR`) recorded on jobs, cancels, and `audit.jsonl`, and used for actor-scoped reservations |
+| `--mem-floor-mb MB` | override the admission free-RAM floor (`DGXQ_MEM_FLOOR_MB`; `light` jobs default to `DGXQ_LIGHT_MEM_FLOOR_MB`, 512 MB). Raise to require more free RAM before starting, or lower to start tighter |
+| `--run-mem-floor-mb MB` | override the mid-run watchdog free-RAM floor (`DGXQ_RUN_MEM_FLOOR_MB`). Rejected below `DGXQ_RUN_MEM_FLOOR_MIN_MB` (default 1024 MB) unless admin passes `--force` (down to 0) |
+| `--stack-mem-floor-mb MB` | override the stack cold-start free-RAM floor (`DGXQ_STACK_COLD_START_FLOOR_MB`, default 12288 MB) for this job |
+| `--max-mem-mb MB` | optional per-job systemd scope `MemoryMax` cap in MB (default host unlimited or `DGXQ_DEFAULT_JOB_MEMORY_MAX_MB`; rejected above `DGXQ_HARD_JOB_MEMORY_MAX_MB` unless admin passes `--force`) |
+| `--force` | admin only on submit: bypass `DGXQ_RUN_MEM_FLOOR_MIN_MB` / `DGXQ_HARD_JOB_MEMORY_MAX_MB` clamps when tuning memory flags |
 | `--priority N` | higher runs first (default 0) |
 | `--timeout S` | kill the job after S seconds (a per-lane default applies) |
 | `--stall-timeout S` | kill the job when its log/progress/GPU util is silent for S seconds. GPU/bench default 40m (`DGXQ_DEFAULT_STALL_TIMEOUT_S=0` disables) |
@@ -295,7 +304,7 @@ dgxq session end <id>                        # release it; then read dgxq report
 | Symptom | Likely cause and what to do |
 |---|---|
 | exit 78, "does not support --bench" (or similar) | the deployed daemon is older than the client and would ignore the flag. Nothing was queued. Tell the user the queue needs its rollout. Ask before substituting `--timed`, which is not an isolated benchmark, and if the user agrees label the result shared and not a valid benchmark |
-| exit 69 | daemon unreachable. Check tailnet, then `ssh dgx-spark systemctl --user status dgxq`. Tell the user. Do not run directly |
+| exit 69 | daemon unreachable. Check Tailscale, then `~/.config/dgxq/watchdog_status.json` (if `recovering`/`cycling`, wait). Else `ssh dgx-spark systemctl --user status dgxq`. Tell the user. Do not run GPU work directly. After recovery, do not `retry --mine --failed` wholesale while `retry_blocked` is set; see `dgxq watchdog status` |
 | exit 77 | token missing or not allowed. See Credentials. Do not print it |
 | exit 75 | rate limited or over quota. Wait and retry, or cancel your own queued jobs |
 | `job_lost` / daemon Watchdog timeout | 0.19+: job threads refresh `last_tick` during `wait_for`, `WatchdogSec=300`, and jobs prefer a transient user systemd scope so RSS is not the dgxq.service cgroup. If it still happens, check `journalctl --user -u dgxq` for OOM/watchdog and tell the user |

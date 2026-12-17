@@ -453,7 +453,9 @@ def reap(store, job, snap, now=None, group=True) -> dict:
                    + (" and its process group" if procs["group"] else ""))
         else:
             msg = f"job {job['id']} left processes running; stopped leftover process group"
-        store.add_event("warn", "processes_stopped", msg,
+        sev = "info" if (job.get("state") == "cancelled" or job.get("cancel_requested")
+                         or store.is_cancel_requested(job["id"])) else "warn"
+        store.add_event(sev, "processes_stopped", msg,
                         {"job": job["id"], "pids": procs["pids"]})
     others = [j for j in store.running() if j["id"] != job["id"]]
     owned = [j["model"] for j in others if j["model"]]

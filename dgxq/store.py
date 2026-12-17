@@ -21,16 +21,19 @@ TERMINAL = ("done", "failed", "cancelled", "lost")
 _REASON_TAIL_STRONG = re.compile(
     r"(Error|Exception|Traceback|ImportError|ModuleNotFound|No module named|error:|FATAL|"
     r"KeyboardInterrupt|FileNotFoundError|OSError|RuntimeError|SystemExit|AttributeError|"
+    r"ValueError|TypeError|download stopped:|MISSING_WEIGHTS|Smoke did not produce|"
     r"failed|Cannot|unable to|No such|not found|Permission denied|"
     r"terminated|SIGTERM|SIGKILL|exit code|Killed)",
     re.I,
 )
-# Multiprocessing / warning noise that used to win over the real exception (#1892 digest unknown).
+# Multiprocessing / warning / systemd-run noise that used to win over the real exception (#1892 digest unknown).
 _REASON_TAIL_NOISE = re.compile(
     r"resource_tracker|UserWarning|DeprecationWarning|PendingDeprecationWarning|"
     r"FutureWarning|RuntimeWarning|warnings\.warn|"
+    r"Running as unit:\s*dgxq-job-\d+\.scope|invocation ID:|"
+    r"fitz API is deprecated|Run the same command again to continue|"
     r"^\s*File \"[^\"]+\", line \d+|^\s*~+\^~*|^\s*During handling of another|"
-    r"^\s*The above exception was the direct cause",
+    r"^\s*The above exception was the direct cause|^\s*[\}\]\)]\s*$",
     re.I,
 )
 
@@ -58,7 +61,7 @@ def _reason_from_tail(reason_tail: str) -> str | None:
         if not _REASON_TAIL_NOISE.search(line):
             return line[:240]
     return lines[-1][:240]
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 JOB_COLUMNS = {
     "project": "TEXT", "owner": "TEXT", "label": "TEXT", "priority": "INTEGER NOT NULL DEFAULT 0",
@@ -126,6 +129,13 @@ JOB_COLUMNS = {
     # version 16: bake-off jobs reclaim models after finish; pull --keep retains ephemeral pulls
     "bakeoff": "INTEGER NOT NULL DEFAULT 0",
     "keep_model": "INTEGER NOT NULL DEFAULT 0",
+    # version 17: per-caller actor attribution, cancel audit, and per-job memory overrides
+    "actor": "TEXT",
+    "cancelled_by": "TEXT",
+    "operator_cancelled": "INTEGER NOT NULL DEFAULT 0",
+    "run_mem_floor_mb": "INTEGER",
+    "stack_mem_floor_mb": "INTEGER",
+    "max_mem_mb": "INTEGER",
 }
 
 EVENTS_SQL = """
@@ -144,6 +154,15 @@ CREATE TABLE IF NOT EXISTS holds (
     created_at REAL NOT NULL,
     until REAL NOT NULL,
     released INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS blocks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern TEXT NOT NULL,
+    field TEXT NOT NULL DEFAULT 'any',
+    reason TEXT NOT NULL,
+    created_by TEXT,
+    created_at REAL NOT NULL,
+    expires_at REAL
 );
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
@@ -356,6 +375,7 @@ class Store:
         job["crash_loop_guard"] = True if job.get("crash_loop_guard") is None else bool(job["crash_loop_guard"])
         job["bakeoff"] = bool(job.get("bakeoff"))
         job["keep_model"] = bool(job.get("keep_model"))
+        job["operator_cancelled"] = bool(job.get("operator_cancelled"))
         # strict: nothing else ran on the box while this job ran. shared: other lanes may have run alongside.
         job["isolation"] = "strict" if job["kind"] == "bench" else "shared"
         now = self.clock()
@@ -384,7 +404,7 @@ class Store:
         allowed = set(JOB_COLUMNS) - {"state", "queued_at", "started_at", "ended_at", "pid", "pid_start",
                                       "exit_code", "reason", "metrics", "cancel_requested", "snapshot",
                                       "reason_tail", "progress", "paused_s", "attempts", "job_dir",
-                                      "run_started_at", "exit_file"}
+                                      "run_started_at", "exit_file", "cancelled_by", "operator_cancelled"}
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"unknown job fields: {sorted(unknown)}")
@@ -627,41 +647,72 @@ class Store:
         except Exception:
             pass
 
-    def request_cancel(self, job_id, owner=None, force=False, reason: str | None = None):
-        """Return the resulting state. Raises PermissionError when another owner's job is cancelled without force.
+    def request_cancel(self, job_id, owner=None, force=False, reason: str | None = None,
+                       cancelled_by: str | None = None, operator_cancelled: bool = False,
+                       actor: str | None = None):
+        """Return the resulting state. Raises PermissionError when another owner's job is cancelled without force,
+        or when a different non-empty actor tries to cancel a running job without force.
 
-        When `reason` is given for a queued cancel, it becomes the job's reason text.
+        When `reason` is given, it becomes the job's reason text.
         """
         cancelled_now = False
+        op_flag = 1 if operator_cancelled else 0
         with self._lock:
-            row = self._db.execute("SELECT state, owner FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = self._db.execute("SELECT state, owner, actor FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 return None
             if owner is not None and not force and row["owner"] != owner:
                 raise PermissionError(f"job {job_id} belongs to {row['owner'] or 'admin'}; use --force to cancel it")
+            if row["state"] == "running" and actor and row["actor"] and row["actor"] != actor and not force:
+                raise PermissionError(
+                    f"job {job_id} is running under actor {row['actor']!r}; pass --force to cancel it")
             if row["state"] == "queued":
                 why = reason if reason else None
                 if why:
                     cur = self._db.execute(
-                        "UPDATE jobs SET state='cancelled', reason=?, ended_at=? WHERE id=? AND state='queued'",
-                        (why, self.clock(), job_id))
+                        "UPDATE jobs SET state='cancelled', reason=?, ended_at=?,"
+                        " cancelled_by=COALESCE(?, cancelled_by),"
+                        " operator_cancelled=CASE WHEN ? THEN 1 ELSE operator_cancelled END"
+                        " WHERE id=? AND state='queued'",
+                        (why, self.clock(), cancelled_by, op_flag, job_id))
                 else:
                     cur = self._db.execute(
                         "UPDATE jobs SET state='cancelled', reason=COALESCE(reason,'cancelled while queued'),"
-                        " ended_at=? WHERE id=? AND state='queued'", (self.clock(), job_id))
+                        " ended_at=?, cancelled_by=COALESCE(?, cancelled_by),"
+                        " operator_cancelled=CASE WHEN ? THEN 1 ELSE operator_cancelled END"
+                        " WHERE id=? AND state='queued'", (self.clock(), cancelled_by, op_flag, job_id))
                 if cur.rowcount == 1:
                     cancelled_now = True
                 else:
                     row = self._db.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
                     if row and row["state"] == "running":
-                        self._db.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
+                        if why:
+                            self._db.execute(
+                                "UPDATE jobs SET cancel_requested=1, reason=?,"
+                                " cancelled_by=COALESCE(?, cancelled_by),"
+                                " operator_cancelled=CASE WHEN ? THEN 1 ELSE operator_cancelled END WHERE id=?",
+                                (why, cancelled_by, op_flag, job_id))
+                        else:
+                            self._db.execute(
+                                "UPDATE jobs SET cancel_requested=1,"
+                                " cancelled_by=COALESCE(?, cancelled_by),"
+                                " operator_cancelled=CASE WHEN ? THEN 1 ELSE operator_cancelled END WHERE id=?",
+                                (cancelled_by, op_flag, job_id))
                         return "cancelling"
                     return row["state"] if row else None
             elif row["state"] == "running":
                 if reason:
-                    self._db.execute("UPDATE jobs SET cancel_requested=1, reason=? WHERE id=?", (reason, job_id))
+                    self._db.execute(
+                        "UPDATE jobs SET cancel_requested=1, reason=?,"
+                        " cancelled_by=COALESCE(?, cancelled_by),"
+                        " operator_cancelled=CASE WHEN ? THEN 1 ELSE operator_cancelled END WHERE id=?",
+                        (reason, cancelled_by, op_flag, job_id))
                 else:
-                    self._db.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
+                    self._db.execute(
+                        "UPDATE jobs SET cancel_requested=1,"
+                        " cancelled_by=COALESCE(?, cancelled_by),"
+                        " operator_cancelled=CASE WHEN ? THEN 1 ELSE operator_cancelled END WHERE id=?",
+                        (cancelled_by, op_flag, job_id))
                 return "cancelling"
             else:
                 return row["state"]
@@ -964,6 +1015,96 @@ class Store:
             else:
                 cur = self._db.execute("UPDATE holds SET released=1 WHERE released=0 AND owner IS ?", (owner,))
             return cur.rowcount
+
+    # -- submit blocklist (admin-managed denylist) ---------------------
+
+    BLOCK_FIELDS = ("label", "project", "argv", "any")
+
+    def add_block(self, pattern: str, reason: str, *, field: str = "any",
+                  created_by: str | None = None, expires_at: float | None = None) -> dict:
+        pat = (pattern or "").strip()
+        why = (reason or "").strip()
+        fld = (field or "any").strip().lower()
+        if not pat or "\0" in pat or len(pat) > 200:
+            raise ValueError("pattern must be a non-empty string up to 200 characters")
+        if not why or "\0" in why or len(why) > 400:
+            raise ValueError("reason must be a non-empty string up to 400 characters")
+        if fld not in self.BLOCK_FIELDS:
+            raise ValueError(f"field must be one of {', '.join(self.BLOCK_FIELDS)}")
+        now = self.clock()
+        if expires_at is not None and float(expires_at) <= now:
+            raise ValueError("expires_at must be in the future")
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO blocks(pattern,field,reason,created_by,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+                (pat, fld, why, created_by, now, float(expires_at) if expires_at is not None else None))
+            row = self._db.execute("SELECT * FROM blocks WHERE id=?", (int(cur.lastrowid),)).fetchone()
+            return dict(row)
+
+    def list_blocks(self, *, include_expired: bool = False) -> list[dict]:
+        now = self.clock()
+        with self._lock:
+            if include_expired:
+                rows = self._db.execute("SELECT * FROM blocks ORDER BY id").fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT * FROM blocks WHERE expires_at IS NULL OR expires_at > ? ORDER BY id",
+                    (now,)).fetchall()
+            return [dict(r) for r in rows]
+
+    def remove_block(self, ref) -> dict | None:
+        with self._lock:
+            row = None
+            if isinstance(ref, int) and not isinstance(ref, bool):
+                row = self._db.execute("SELECT * FROM blocks WHERE id=?", (ref,)).fetchone()
+            elif isinstance(ref, str):
+                s = ref.strip()
+                if s.isdigit():
+                    row = self._db.execute("SELECT * FROM blocks WHERE id=?", (int(s),)).fetchone()
+                if row is None and s:
+                    row = self._db.execute(
+                        "SELECT * FROM blocks WHERE lower(pattern)=lower(?) ORDER BY id DESC LIMIT 1",
+                        (s,)).fetchone()
+            if row is None:
+                return None
+            self._db.execute("DELETE FROM blocks WHERE id=?", (row["id"],))
+            return dict(row)
+
+    @staticmethod
+    def _block_matches(block: dict, spec: dict) -> bool:
+        import fnmatch
+        pat = (block.get("pattern") or "").lower()
+        if not pat:
+            return False
+        fld = (block.get("field") or "any").lower()
+        label = str(spec.get("label") or "").lower()
+        project = str(spec.get("project") or "").lower()
+        argv_raw = spec.get("argv") or []
+        argv_str = " ".join(str(a) for a in argv_raw).lower()
+        if fld == "label":
+            targets = (label,)
+        elif fld == "project":
+            targets = (project,)
+        elif fld == "argv":
+            targets = (argv_str,)
+        else:
+            targets = (label, project, argv_str)
+        is_glob = any(ch in pat for ch in ("*", "?", "["))
+        for t in targets:
+            if not t:
+                continue
+            if is_glob:
+                if fnmatch.fnmatchcase(t, pat):
+                    return True
+            elif pat in t:
+                return True
+        return False
+
+    def matching_block(self, spec: dict) -> dict | None:
+        for blk in self.list_blocks():
+            if self._block_matches(blk, spec):
+                return blk
+        return None
 
     # -- workflow sessions ---------------------------------------------
 

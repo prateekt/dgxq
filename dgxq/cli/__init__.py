@@ -8,6 +8,7 @@ import os
 from .. import __version__, presets
 from .admin import (
     cmd_ack_boot,
+    cmd_block,
     cmd_control,
     cmd_hold,
     cmd_owner,
@@ -86,6 +87,7 @@ from .session import (
     cmd_session_start,
 )
 from .login import cmd_login
+from .watchdog import cmd_power, cmd_watchdog
 from .submit import (
     cmd_retry,
     _follow_with_lease,
@@ -119,6 +121,17 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("-l", "--label", help="short name for the job")
         p.add_argument("--project", help="project name (default: git repo or directory name)")
         p.add_argument("--owner", help="who submitted it (default: user@host)")
+        p.add_argument("--actor", help="optional caller/session tag (default: $DGXQ_ACTOR) for attribution and actor-scoped reservations")
+        p.add_argument("--mem-floor-mb", type=int, dest="mem_floor_mb", metavar="MB",
+                       help="override admission free-RAM floor in MB (raise to require more free RAM, or lower to start tighter)")
+        p.add_argument("--run-mem-floor-mb", type=int, dest="run_mem_floor_mb", metavar="MB",
+                       help="override mid-run watchdog free-RAM floor in MB (clamped at DGXQ_RUN_MEM_FLOOR_MIN_MB unless admin --force)")
+        p.add_argument("--stack-mem-floor-mb", type=int, dest="stack_mem_floor_mb", metavar="MB",
+                       help="override stack cold-start free-RAM floor in MB (default DGXQ_STACK_COLD_START_FLOOR_MB)")
+        p.add_argument("--max-mem-mb", type=int, dest="max_mem_mb", metavar="MB",
+                       help="optional per-job systemd scope MemoryMax cap in MB (omit for host default/unlimited)")
+        p.add_argument("--force", action="store_true",
+                       help="admin only: allow lowering --run-mem-floor-mb below DGXQ_RUN_MEM_FLOOR_MIN_MB or exceeding DGXQ_HARD_JOB_MEMORY_MAX_MB")
         p.add_argument("--priority", type=int, default=0, help="higher runs first (default 0)")
         p.add_argument("--timeout", type=float, help="kill the job after this many seconds (default per lane)")
         p.add_argument("--stall-timeout", type=float, dest="stall_timeout",
@@ -294,9 +307,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("cancel", help="cancel queued or running job(s)")
     p.add_argument("id", nargs="*", type=int, help="job id(s) to cancel")
-    p.add_argument("--mine", action="store_true", help="with --queued: cancel my queued jobs")
-    p.add_argument("--queued", action="store_true", help="with --mine: cancel queued jobs (not running)")
-    p.add_argument("--match", help="with --mine --queued: only labels/commands containing this text")
+    p.add_argument("--mine", action="store_true", help="with --queued: cancel my queued jobs (filtered by owner and optional --actor)")
+    p.add_argument("--all", action="store_true", help="admin only, with --queued: cancel matching queued jobs across all owners/actors")
+    p.add_argument("--queued", action="store_true", help="with --mine or --all: cancel queued jobs (not running)")
+    p.add_argument("--match", help="with --mine/--all --queued: only labels/commands containing this text")
+    p.add_argument("--owner", help="with --mine --queued: override owner filter (default: user@host)")
+    p.add_argument("--actor", help="caller tag recorded in cancel reason/audit (default: $DGXQ_ACTOR)")
+    p.add_argument("--reason", help="why the job is being cancelled (recorded on the job and in audit/events)")
+    p.add_argument("--force", action="store_true", help="cancel another owner's job or a running job under another --actor")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_cancel)
 
@@ -534,6 +552,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--in", dest="start_in", metavar="DELAY", help="start later: 30m, 4h (default now)")
     p.add_argument("--reason", help="why, shown to everyone who asks for the box")
     p.add_argument("--owner", help="whose jobs may run in it (default you; only the admin can book for someone else)")
+    p.add_argument("--actor", help="optional caller tag (default: $DGXQ_ACTOR) to scope the reservation to one agent/session")
     p.add_argument("--release", type=int, metavar="ID", help="end a reservation early")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_reserve)
@@ -648,6 +667,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name", nargs="?")
     p.set_defaults(func=cmd_owner)
 
+    bp = sub.add_parser("block", help="daemon-side submit denylist (admin only for add/rm): add, list, rm")
+    bsub = bp.add_subparsers(dest="block_cmd", required=True)
+    p = bsub.add_parser("add", help="refuse new matching submits with HTTP 403 (optionally cancel active matches)")
+    p.add_argument("pattern", help="case-insensitive substring or glob (*, ?, [])")
+    p.add_argument("--field", choices=("label", "project", "argv", "any"), default="any",
+                   help="which job field to match (default: any)")
+    p.add_argument("--reason", required=True, help="shown to rejected submitters")
+    p.add_argument("--ttl", type=parse_duration, metavar="DURATION", help="auto-expire after e.g. 2h, 1d")
+    p.add_argument("--cancel", action="store_true", help="also cancel currently queued and running matching jobs")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_block)
+    p = bsub.add_parser("list", help="list active submit blocks")
+    p.add_argument("--all", action="store_true", help="include expired blocks")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_block)
+    p = bsub.add_parser("rm", help="remove a submit block by id or exact pattern")
+    p.add_argument("ref", help="block id or pattern")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_block)
+
     p = sub.add_parser("hold", help="a person has the box: agent starts wait, queued jobs are kept")
     p.add_argument("--for", dest="duration", type=parse_duration, metavar="DURATION",
                    help="how long, e.g. 45m, 3h, 2d (a bare number is minutes)")
@@ -669,6 +708,61 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bind", help="comma separated addresses (default 127.0.0.1)")
     p.add_argument("--port", help="port (default 7878)")
     p.set_defaults(func=cmd_serve)
+
+    # Mac-side optional power plug + recovery watchdog (works without a plug for monitor-only).
+    pp = sub.add_parser("power", help="control the optional Tapo/Kasa smart plug for the DGX (needs dgxq[mac])")
+    psub = pp.add_subparsers(dest="power_cmd", required=True)
+    for name, help_text in (
+        ("status", "show plug on/off, watts, voltage, RSSI"),
+        ("on", "turn the plug on"),
+        ("off", "turn the plug off"),
+        ("cycle", "OFF, wait, ON (requires --yes)"),
+    ):
+        p = psub.add_parser(name, help=help_text)
+        p.add_argument("--json", action="store_true")
+        if name == "cycle":
+            p.add_argument("--yes", action="store_true", help="confirm hard power cycle")
+        p.set_defaults(func=cmd_power)
+
+    wp = sub.add_parser("watchdog", help="Mac DGX recovery monitor (optional plug power-cycle)")
+    wsub = wp.add_subparsers(dest="watchdog_cmd", required=True)
+
+    p = wsub.add_parser("health", help="one-shot ping / dgxq / SSH / plug snapshot")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_watchdog)
+
+    p = wsub.add_parser("status", help="read ~/.config/dgxq/watchdog_status.json")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_watchdog)
+
+    p = wsub.add_parser("run", help="run the monitor loop (foreground)")
+    p.add_argument("--once", action="store_true", help="one tick then exit")
+    p.set_defaults(func=cmd_watchdog)
+
+    p = wsub.add_parser("chart", help="render watt/thermal SVG or HTML from metrics JSONL")
+    p.add_argument("--since", default="6h", help="window such as 6h, 30m, 3600s (default 6h)")
+    p.add_argument("--out", help="output path (default under ~/Library/Logs/dgxq/)")
+    p.add_argument("--format", choices=("html", "svg"), default="html")
+    p.set_defaults(func=cmd_watchdog)
+
+    p = wsub.add_parser("install", help="install LaunchAgent (caffeinate + KeepAlive)")
+    p.set_defaults(func=cmd_watchdog)
+    p = wsub.add_parser("uninstall", help="remove LaunchAgent")
+    p.set_defaults(func=cmd_watchdog)
+    p = wsub.add_parser("enable-cycles", help="allow hard power cycles after UEFI Auto Boot is confirmed")
+    p.set_defaults(func=cmd_watchdog)
+    p = wsub.add_parser("disable-cycles", help="monitor-only (default)")
+    p.set_defaults(func=cmd_watchdog)
+
+    p = wsub.add_parser("maintenance", help="enable or clear the maintenance kill-switch")
+    msub = p.add_subparsers(dest="maintenance_cmd", required=True)
+    msub.add_parser("on", help="create WATCHDOG_MAINTENANCE").set_defaults(func=cmd_watchdog)
+    msub.add_parser("off", help="remove WATCHDOG_MAINTENANCE").set_defaults(func=cmd_watchdog)
+
+    p = wsub.add_parser("unblock-label", help="clear a crash-suspect retry block for one label")
+    p.add_argument("label")
+    p.set_defaults(func=cmd_watchdog)
+
     return parser
 
 

@@ -493,7 +493,7 @@ class Track4PerfSqliteHttpCacheTest(unittest.TestCase):
     def test_store_v14_indexes_and_o1_deferred_job_ids(self):
         db = store_mod.Store(self.tmp / "q.db")
         self.addCleanup(db.close)
-        self.assertEqual(store_mod.SCHEMA_VERSION, 16)
+        self.assertEqual(store_mod.SCHEMA_VERSION, 17)
         idxs = {r[0] for r in db._db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
         self.assertIn("jobs_state_owner", idxs)
         self.assertIn("jobs_owner_queued", idxs)

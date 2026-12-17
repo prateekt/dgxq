@@ -35,6 +35,17 @@ class StackError(Exception):
     """The stack cannot be brought up. The message says why, and is shown to the person who asked."""
 
 
+class StackMismatchError(StackError):
+    """Caller asked for a compose file or --stack-env-file that differs from the already-running healthy stack."""
+
+
+def is_mismatch_error(exc_or_reason) -> bool:
+    if isinstance(exc_or_reason, StackMismatchError):
+        return True
+    text = str(exc_or_reason or "").lower()
+    return "different --stack-env-file" in text or "different compose file" in text
+
+
 def validate(stack: dict, has_checkout: bool) -> dict:
     file, project = stack.get("file"), stack.get("project")
     if not isinstance(file, str) or not file or "\0" in file or file.startswith("-"):
@@ -255,7 +266,8 @@ def force_down(home, store, project: str, *, force: bool = False, compose_file: 
         return result
 
 
-def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wanted=None) -> dict:
+def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wanted=None,
+            mem_floor_mb: float | None = None) -> dict:
     """Make sure the stack is up and healthy. Returns what was done. Raises StackError."""
     from . import ollama
     t0 = time.monotonic()
@@ -309,13 +321,16 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wante
                 holder_id = holder_id or next((h["id"] for h in holders), None)
                 held_by = f" (held by job {holder_id})" if holder_id is not None else ""
                 if state.get("compose_sha256") != digest:
-                    raise StackError(
-                        f"stack {project} is running from a different compose file{held_by}; "
-                        f"wait for holders to finish or recreate")
+                    active_file = state.get("file") or "unknown"
+                    raise StackMismatchError(
+                        f"stack {project} is running from a different compose file{held_by} "
+                        f"(active={active_file}, requested={file}); wait for holders to finish or recreate")
                 if (state.get("env_file") or None) != (env_file or None):
-                    raise StackError(
-                        f"stack {project} is running with a different --stack-env-file{held_by}; "
-                        f"wait for holders to finish or recreate")
+                    active_env = state.get("env_file") or "none"
+                    req_env = env_file or "none"
+                    raise StackMismatchError(
+                        f"stack {project} is running with a different --stack-env-file{held_by} "
+                        f"(active={active_env}, requested={req_env}); wait for holders to finish or recreate")
             started_now = False
             ours = bool(state and state.get("started_by_dgxq"))
             if (up or any_running) and not state:
@@ -328,7 +343,7 @@ def acquire(home, store, job_id: int, stack: dict, base: Path | None, stop_wante
                     "up_s": round(time.monotonic() - t0, 2)}
         # Nothing usable is up: bring it up (also the path after --stack-recreate).
         # Default --no-build: image builds must not occupy the exclusive GPU lane (overnight #1023/#1026).
-        mem_why = cold_start_mem_refusal(project, recreate=recreate, already_up=False)
+        mem_why = cold_start_mem_refusal(project, recreate=recreate, already_up=False, floor_mb=mem_floor_mb)
         if mem_why:
             raise StackError(mem_why)
         contract = host_contract_problems(project, str(file), env_file)
@@ -711,11 +726,12 @@ def host_contract_problems(project: str, compose_file: str, env_file: str | None
     return problems
 
 
-def cold_start_mem_refusal(project: str, *, recreate: bool = False, already_up: bool = False) -> str | None:
+def cold_start_mem_refusal(project: str, *, recreate: bool = False, already_up: bool = False,
+                           floor_mb: float | None = None) -> str | None:
     """Refuse cold stack bring-up / recreate when host RAM is below the privacy-stack floor."""
     if already_up and not recreate:
         return None
-    floor = common.env_float("DGXQ_STACK_COLD_START_FLOOR_MB", 12288.0)
+    floor = float(floor_mb) if floor_mb is not None else common.env_float("DGXQ_STACK_COLD_START_FLOOR_MB", 12288.0)
     if floor <= 0:
         return None
     avail = sysinfo.mem_available_mb()
@@ -775,15 +791,19 @@ def container_of(pid: int) -> str | None:
     return (match.group(1) or match.group(2)) if match else None
 
 
-def projects_of_pids(pids) -> dict[int, str]:
-    """Compose project of the container each pid runs in. Host processes, and containers docker cannot name, are left out."""
+def projects_of_pids(pids, *, refresh: bool = False) -> dict[int, str]:
+    """Compose project of the container each pid runs in. Host processes, and containers docker cannot name, are left out.
+
+    When `refresh=True`, bypass negative (empty-string) cache entries so freshly started containers
+    whose inspect raced at startup are re-queried.
+    """
     by_pid = {}
     for pid in pids:
         cid = container_of(pid)
         if cid:
             by_pid[pid] = cid
     with _project_lock:
-        missing = sorted({c for c in by_pid.values() if c not in _project_of})
+        missing = sorted({c for c in by_pid.values() if c not in _project_of or (refresh and not _project_of.get(c))})
     if missing:
         rows = docker.inspect(missing)
         found = {}
@@ -802,12 +822,12 @@ def projects_of_pids(pids) -> dict[int, str]:
         return {pid: _project_of[cid] for pid, cid in by_pid.items() if _project_of.get(cid)}
 
 
-def pids_in_projects(pids, projects) -> set[int]:
+def pids_in_projects(pids, projects, *, refresh: bool = False) -> set[int]:
     """The pids that run inside one of the compose `projects`."""
     projects = set(projects)
     if not projects:
         return set()
-    return {pid for pid, project in projects_of_pids(pids).items() if project in projects}
+    return {pid for pid, project in projects_of_pids(pids, refresh=refresh).items() if project in projects}
 
 
 def owned_gpu_pids(store, pids) -> set[int]:

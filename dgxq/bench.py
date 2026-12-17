@@ -48,6 +48,9 @@ BENCH_COOL_TIMEOUT_S = 180.0
 # Consecutive [No data] compute-app samples before foreign_gpu_process (#1509). Covers both
 # vanished PIDs and live PIDs whose name has not resolved yet.
 NODATA_FOREIGN_SAMPLES = 3
+# Consecutive samples of an unexpected named GPU PID before aborting (skips 1-sample container
+# startup/inspect races such as #1991 `python` during --stack-recreate).
+FOREIGN_GPU_CONSECUTIVE_SAMPLES = 2
 # Host-visible GPU workers from a job-owned vLLM container (cgroup miss during load).
 _VLLM_OWNED_NAME = re.compile(r"(?i)^(?:VLLM::)?EngineCore$|^vllm$")
 
@@ -364,6 +367,7 @@ class Recorder(threading.Thread):
         self._flagged = set()
         self._sw_thermal_streak: dict[str, int] = {}
         self._nodata_streak: dict[int, int] = {}
+        self._foreign_streak: dict[int, int] = {}
         self.abort_reason: str | None = None  # set when hard contamination should stop the job
         self._run_phase_started: float | None = None  # monotonic; swap grace during model load
         self._own_container_ids: set[str] = set()
@@ -386,8 +390,10 @@ class Recorder(threading.Thread):
             job_pgid = self.job_pgid
             job_run_id = self.job_run_id
             prev_nodata = dict(self._nodata_streak)
+            prev_foreign = dict(self._foreign_streak)
         foreign = []
         next_nodata: dict[int, int] = {}
+        next_foreign: dict[int, int] = {}
         own_cids: set[str] = set()
         if apps is None:
             self.unreadable += 1
@@ -407,6 +413,12 @@ class Recorder(threading.Thread):
                 with self._lock:
                     own_cids = set(self._own_container_ids)
             in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], own_projects)
+            req_foreign = max(1, int(_env_float("DGXQ_FOREIGN_GPU_SAMPLES", FOREIGN_GPU_CONSECUTIVE_SAMPLES)))
+            recheck_pids = [pid for pid, name, _ in apps
+                            if name != "[No data]" and pid in prev_foreign and pid not in in_stack]
+            if recheck_pids and own_projects:
+                # Bypass negative container-project cache on second sample for freshly started stack containers.
+                in_stack = in_stack | stacks.pids_in_projects(recheck_pids, own_projects, refresh=True)
             for pid, name, mem in apps:
                 if (is_ollama(name, pid)
                         or pid in in_stack
@@ -417,6 +429,11 @@ class Recorder(threading.Thread):
                     streak = prev_nodata.get(pid, 0) + 1
                     next_nodata[pid] = streak
                     if streak < NODATA_FOREIGN_SAMPLES:
+                        continue
+                else:
+                    fstreak = prev_foreign.get(pid, 0) + 1
+                    next_foreign[pid] = fstreak
+                    if fstreak < req_foreign:
                         continue
                 foreign.append({"pid": pid, "name": name, "mem_mb": mem})
         sample = {
@@ -434,6 +451,7 @@ class Recorder(threading.Thread):
             sample["throttle_mask"] = tel["throttle_mask"]
         with self._lock:
             self._nodata_streak = next_nodata
+            self._foreign_streak = next_foreign
             if self._file.closed:
                 return sample
             sample["phase"] = self.phase

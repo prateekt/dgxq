@@ -128,10 +128,13 @@ def in_container(pid: int) -> bool:
 def run_mem_floor_mb(job: dict | None = None) -> float:
     """Configured run-time RAM floor in MB (0 = off).
 
-    With a compose stack, subtract DGXQ_STACK_MEM_SLACK_MB (default 1024) so a host floor of 4096
-    becomes ~3072 under privacy stacks — brief rerank dips stop killing after grace (#743/#754).
-    Floor never drops below 2048 when a stack slack is applied.
+    An explicit per-job `run_mem_floor_mb` (validated/clamped by server.py on submit) overrides
+    the host default directly. Otherwise, with a compose stack, subtract DGXQ_STACK_MEM_SLACK_MB
+    (default 1024) so a host floor of 4096 becomes ~3072 under privacy stacks — brief rerank dips
+    stop killing after grace (#743/#754). Floor never drops below 2048 when a stack slack is applied.
     """
+    if job and job.get("run_mem_floor_mb") is not None:
+        return max(0.0, float(job["run_mem_floor_mb"]))
     configured = max(0.0, env_float("DGXQ_RUN_MEM_FLOOR_MB", 0))
     if configured <= 0:
         return 0.0

@@ -16,7 +16,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import CAPABILITIES, __version__, build_sha
 from .store import TERMINAL, Store
@@ -70,9 +70,10 @@ RETRYABLE_FIELDS = frozenset({
     "stall_timeout", "lease_s", "max_wait", "keep_warm", "checkout", "requirements", "stack",
     "bench_fail_fast", "collect", "notify", "resumable", "max_attempts", "project", "label",
     "model", "ollama_url", "bakeoff", "keep_model",
+    "mem_floor_mb", "run_mem_floor_mb", "stack_mem_floor_mb", "max_mem_mb",
 })
 NON_RETRYABLE_FIELDS = frozenset({
-    "env", "owner", "idem_key", "check_only", "after_ids", "after_any_ids", "session",
+    "env", "owner", "actor", "idem_key", "check_only", "after_ids", "after_any_ids", "session",
     "retry_of", "_files", "submit_spec", "override_breaker", "strict_after",
 })
 
@@ -519,11 +520,38 @@ def validate_submission(body: dict, admin: bool = True) -> dict:
     if retry_of is not None and (isinstance(retry_of, bool) or not isinstance(retry_of, int) or retry_of < 1):
         raise ValueError("retry_of must be the id of an earlier job")
     clean["retry_of"] = retry_of
-    for key in ("project", "owner", "label", "model", "ollama_url"):
+    for key in ("project", "owner", "label", "model", "ollama_url", "actor"):
         value = body.get(key)
         if value is not None and (not isinstance(value, str) or "\0" in value):
             raise ValueError(f"{key} must be a string without NUL bytes")
+        if key == "actor" and value is not None:
+            value = value.strip()[:120] or None
         clean[key] = value
+    force_mem = bool(body.get("force_mem") or body.get("force"))
+    for key in ("mem_floor_mb", "run_mem_floor_mb", "stack_mem_floor_mb", "max_mem_mb"):
+        val = body.get(key)
+        if val is None:
+            clean[key] = None
+            continue
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{key} must be a whole number of MB (0 or more)")
+        if key == "max_mem_mb" and val == 0:
+            raise ValueError("max_mem_mb must be a positive number of MB (omit for unlimited)")
+        if val > 16 * 1024 * 1024:
+            raise ValueError(f"{key} is unreasonably large")
+        clean[key] = val
+    if clean["run_mem_floor_mb"] is not None:
+        min_floor = int(float(_env("DGXQ_RUN_MEM_FLOOR_MIN_MB", 1024) or 0))
+        if clean["run_mem_floor_mb"] < min_floor and not (admin and force_mem):
+            raise ValueError(
+                f"run_mem_floor_mb ({clean['run_mem_floor_mb']}) is below DGXQ_RUN_MEM_FLOOR_MIN_MB "
+                f"({min_floor} MB); admin must pass --force to lower it further")
+    if clean["max_mem_mb"] is not None:
+        hard_max = int(float(_env("DGXQ_HARD_JOB_MEMORY_MAX_MB", 0) or 0))
+        if hard_max > 0 and clean["max_mem_mb"] > hard_max and not (admin and force_mem):
+            raise ValueError(
+                f"max_mem_mb ({clean['max_mem_mb']}) exceeds DGXQ_HARD_JOB_MEMORY_MAX_MB "
+                f"({hard_max} MB); admin must pass --force to exceed it")
     if clean["ollama_url"] is not None:
         normalized = clean["ollama_url"].rstrip("/")
         if normalized not in ollama.endpoints():
@@ -600,6 +628,9 @@ class Handler(BaseHTTPRequestHandler):
             # Unauthenticated 401s and rate-limited 429s are audited without fsync so floods cannot DoS disk I/O.
             who, _admin = self.who()
             line = {"ts": time.time(), "who": who, "method": self._method, "path": self.path, "status": code}
+            req_actor = getattr(self, "_actor", None) or self.actor()
+            if req_actor:
+                line["actor"] = req_actor
             if 400 <= code < 500 and code != 401:  # a refusal says why; a 401 says nothing about the caller's input
                 reason = _audit_reason(payload)
                 if reason:
@@ -634,6 +665,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def who(self) -> tuple[str, bool]:
         return self._who or ("unauthenticated", False)
+
+    def actor(self, body: dict | None = None) -> str | None:
+        raw = None
+        if isinstance(body, dict) and body.get("actor") is not None:
+            raw = body.get("actor")
+        if raw is None:
+            raw = self.headers.get("X-DGXQ-Actor")
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.replace("\0", "").strip()[:120]
+        if cleaned:
+            self._actor = cleaned
+        return cleaned or None
 
     def _disk_summary(self, store) -> dict:
         report = disk.usage_report(self.ctx.home or home_dir(), store)
@@ -686,6 +730,19 @@ class Handler(BaseHTTPRequestHandler):
         quota = int(_env("DGXQ_MAX_QUEUED_PER_OWNER", 50))
         rate = int(_env("DGXQ_MAX_SUBMITS_PER_MIN", 60))
         files = body.pop("_files", None)
+        # Operator denylist: always refuse before staging/enqueue (except dry-run).
+        if not body.get("dry_run"):
+            blk = store.matching_block(body)
+            if blk is not None:
+                store.add_event(
+                    "warn", "submit_blocked",
+                    f"blocked submit of '{body.get('label')}' for {owner} (block #{blk['id']}: {blk['reason'][:120]})",
+                    {"owner": owner, "actor": body.get("actor"), "label": body.get("label"),
+                     "project": body.get("project"), "block_id": blk["id"]})
+                return self.send_json(403, {
+                    "error": f"blocked by operator: {blk['reason']} (block #{blk['id']})",
+                    "block": blk,
+                })
         # Persist strict_after in submit_spec before popping (not a DB column).
         body["submit_spec"] = _build_submit_spec(body)
         body.pop("strict_after", None)  # gate already applied in validate_submission; not a DB column
@@ -780,9 +837,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self.route("POST")
 
+    def do_DELETE(self) -> None:
+        self.route("DELETE")
+
     def route(self, method: str) -> None:
         self._method = method
         self._who = None
+        self._actor = None
         self._body_read = False
         url = urlparse(self.path)
         path = url.path.rstrip("/") or "/"
@@ -834,6 +895,7 @@ class Handler(BaseHTTPRequestHandler):
                     "stack_broken": _breaker.list_stack_broken(store),
                     "hold": store.hold(),
                     "reservations": reservations.listing(store),
+                    "blocks": store.list_blocks(),
                     "queued": [_redact_job(j) for j in self._queued_with_eta(running)],
                     "recent": [_redact_job(j) for j in store.recent(5)],
                     "thermal": self.ctx.worker.thermal.snapshot(),
@@ -848,7 +910,23 @@ class Handler(BaseHTTPRequestHandler):
                 name, admin = self.who()
                 if not admin:
                     body["owner"] = name  # an owner token cannot submit as someone else
+                req_actor = self.actor(body)
+                if req_actor and not body.get("actor"):
+                    body["actor"] = req_actor
                 clean = validate_submission(body, admin=admin)
+                if not body.get("dry_run"):
+                    blk = store.matching_block(clean)
+                    if blk is not None:
+                        store.add_event(
+                            "warn", "submit_blocked",
+                            f"blocked submit of '{clean.get('label')}' for {clean.get('owner')} "
+                            f"(block #{blk['id']}: {blk['reason'][:120]})",
+                            {"owner": clean.get("owner"), "actor": clean.get("actor"),
+                             "label": clean.get("label"), "project": clean.get("project"), "block_id": blk["id"]})
+                        return self.send_json(403, {
+                            "error": f"blocked by operator: {blk['reason']} (block #{blk['id']})",
+                            "block": blk,
+                        })
                 refusal = preflight.bench_gate(clean)  # always, not only with --check: a bench must name its code
                 if refusal:
                     return self.send_json(422, {"error": "bench refused: " + refusal, "problems": [refusal]})
@@ -939,10 +1017,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"cleared": cleared})
             if method == "GET" and path == "/v1/doctor":
                 from . import doctor
+                who_name, who_admin = self.who()
+                req_owner = (query.get("owner", [None])[0] or None) if who_admin else who_name
+                cache_key = f"doctor:{req_owner or ''}" if req_owner else "doctor"
                 return self.send_json(200, self.ctx.probes.get_or_compute(
-                    "doctor",
+                    cache_key,
                     lambda: doctor.report(store, self.ctx.home or home_dir(),
-                                          worker=self.ctx.worker, janitor=self.ctx.janitor),
+                                          worker=self.ctx.worker, janitor=self.ctx.janitor,
+                                          owner=req_owner),
                 ))
             if method == "GET" and path == "/v1/events":
                 limit = _clamp_limit(query.get("limit", ["50"])[0], 50)
@@ -955,6 +1037,63 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [e for e in store.events(since=since, limit=min(limit * 20 + 200, 10000))
                         if e["kind"] not in notify.ROUTINE_KINDS]
                 return self.send_json(200, {"events": rows[:limit]})
+            if path == "/v1/blocks":
+                name, admin = self.who()
+                if method == "GET":
+                    inc = query.get("all", ["0"])[0] in ("1", "true")
+                    return self.send_json(200, {"blocks": store.list_blocks(include_expired=inc)})
+                if method == "POST":
+                    if not admin:
+                        return self.send_json(403, {"error": "blocklist changes need the admin token"})
+                    body = self.read_json() or {}
+                    req_actor = self.actor(body)
+                    ttl_s = body.get("ttl_s")
+                    expires_at = None
+                    if ttl_s is not None:
+                        if not _is_finite_number(ttl_s) or float(ttl_s) <= 0:
+                            raise ValueError("ttl_s must be a positive number of seconds")
+                        expires_at = store.clock() + float(ttl_s)
+                    blk = store.add_block(
+                        body.get("pattern") or "",
+                        body.get("reason") or "",
+                        field=body.get("field") or "any",
+                        created_by=req_actor or name,
+                        expires_at=expires_at,
+                    )
+                    cancelled = []
+                    if body.get("cancel"):
+                        why = f"blocked by operator: {blk['reason']} (block #{blk['id']})"
+                        for j in (*store.queued(), *store.running()):
+                            if store._block_matches(blk, j):
+                                st = store.request_cancel(
+                                    j["id"], force=True, reason=why,
+                                    cancelled_by=req_actor or name, operator_cancelled=True)
+                                cancelled.append({"id": j["id"], "state": st})
+                                self.ctx.worker.wake_session(j["id"])
+                        if cancelled:
+                            self.ctx.worker.wake.set()
+                    store.add_event(
+                        "warn", "block_added",
+                        f"block #{blk['id']} added by {req_actor or name}: {blk['field']}~{blk['pattern']!r} "
+                        f"({blk['reason'][:120]})",
+                        {"block_id": blk["id"], "pattern": blk["pattern"], "field": blk["field"],
+                         "cancelled_n": len(cancelled), "by": req_actor or name})
+                    return self.send_json(201, {"block": blk, "cancelled": cancelled})
+            bm = re.fullmatch(r"/v1/blocks/(.+)", path)
+            if bm and method == "DELETE":
+                name, admin = self.who()
+                if not admin:
+                    return self.send_json(403, {"error": "blocklist changes need the admin token"})
+                ref = unquote(bm.group(1))
+                removed = store.remove_block(ref)
+                if removed is None:
+                    return self.send_json(404, {"error": f"no block matching {ref!r}"})
+                req_actor = self.actor()
+                store.add_event(
+                    "info", "block_removed",
+                    f"block #{removed['id']} ({removed['pattern']!r}) removed by {req_actor or name}",
+                    {"block_id": removed["id"], "pattern": removed["pattern"], "by": req_actor or name})
+                return self.send_json(200, {"removed": removed})
             if method == "GET" and path == "/v1/reservations":
                 return self.send_json(200, {"reservations": reservations.listing(store)})
             if method == "POST" and path == "/v1/reserve":
@@ -975,8 +1114,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.ctx.worker.wake.set()
                     return self.send_json(200, {"id": res_id, "released": released})
                 owner = body.get("owner") if admin and body.get("owner") else name
+                req_actor = self.actor(body)
                 booking = reservations.create(store, owner, body.get("seconds") or 0, body.get("reason"),
-                                              start_in=body.get("start_in") or 0, by=name, admin=admin)
+                                              start_in=body.get("start_in") or 0, by=name, admin=admin,
+                                              actor=req_actor)
                 self.ctx.worker.wake.set()
                 return self.send_json(201, booking)
             if method == "GET" and path == "/v1/usage":
@@ -1164,21 +1305,45 @@ class Handler(BaseHTTPRequestHandler):
                                 {"project": project, "up_s": info.get("up_s")})
                 return self.send_json(200, {"project": project, "action": "recreated", **info})
             if method == "POST" and path == "/v1/jobs/cancel":
-                # Bulk cancel: {ids: [...]} or {mine_queued: true, match: "label"}
+                # Bulk cancel: {ids: [...]} or {mine_queued: true, match: "label", owner, actor, all}
                 name, admin = self.who()
                 body = self.read_json() or {}
+                req_actor = self.actor(body)
+                reason_raw = body.get("reason")
+                if reason_raw is not None and not isinstance(reason_raw, str):
+                    raise ValueError("reason must be a string")
+                reason_txt = (reason_raw or "").strip()[:300] or None
+                full_reason = (
+                    f"cancelled by {req_actor}: {reason_txt}" if req_actor and reason_txt
+                    else reason_txt or (f"cancelled by {req_actor}" if req_actor else None)
+                )
+                cancelled_by = req_actor or name
+                force_cancel = bool(body.get("force"))
                 ids = body.get("ids")
                 results = []
                 if body.get("mine_queued"):
                     match = (body.get("match") or "").lower()
+                    cancel_all = bool(body.get("all"))
+                    if cancel_all and not admin:
+                        return self.send_json(403, {"error": "cancelling all owners' queued jobs needs the admin token"})
+                    filter_owner = None
+                    if not admin:
+                        filter_owner = name
+                    elif not cancel_all and body.get("owner"):
+                        filter_owner = str(body.get("owner"))
+                    filter_actor = None if (admin and cancel_all) else req_actor
                     for job in store.queued():
-                        if not admin and job.get("owner") != name:
+                        if filter_owner is not None and job.get("owner") != filter_owner:
+                            continue
+                        if filter_actor is not None and job.get("actor") != filter_actor:
                             continue
                         if match and match not in (job.get("label") or "").lower() \
                                 and match not in " ".join(job.get("argv") or []).lower():
                             continue
                         try:
-                            state = store.request_cancel(job["id"], owner=None if admin else name)
+                            state = store.request_cancel(
+                                job["id"], owner=None if admin else name, force=force_cancel,
+                                reason=full_reason, cancelled_by=cancelled_by, actor=req_actor)
                         except PermissionError as exc:
                             results.append({"id": job["id"], "error": str(exc)})
                             continue
@@ -1193,11 +1358,21 @@ class Handler(BaseHTTPRequestHandler):
                     if job is None:
                         results.append({"id": job_id, "error": f"no job {job_id}"})
                         continue
+                    cross_actor = (job.get("state") == "running" and req_actor and job.get("actor")
+                                   and job.get("actor") != req_actor)
                     try:
-                        state = store.request_cancel(job_id, owner=None if admin else name)
+                        state = store.request_cancel(
+                            job_id, owner=None if admin else name, force=force_cancel,
+                            reason=full_reason, cancelled_by=cancelled_by, actor=req_actor)
                     except PermissionError as exc:
                         results.append({"id": job_id, "error": str(exc)})
                         continue
+                    if cross_actor and force_cancel:
+                        store.add_event(
+                            "warn", "cancel_override",
+                            f"{cancelled_by} force-cancelled running job #{job_id} (actor {job.get('actor')!r})"
+                            + (f": {reason_txt[:120]}" if reason_txt else ""),
+                            {"job": job_id, "by": cancelled_by, "job_actor": job.get("actor")})
                     results.append({"id": job_id, "state": state})
                     self.ctx.worker.wake_session(job_id)
                 self.ctx.worker.wake.set()
@@ -1205,8 +1380,9 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/v1/disk":
                 name, admin = self.who()
                 host = query.get("host", ["0"])[0] in ("1", "true", "yes")
+                req_owner = (query.get("owner", [None])[0] or None) if admin else name
                 return self.send_json(200, disk.usage_report(
-                    self.ctx.home or home_dir(), store, owner=None if admin else name, admin=admin,
+                    self.ctx.home or home_dir(), store, owner=req_owner, admin=admin,
                     host=host))
             if method == "POST" and path == "/v1/reclaim":
                 name, admin = self.who()
@@ -1341,6 +1517,12 @@ class Handler(BaseHTTPRequestHandler):
                         clean = validate_submission(raw, admin=admin)
                         clean.pop("_files", None)
                         clean["submit_spec"] = _build_submit_spec(clean)
+                        blk = store.matching_block(clean)
+                        if blk is not None:
+                            results.append({"id": old["id"], "label": old.get("label"),
+                                            "error": f"blocked by operator: {blk['reason']} (block #{blk['id']})",
+                                            "block": blk})
+                            continue
                         # Same refuse path as submit_job; enforce inflight even for retry_of.
                         refusal, _status = _breaker.refuse_submit(
                             store, clean, override=override_breaker, enforce_inflight=True)
@@ -1483,10 +1665,32 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_logs(job, int(query.get("offset", ["0"])[0]), tail=tail)
                 name, admin = self.who()
                 if match.group(2) == "/cancel" and method == "POST":
+                    cbody = self.read_json() or {}
+                    req_actor = self.actor(cbody)
+                    reason_raw = cbody.get("reason")
+                    if reason_raw is not None and not isinstance(reason_raw, str):
+                        raise ValueError("reason must be a string")
+                    reason_txt = (reason_raw or "").strip()[:300] or None
+                    full_reason = (
+                        f"cancelled by {req_actor}: {reason_txt}" if req_actor and reason_txt
+                        else reason_txt or (f"cancelled by {req_actor}" if req_actor else None)
+                    )
+                    cancelled_by = req_actor or name
+                    force_cancel = bool(cbody.get("force"))
+                    cross_actor = (job.get("state") == "running" and req_actor and job.get("actor")
+                                   and job.get("actor") != req_actor)
                     try:
-                        state = store.request_cancel(job_id, owner=None if admin else name)
+                        state = store.request_cancel(
+                            job_id, owner=None if admin else name, force=force_cancel,
+                            reason=full_reason, cancelled_by=cancelled_by, actor=req_actor)
                     except PermissionError as exc:
                         return self.send_json(403, {"error": str(exc)})
+                    if cross_actor and force_cancel:
+                        store.add_event(
+                            "warn", "cancel_override",
+                            f"{cancelled_by} force-cancelled running job #{job_id} (actor {job.get('actor')!r})"
+                            + (f": {reason_txt[:120]}" if reason_txt else ""),
+                            {"job": job_id, "by": cancelled_by, "job_actor": job.get("actor")})
                     self.ctx.worker.wake.set()
                     self.ctx.worker.wake_session(job_id)
                     return self.send_json(200, {"id": job_id, "state": state})

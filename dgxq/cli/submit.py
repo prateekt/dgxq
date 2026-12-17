@@ -20,6 +20,7 @@ from .client import (
     EX_USAGE,
     call_api as api,
     call_base_url as base_url,
+    default_actor,
     default_owner,
     default_project,
     FORWARD_ENV,
@@ -97,6 +98,11 @@ def _needs(args, kind: str) -> dict:
         needs["label-breaker"] = "--override-breaker"
     if getattr(args, "bakeoff", False):
         needs["bakeoff"] = "--bakeoff"
+    if any(getattr(args, k, None) is not None for k in (
+            "mem_floor_mb", "run_mem_floor_mb", "stack_mem_floor_mb", "max_mem_mb")):
+        needs["mem-flags"] = "--mem-floor-mb/--run-mem-floor-mb/--stack-mem-floor-mb/--max-mem-mb"
+    if getattr(args, "actor", None):
+        needs["actor"] = "--actor"
     # GPU/bench submits need the one-inflight gate; old daemons would silently thrash.
     if kind in ("gpu", "bench") and getattr(args, "label", None):
         needs["label-inflight"] = "-l/--label"
@@ -205,6 +211,9 @@ def cmd_submit(args, wait: bool = False) -> int:
         command = default_command
     if args.shell or len(command) == 1 and re.search(r"\s", command[0]):
         command = ["bash", "-lc", " ".join(command)]
+    if len(command) >= 2 and command[-1] == "--json" and not args.json:
+        print("dgxq: note: trailing '--json' appeared after '--' and was passed to the job command; "
+              "put --json before '--' to request JSON output from dgxq", file=sys.stderr)
     if args.bench and args.no_gpu:
         die("--bench and --no-gpu are different lanes; pick one")
     if args.checkout and args.checkout_local is not None:
@@ -337,6 +346,15 @@ def cmd_submit(args, wait: bool = False) -> int:
         "strict_after": bool(getattr(args, "strict_after", False)),
         "bakeoff": bool(getattr(args, "bakeoff", False)),
     }
+    act = getattr(args, "actor", None) or default_actor()
+    if act:
+        body["actor"] = act
+    for key in ("mem_floor_mb", "run_mem_floor_mb", "stack_mem_floor_mb", "max_mem_mb"):
+        val = getattr(args, key, None)
+        if val is not None:
+            body[key] = val
+    if getattr(args, "force", False):
+        body["force"] = True
     if files:
         body["files"] = [{"name": f["name"], "data": base64.b64encode(f["data"]).decode("ascii"),
                           "mode": f.get("mode", "")} for f in files]
@@ -623,13 +641,29 @@ def cmd_forget(args) -> int:
 
 def cmd_cancel(args) -> int:
     ids = list(args.id or [])
-    if getattr(args, "mine", False) or getattr(args, "queued", False):
-        if not args.mine or not args.queued:
-            die("--mine and --queued go together (cancel my queued backlog)", EX_USAGE)
+    reason = getattr(args, "reason", None)
+    force = bool(getattr(args, "force", False))
+    act = getattr(args, "actor", None) or default_actor()
+    cancel_all = bool(getattr(args, "all", False))
+    if getattr(args, "mine", False) or getattr(args, "queued", False) or cancel_all:
+        if not getattr(args, "queued", False) or (not getattr(args, "mine", False) and not cancel_all):
+            die("use --mine --queued (my queued backlog) or --all --queued (admin: all queued)", EX_USAGE)
         require_capabilities({"bulk-cancel": "dgxq cancel --mine --queued"})
-        body = {"mine_queued": True}
+        body: dict = {"mine_queued": True}
+        if cancel_all:
+            body["all"] = True
+        else:
+            body["owner"] = getattr(args, "owner", None) or default_owner()
+            if act:
+                body["actor"] = act
         if getattr(args, "match", None):
             body["match"] = args.match
+        if reason:
+            body["reason"] = reason
+        if force:
+            body["force"] = True
+        if act and "actor" not in body:
+            body["actor"] = act
         result = api("POST", "/v1/jobs/cancel", body)
         rows = result.get("cancelled") or []
         if args.json:
@@ -645,15 +679,23 @@ def cmd_cancel(args) -> int:
         return 0 if all(not r.get("error") for r in rows) else 1
     if not ids:
         die("give one or more job ids, or --mine --queued", EX_USAGE)
+    cbody: dict = {}
+    if reason:
+        cbody["reason"] = reason
+    if force:
+        cbody["force"] = True
+    if act:
+        cbody["actor"] = act
     if len(ids) == 1:
-        result = api("POST", f"/v1/jobs/{ids[0]}/cancel")
+        result = api("POST", f"/v1/jobs/{ids[0]}/cancel", cbody) if cbody else api("POST", f"/v1/jobs/{ids[0]}/cancel")
         if args.json:
             print(json.dumps(result))
         else:
             print(f"#{result['id']}: {result['state']}")
         return 0
     require_capabilities({"bulk-cancel": "dgxq cancel ID [ID ...]"})
-    result = api("POST", "/v1/jobs/cancel", {"ids": ids})
+    cbody["ids"] = ids
+    result = api("POST", "/v1/jobs/cancel", cbody)
     rows = result.get("cancelled") or []
     if args.json:
         print(json.dumps(result))

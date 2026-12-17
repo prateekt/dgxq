@@ -156,6 +156,9 @@ def _http_exchange(url_base: str, method: str, path: str, body: dict | None, tok
         "Content-Type": "application/json",
         "Connection": "keep-alive",
     }
+    act = default_actor()
+    if act:
+        headers["X-DGXQ-Actor"] = act
     key = (scheme, host, port)
     conns = _conn_pool()
 
@@ -368,6 +371,11 @@ def workspace_project(checkout: dict) -> str:
 
 def default_owner() -> str:
     return os.environ.get("DGXQ_OWNER") or f"{getpass.getuser()}@{socket.gethostname()}"
+
+
+def default_actor() -> str | None:
+    raw = (os.environ.get("DGXQ_ACTOR") or "").replace("\0", "").strip()[:120]
+    return raw or None
 
 
 def default_project(cwd: str) -> str:

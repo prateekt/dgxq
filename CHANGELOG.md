@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.23.0
+
+Mac-side optional power watchdog: monitor the Spark, classify freeze vs off via Tapo watts, hard power-cycle when enabled, crash-suspect retry handoff, and watt/thermal charts. Core queue stays usable with no plug.
+
+Added
+
+- **`dgxq power status|on|off|cycle`**: optional Tapo/Kasa plug control (`pip install 'dgxq[mac]'`). The `[mac]` extra pins a TPAP-capable python-kasa build (needed for Tapo P115). Lazy-import; missing plug or extra does not break the queue client.
+- **`dgxq watchdog`**: health, run, chart, install/uninstall LaunchAgent (caffeinate), enable/disable-cycles, maintenance, unblock-label. Default `power_cycle_enabled=false` until UEFI Auto Boot is confirmed.
+- **Crash-suspect handoff**: snapshots last GPU/bench job before host_down; writes `retry_blocked` / `retry_safe` / hints to `~/.config/dgxq/watchdog_status.json`. No automatic `retry --mine --failed` or `ack-boot`.
+- **Metrics + charts**: JSONL watts/thermals under `~/Library/Logs/dgxq/`; `dgxq watchdog chart` emits stdlib HTML/SVG.
+- **Daemon-side submit blocklist** (`dgxq block add|list|rm`, `GET/POST/DELETE /v1/blocks`): admin-managed denylist matching `label`, `project`, `argv`, or `any` (substring or glob, optional `--ttl` and `--cancel`). Rejects matching submits with HTTP 403 and operator reason (`operator_cancelled=1` on cancelled jobs). Capability: `blocks`.
+- **Per-caller actor attribution & optional actor-scoped reservations** (`--actor` / `DGXQ_ACTOR`, `X-DGXQ-Actor`): recorded on jobs, cancels (`cancelled_by`, `cancel --reason`), and `audit.jsonl`. `dgxq reserve --actor` isolates a reservation to `(owner, actor)`. Cancelling a running job owned by a different non-empty actor requires `--force` (audited as `cancel_override`). Capability: `actor`.
+- **Per-job memory overrides & `light` admission floor**: `DGXQ_LIGHT_MEM_FLOOR_MB` (default `512` when `DGXQ_MEM_FLOOR_MB > 0`) stops `light` helpers from being blocked by the 8 GB admission floor. Adds `--mem-floor-mb`, `--run-mem-floor-mb` (rejected below `DGXQ_RUN_MEM_FLOOR_MIN_MB`, default `1024`, unless admin `--force`), `--stack-mem-floor-mb`, and `--max-mem-mb` (systemd scope `MemoryMax`, rejected above `DGXQ_HARD_JOB_MEMORY_MAX_MB` unless admin `--force`). Capability: `mem-flags`.
+- **Resilient `--when-idle` deploys**: `deploy/push.sh` tracks wall-clock elapsed time, retries transient SSH/status errors with capped exponential backoff, stages upfront, drains new starts while waiting by default (`--drain-when-idle` / `--no-drain-when-idle`), and supports `--detach-remote` (running `deploy/activate.sh --when-idle` on the Spark).
+- Docs: [docs/mac-watchdog.md](docs/mac-watchdog.md).
+
+Fixed
+
+- **Mac watchdog safety**: require consecutive failure hysteresis (`soft_failure_min_ticks` + `soft_failure_threshold_s`) before soft recovery; try `systemctl --user restart dgxq` once (with grace) before escalating to `sudo -n reboot`; log clearly and stay `degraded` when `sudo -n` lacks permission; fix `can_hard_cycle` pruning cycles to 1h before checking `storm_window_s`; parse `running_all` in `_parse_running`; warn when a reachable ON plug reads `0.0 W` under thermal load.
+- **`dgxq cancel --mine --queued` on admin token**: CLI now sends `--owner` (default `user@host`) and optional `--actor` so admin-token cancels do not wipe other owners'/actors' queued backlog unless `--all --queued` is passed.
+- **`nvidia-smi` D-state storm guard**: `sysinfo._smi` adds a per-executable single-flight lock and timeout backoff (`DGXQ_SMI_BACKOFF_BASE_S` / `MAX_S`); `gpu_telemetry` no longer fans out 3–4 extra `nvidia-smi` calls when `rc is None`. `doctor` / `guardrails` advise when `earlyoom` omits `llama-server` or `EngineCore`.
+- **Duplicate concurrent `light` jobs**: `breaker.check_inflight` rejects concurrent `light` submits with the same `(owner, label)` when normalized `argv` matches or `timeout >= 600s` (prevents duplicate downloads corrupting the same file).
+- **Transient foreign-GPU race aborts**: `bench.Recorder` requires `FOREIGN_GPU_CONSECUTIVE_SAMPLES` (default `2`) for unexpected named GPU PIDs and bypasses negative container-project cache entries on re-check.
+- **Preflight, stack mismatch, reasons, observability**: validate `{staged}/<name>` against staged files at submit time; add `grep -rn` hint when `rg` is missing; ignore untracked `__pycache__`/`*.pyc` in `bench_gate` (and hint untracking dirty tracked `.pyc`); warn on trailing `--json` after `--`; classify `different --stack-env-file` / `different compose file` as `StackMismatchError` (showing active vs requested paths) without marking the stack broken or cascading; pass `--quiet` to `systemd-run`; filter systemd scope banner and `fitz` deprecation from `_reason_from_tail`; add Ollama HTTP `412` triage rule; demote `processes_stopped` to `info` for cancelled jobs; pass caller `owner` on `/v1/doctor` and `/v1/disk` so `largest_jobs[*].mine` is accurate with the admin token.
+
 ## 0.22.0
 
 Lessons from post-0.21 Spark runs: stop aborting owned VLLM kids mid-load, prefer real exceptions in failure reasons, soften GB10 swap-during-load, and surface progress/boot hygiene

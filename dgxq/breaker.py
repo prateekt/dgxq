@@ -344,25 +344,61 @@ def inflight(store, owner: str | None, label: str | None) -> dict | None:
     return None
 
 
+LIGHT_LONG_INFLIGHT_S = 600.0
+
+
+def _norm_argv(argv) -> tuple[str, ...] | None:
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return None
+    parts = tuple(str(a).strip() for a in argv if str(a).strip())
+    return parts or None
+
+
 def check_inflight(store, owner: str | None, label: str | None, *, override: bool = False,
                    idem_key: str | None = None, kind: str | None = None,
-                   session: dict | None = None, retry_of: int | None = None) -> dict | None:
+                   session: dict | None = None, retry_of: int | None = None,
+                   argv=None, timeout: float | None = None) -> dict | None:
     """Refuse a second concurrent submit of the same owner+label (unless override or idem replay).
 
-    Light jobs and held/workflow sessions are exempt — agents often submit many short helpers
-    with a shared label. GPU/bench thrash is what burns the exclusive lane.
+    Held/workflow sessions are exempt. Short `light` helpers with distinct commands are allowed
+    to share a label, but a duplicate `light` job with the exact same normalized `argv` (or a
+    long timeout >= LIGHT_LONG_INFLIGHT_S, e.g. concurrent multi-hour downloads corrupting the
+    same file like #1960/#1966) is refused.
     An idem_key only exempts when the inflight job is the same-key replay target — not any
     submit that happens to carry an idempotency key.
     """
     if override or retry_of or session:
         return None
-    if (kind or "gpu") not in ("gpu", "bench"):
+    eff_kind = kind or "gpu"
+    if eff_kind not in ("gpu", "bench", "light"):
         return None
     other = inflight(store, owner, label)
     if other is None:
         return None
     if idem_key and other.get("idem_key") == idem_key:
         return None  # submit_checked will return the prior job
+    if eff_kind == "light":
+        long_threshold = common.env_float("DGXQ_LIGHT_INFLIGHT_TIMEOUT_S", LIGHT_LONG_INFLIGHT_S)
+        is_long = timeout is not None and long_threshold > 0 and float(timeout) >= long_threshold
+        my_argv = _norm_argv(argv)
+        if not is_long and my_argv is None:
+            return None
+        for cand in list(store.running()) + list(store.queued()):
+            if cand.get("owner") != owner or not _labels_match(cand.get("label"), label):
+                continue
+            if idem_key and cand.get("idem_key") == idem_key:
+                return None
+            same_argv = my_argv is not None and my_argv == _norm_argv(cand.get("argv"))
+            if is_long or same_argv:
+                why_kind = "same command" if same_argv else f"timeout >= {int(long_threshold)}s"
+                return {
+                    "error": (
+                        f"label inflight (light, {why_kind}): '{label}' already {cand.get('state')} as #{cand['id']}. "
+                        f"Wait for it, cancel it, or pass --override-breaker once."
+                    ),
+                    "inflight": {"id": cand["id"], "state": cand.get("state"), "label": label, "light": True},
+                }
+        return None
     return {
         "error": (
             f"label inflight: '{label}' already {other.get('state')} as #{other['id']}. "
@@ -406,12 +442,14 @@ def refuse_submit(store, body: dict, *, override: bool = False,
         return refusal, 409
     if enforce_inflight:
         inflight_hit = check_inflight(
-            store, owner, label, override=override, kind=body.get("kind"))
+            store, owner, label, override=override, kind=body.get("kind"),
+            argv=body.get("argv"), timeout=body.get("timeout"))
     else:
         inflight_hit = check_inflight(
             store, owner, label, override=override,
             idem_key=body.get("idem_key"), kind=body.get("kind"),
-            session=body.get("session"), retry_of=body.get("retry_of"))
+            session=body.get("session"), retry_of=body.get("retry_of"),
+            argv=body.get("argv"), timeout=body.get("timeout"))
     if inflight_hit:
         return inflight_hit, 409
     stack_hit = check_stack_broken(store, body.get("stack"))

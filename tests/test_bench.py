@@ -418,7 +418,7 @@ class OwnedByJobTest(unittest.TestCase):
                      mock.patch("dgxq.bench.runtimes.run_id_of", side_effect=lambda p: run_ids.get(p)):
                     sample = rec.sample()
                 self.assertEqual(sample["foreign_apps"], [])
-                # Unrelated GPU pid stays foreign.
+                # Unrelated GPU pid stays foreign (confirmed on 2nd consecutive sample per 0.23 grace).
                 with mock.patch.object(sysinfo, "gpu_telemetry", return_value=tel), \
                      mock.patch.object(sysinfo, "mem_and_swap_mb", return_value=(100000.0, 0.0)), \
                      mock.patch.object(sysinfo, "compute_apps", return_value=[(4242, "other", 100.0)]), \
@@ -427,6 +427,7 @@ class OwnedByJobTest(unittest.TestCase):
                      mock.patch("dgxq.bench.runtimes.ppid_of", return_value=1), \
                      mock.patch("dgxq.bench.pgrp_of", return_value=4242), \
                      mock.patch("dgxq.bench.runtimes.run_id_of", return_value=None):
+                    self.assertEqual(rec.sample()["foreign_apps"], [])
                     sample2 = rec.sample()
                 self.assertEqual([a["pid"] for a in sample2["foreign_apps"]], [4242])
             finally:

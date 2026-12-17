@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path as _Path
 
-__version__ = "0.22.0"
+__version__ = "0.23.0"
 
 
 def build_sha() -> str | None:
@@ -31,4 +31,5 @@ CAPABILITIES = ("lanes", "bench", "inputs", "after", "idem", "lease", "resumable
                 "control-attr", "stack-unblock", "strict-after", "label-inflight",
                 "bakeoff", "reclaim", "host-disk",
                 "stack-check", "stack-mem-gate", "label-fingerprint", "artifact-pin",
-                "vllm-own", "reason-tail", "swap-load-grace", "progress-advise")
+                "vllm-own", "reason-tail", "swap-load-grace", "progress-advise",
+                "blocks", "actor", "mem-flags")

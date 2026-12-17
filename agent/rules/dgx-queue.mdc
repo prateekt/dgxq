@@ -30,6 +30,8 @@ dgxq disk                                                       # state-dir size
 - Use `--bench` for any number you will report. Read `dgxq show <id>` first and never report a result marked `valid: false`.
 - Run `dgxq status --brief` before you start. If the box is held, a person has it. Tell the user.
 - Cancel only your own jobs. **Forget** only your own finished jobs.
+- Set `DGXQ_ACTOR` (or `--actor`) when multiple chats share an owner token; use `cancel --reason` when cancelling. Never cancel another chat's running job without `--force` and a user request.
+- Tuning RAM per job (0.23+): `--mem-floor-mb`, `--run-mem-floor-mb`, `--stack-mem-floor-mb`, and `--max-mem-mb` (systemd `MemoryMax`; clamped unless admin passes `--force`). `light` jobs default to `DGXQ_LIGHT_MEM_FLOOR_MB` (512 MB).
 - **Pull or return** every artifact/result you still need before you finish a turn after a job ends (`artifacts --pull` / `--cat`, or numbers in the reply). Then `dgxq forget <id>` (or `forget --mine --older-than …`). Do not leave finished job dirs for the janitor as the default plan. After an unclean boot, read digest `unclean_boot_summary` (recovered vs lost) and pull pinned jobs before forget.
 - Long / multi-arm benches: write `$DGXQ_PROGRESS` (`done`/`total`) so `status` / ETA work. VLLM `EngineCore` kids of a job-owned `DGXQ_RUN_ID` container are not foreign (0.22+).
 - A time limit is not final. If a job of yours will outrun it (`dgxq status` shows the time left and flags a job at risk), ask for more before it is killed: `dgxq extend <id> --by 2h --reason "..."`. Re-rank your own queued job with `dgxq priority <id> N`. Ask for what you need, and say why.
@@ -40,6 +42,7 @@ dgxq disk                                                       # state-dir size
 - Run `ollama`, `docker compose up`, or a GPU `python` script on the Spark directly, or over a bare `ssh`.
 - Run verification, destructive, or kill tests on the Spark unless the user says it is time, and never while a benchmark is running.
 - `dgxq stop-all`, `pause`, `drain`, or `ack-boot` unless the user asked.
+- Wrap, move, or replace `bin/dgxq` or `~/.local/bin/dgxq`; ask the operator to use `dgxq block add` / `dgxq block list` / `dgxq block rm` to block a runaway pattern.
 - Restart the Docker daemon, or stop containers you did not start.
 - Print, paste, or commit credentials (`dgx_creds`, `api_keys.rtf`, `~/.config/dgxq/token`). Do not echo a credentials file to check its format.
 - Work around a refusal. If `dgxq` is missing, the daemon is unreachable (exit 69), or it is older than your flags (exit 78), stop and tell the user. Do not run the work directly.

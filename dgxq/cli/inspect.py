@@ -323,7 +323,13 @@ def _mark(ok, advisory: bool = False) -> str:
 
 def cmd_disk(args) -> int:
     require_capabilities({"disk": "dgxq disk"})
-    q = "?host=1" if getattr(args, "host", False) else ""
+    params = []
+    if getattr(args, "host", False):
+        params.append("host=1")
+    owner = default_owner()
+    if owner:
+        params.append("owner=" + urllib.parse.quote(owner, safe=""))
+    q = ("?" + "&".join(params)) if params else ""
     data = api("GET", f"/v1/disk{q}")
     if args.json:
         print(json.dumps(data, indent=2))
@@ -397,7 +403,9 @@ def cmd_reclaim(args) -> int:
 
 
 def cmd_doctor(args) -> int:
-    data = api("GET", "/v1/doctor")
+    owner = default_owner()
+    q = ("?owner=" + urllib.parse.quote(owner, safe="")) if owner else ""
+    data = api("GET", f"/v1/doctor{q}")
     if args.json:
         print(json.dumps(data, indent=2))
         return 0 if data["ok"] else 1

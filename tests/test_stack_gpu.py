@@ -94,6 +94,8 @@ class StackGpuTest(HttpQueue):
             recorder.own_projects = {"akube"}
             self.assertEqual(recorder.sample()["foreign_apps"], [])
             recorder.own_projects = set()
+            # 2-sample grace avoids transient ownership races on first sight.
+            self.assertEqual(recorder.sample()["foreign_apps"], [])
             self.assertEqual([a["pid"] for a in recorder.sample()["foreign_apps"]], [3000])
             recorder._file.close()
 

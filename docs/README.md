@@ -12,7 +12,8 @@ Start here if you are new. Use the [agent skill](../agent/skills/dgx-queue/SKILL
 4. [benchmarks.md](benchmarks.md) — when a number is honest enough to report
 5. [stacks.md](stacks.md) — Docker Compose stacks the queue manages for you
 6. [operators.md](operators.md) — health checks, holds, deploy, credentials
-7. [architecture.md](architecture.md) — how the pieces talk
+7. [mac-watchdog.md](mac-watchdog.md) — optional Mac power plug + recovery monitor
+8. [architecture.md](architecture.md) — how the pieces talk
 
 ## Picture index
 

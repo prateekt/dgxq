@@ -32,7 +32,15 @@ def _git(cwd, *args, timeout=5.0):
     return out.stdout if out.returncode == 0 else None
 
 
-def git_state(cwd) -> dict | None:
+def _is_pycache_path(rel: str) -> bool:
+    clean = rel.strip().strip('"').rstrip("/")
+    if not clean:
+        return False
+    parts = clean.split("/")
+    return "__pycache__" in parts or clean.endswith(".pyc")
+
+
+def git_state(cwd, *, ignore_pycache: bool = False) -> dict | None:
     """The repository the job runs in, or None when cwd is not inside one."""
     if not cwd or not Path(cwd).is_dir():
         return None
@@ -44,7 +52,13 @@ def git_state(cwd) -> dict | None:
     status = _git(cwd, "status", "--porcelain=v1")
     changed, untracked = [], []
     for line in (status or b"").decode("utf-8", "replace").splitlines():
-        (untracked if line.startswith("??") else changed).append(line[3:])
+        if line.startswith("??"):
+            rel = line[3:]
+            if ignore_pycache and _is_pycache_path(rel):
+                continue
+            untracked.append(rel)
+        else:
+            changed.append(line[3:])
     state = {
         "root": root.decode().strip(), "sha": sha.decode().strip() if sha else None,
         "branch": branch.decode().strip() if branch else None,

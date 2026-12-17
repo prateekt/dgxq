@@ -4,11 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dgxq"
-version = "0.7.0"
+version = "0.23.0"
 description = "Shared job queue for the DGX Spark"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
+
+[project.optional-dependencies]
+# P115 firmware speaks TPAP; PyPI 0.13.0 lacks it — use the upstream TPAP PR until released.
+mac = ["python-kasa @ git+https://github.com/python-kasa/python-kasa.git@refs/pull/1592/head"]
 
 [project.scripts]
 dgxq = "dgxq.cli:main"

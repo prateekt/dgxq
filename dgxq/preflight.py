@@ -62,12 +62,42 @@ def _staged_names(job: dict) -> set[str]:
     return names
 
 
+_STAGED_REF = re.compile(r"\{staged\}/([^\s'\"`;|&)>]+)")
+_MISSING_CMD_HINTS = {
+    "rg": " (ripgrep is not installed; use grep -rn)",
+    "fd": " (fd is not installed; use find)",
+}
+
+
+def _missing_cmd_hint(cmd: str) -> str:
+    return _MISSING_CMD_HINTS.get(os.path.basename(cmd), "")
+
+
 def _staged_path_problems(job: dict) -> list[str]:
+    problems: list[str] = []
     argv = job.get("argv") or []
     joined = " ".join(str(a) for a in argv)
     if _BAD_STAGED_REF.search(joined):
-        return ["$DGXQ_JOB_DIR/staged does not exist: staged files live in {staged}/ or $DGXQ_STAGED_DIR/"]
-    return []
+        problems.append("$DGXQ_JOB_DIR/staged does not exist: staged files live in {staged}/ or $DGXQ_STAGED_DIR/")
+    names = _staged_names(job)
+    # A retry without re-uploaded files copies staged files from retry_of after preflight runs.
+    if names or not job.get("retry_of"):
+        seen: set[str] = set()
+        for a in argv:
+            for m in _STAGED_REF.finditer(str(a)):
+                rel = m.group(1).rstrip("/")
+                if not rel or rel in seen or any(ch in rel for ch in ("$", "*", "?", "[", "{")):
+                    continue
+                seen.add(rel)
+                if rel not in names:
+                    if names:
+                        have = ", ".join(sorted(names)[:8])
+                        problems.append(
+                            f"{{staged}}/{rel} was not staged (staged files: {have}; pass --stage {rel})")
+                    else:
+                        problems.append(
+                            f"{{staged}}/{rel} was referenced but no files were staged (pass --script or --stage)")
+    return problems
 
 
 def _bench_stack_problems(job: dict, store=None) -> list[str]:
@@ -280,6 +310,7 @@ def _command(argv, env, cwd, checkout, has_requirements, has_deps: bool = False,
         if checkout and has_requirements:
             return []  # a console script from the virtualenv that is built when the job starts
         return [f"the command {name!r} is not on PATH on this machine"
+                + _missing_cmd_hint(name)
                 + (" (a PATH from your laptop does not exist here; use --checkout --requirements)"
                    if env.get("PATH") else "")]
     if checkout:
@@ -972,7 +1003,9 @@ def _shell_string(script, path, has_requirements, base_dir: Path | None = None, 
                 continue
             seen.add(word)
             if shutil.which(word, path=path) is None:
-                problems.append(f"the command {word!r} is used by the job but is not on PATH on this machine")
+                problems.append(
+                    f"the command {word!r} is used by the job but is not on PATH on this machine"
+                    + _missing_cmd_hint(word))
     problems += _check_shell_invocations(script, base_dir, path, job_env or {}, has_requirements, has_deps, staged_names)
     return problems
 
@@ -1377,12 +1410,17 @@ def bench_gate(job: dict) -> str | None:
         return ("a bench needs a git checkout to name its code: give --cwd a repository, or --checkout REPO@REF "
                 "so the run is in a clean copy of one commit")
     from . import provenance  # local import: provenance pulls in the docker and sysinfo probes
-    state = provenance.git_state(os.path.expanduser(cwd))
+    state = provenance.git_state(os.path.expanduser(cwd), ignore_pycache=True)
     if state is None:
         return f"a bench needs a git repository at --cwd, and {cwd} is not one; use --checkout REPO@REF"
     if state["dirty"] or state["untracked"]:
-        files = ", ".join((state["dirty_files"] or [])[:5]) or f"{state['untracked']} untracked file(s)"
-        return (f"a bench needs a clean tree and {cwd} has uncommitted or untracked changes ({files}); "
+        dirty_files = state["dirty_files"] or []
+        files = ", ".join(dirty_files[:5]) or f"{state['untracked']} untracked file(s)"
+        pyc_hint = ""
+        tracked_pyc = [f for f in dirty_files if provenance._is_pycache_path(f)]
+        if tracked_pyc:
+            pyc_hint = f" (untrack bytecode with `git rm --cached {tracked_pyc[0].strip()}`)"
+        return (f"a bench needs a clean tree and {cwd} has uncommitted or untracked changes ({files}){pyc_hint}; "
                 "commit them, or use --checkout REPO@REF so the run is in a clean copy")
     return None
 
