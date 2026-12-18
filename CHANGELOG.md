@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.23.1
+
+Log-driven fixes from post-0.23.0 Spark runs.
+
+Fixed
+
+- **Watchdog stale `retry_blocked` / `last_seen_running`**: track `daemon.started_at` in `HealthSnapshot` / `WatchState` so a transient probe blip (no daemon restart) clears `died_while_running` on recovery instead of permanently blocking a healthy job's label. Clear `last_seen_running` when the box goes idle (`dgxq_ok` and no GPU/bench running), prune suspects whose ID is still running, expire `died_while_running` after `suspect_ttl_s`, clear matching suspects in `unblock_label`, and omit crash-recovery `hints` when no suspects/blocks/unclean state remain.
+- **`disk.forget_hint` active-job leak**: filter `mine_hint` to finished jobs (`ended_at is not None` and terminal state) so `dgxq doctor` / `dgxq disk` never suggest forgetting a currently running job.
+- **Fast-failed bench auto-pin noise**: skip auto-pinning failed/cancelled `bench` jobs with no observed count and `run_s < DGXQ_BENCH_PIN_MIN_RUN_S` (default `300s`), eliminating false `expensive_job_forgotten` warnings on 3-second crashes.
+- **`progress_plateau` formatting & busy-GPU noise**: format `done`/`mvp`/`pct` cleanly (`done=0/1`, `pct=50%`) instead of raw Python tuples (`done=(0.0, 1.0)`), and suppress the plateau warning while logs are advancing and the GPU is actively busy (`util >= 5` and `power_w >= 40`).
+
 ## 0.23.0
 
 Mac-side optional power watchdog: monitor the Spark, classify freeze vs off via Tapo watts, hard power-cycle when enabled, crash-suspect retry handoff, and watt/thermal charts. Core queue stays usable with no plug.

@@ -17,6 +17,7 @@ from dgxq import (
     bench,
     breaker,
     common,
+    disk,
     doctor,
     guardrails,
     preflight,
@@ -27,6 +28,7 @@ from dgxq import (
     store as storemod,
     sysinfo,
     triage,
+    worker,
 )
 from dgxq.server import validate_submission
 from dgxq.watchdog import health as wd_health, loop as wd_loop
@@ -34,19 +36,22 @@ from dgxq.watchdog.config import WatchdogConfig
 from dgxq.watchdog.fsm import (
     CycleRecord,
     WatchState,
+    build_retry_plan,
     can_hard_cycle,
+    mark_host_down,
     note_zero_watts_under_load,
     record_healthy_running,
     record_soft_failure,
+    unblock_label,
 )
-from dgxq.watchdog.health import HealthSnapshot
+from dgxq.watchdog.health import HealthSnapshot, RunningJob
 from dgxq.watchdog.plug import PlugStatus
 from test_ergonomics import HttpQueue
 
 
 class VersionAndSchemaTest(unittest.TestCase):
     def test_version_capabilities_and_schema(self):
-        self.assertEqual(__version__, "0.23.0")
+        self.assertEqual(__version__, "0.23.1")
         for cap in ("blocks", "actor", "mem-flags"):
             self.assertIn(cap, CAPABILITIES)
         self.assertEqual(storemod.SCHEMA_VERSION, 17)
@@ -382,6 +387,123 @@ class PreflightStackReasonTriageTest(unittest.TestCase):
         err = stacks.StackMismatchError("active=/a requested=/b")
         self.assertTrue(stacks.is_mismatch_error(err))
         self.assertFalse(stacks.is_mismatch_error(RuntimeError("boom")))
+
+
+class V231LogFixesTest(unittest.TestCase):
+    def _cfg(self, **kw) -> WatchdogConfig:
+        base = dict(suspect_ttl_s=3600.0)
+        base.update(kw)
+        return WatchdogConfig(**base)
+
+    def test_watchdog_clears_last_seen_when_idle_and_prunes_on_blip(self):
+        cfg = self._cfg()
+        st = WatchState()
+        job = RunningJob(id=2121, label="sota-bench", kind="bench")
+        record_healthy_running(st, HealthSnapshot(
+            ts=100.0, ping_ok=True, dgxq_ok=True, ssh_ok=True, host_down=False,
+            daemon_started_at=10.0, running=[job],
+        ), cfg)
+        self.assertEqual([j["id"] for j in st.last_seen_running], [2121])
+
+        # Transient blip: daemon_started_at unchanged on recovery -> cleared immediately.
+        mark_host_down(st, now=140.0)
+        self.assertEqual([j["id"] for j in st.died_while_running], [2121])
+        record_healthy_running(st, HealthSnapshot(
+            ts=180.0, ping_ok=True, dgxq_ok=True, ssh_ok=True, host_down=False,
+            daemon_started_at=10.0, running=[],
+        ), cfg)
+        self.assertEqual(st.died_while_running, [])
+        self.assertEqual(st.last_seen_running, [])  # cleared when idle
+        plan = build_retry_plan(st, None, cfg)
+        self.assertEqual(plan["retry_blocked"], [])
+        self.assertEqual(plan["hints"], [])
+
+    def test_watchdog_real_restart_prunes_live_and_expires_and_unblocks(self):
+        cfg = self._cfg(suspect_ttl_s=100.0)
+        st = WatchState()
+        base = time.time()
+        j1 = RunningJob(id=1, label="alive-job", kind="bench")
+        j2 = RunningJob(id=2, label="dead-job", kind="bench")
+        record_healthy_running(st, HealthSnapshot(
+            ts=base - 20.0, ping_ok=True, dgxq_ok=True, ssh_ok=True, host_down=False,
+            daemon_started_at=base - 1000.0, running=[j1, j2],
+        ), cfg)
+        mark_host_down(st, now=base - 10.0)
+        # New daemon_started_at -> real restart; j1 still alive, j2 missing.
+        record_healthy_running(st, HealthSnapshot(
+            ts=base, ping_ok=True, dgxq_ok=True, ssh_ok=True, host_down=False,
+            daemon_started_at=base - 2.0, running=[j1],
+        ), cfg)
+        self.assertEqual([j["id"] for j in st.died_while_running], [2])
+        plan = build_retry_plan(st, None, cfg)
+        self.assertIn("dead-job", plan["retry_blocked"])
+        # unblock_label clears both blocked_labels and died_while_running.
+        unblock_label(st, "dead-job")
+        self.assertEqual(st.died_while_running, [])
+        self.assertEqual(build_retry_plan(st, None, cfg)["retry_blocked"], [])
+        # TTL expiry in record_healthy_running.
+        st.died_while_running = [{"id": 3, "label": "old-dead", "kind": "bench"}]
+        st.died_at = base - 200.0
+        record_healthy_running(st, HealthSnapshot(
+            ts=base, ping_ok=True, dgxq_ok=True, ssh_ok=True, host_down=False,
+            daemon_started_at=base - 1.0, running=[],
+        ), cfg)
+        self.assertEqual(st.died_while_running, [])
+
+    def test_forget_hint_excludes_running_jobs_and_fast_failed_bench_not_pinned(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            st = storemod.Store(home / "q.db")
+            self.addCleanup(st.close)
+            j_run = st.submit(argv=["sleep", "60"], label="active", owner="alice")
+            st.claim(j_run)
+            j_done = st.submit(argv=["true"], label="finished", owner="alice")
+            st.claim(j_done)
+            st.finish(j_done, state="done", exit_code=0)
+            for jid in (j_run, j_done):
+                d = home / "jobs" / str(jid)
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "out.bin").write_bytes(b"x" * 2048)
+            rep = disk.usage_report(home, st, owner="alice", host=False)
+            self.assertNotIn(str(j_run), rep["forget_hint"])
+            self.assertIn(str(j_done), rep["forget_hint"])
+
+            # Fast-failed zero-work bench is NOT auto-pinned.
+            j_fast = st.submit(argv=["false"], label="crash-bench", owner="alice", kind="bench")
+            st.claim(j_fast)
+            st.finish(j_fast, state="failed", exit_code=1)
+            self.assertIsNone(disk.maybe_pin_job(st, st.get(j_fast), {"observed_count": None}, run_s=3.0))
+            # Completed or long-running bench IS auto-pinned.
+            self.assertIsNotNone(disk.maybe_pin_job(st, st.get(j_fast), {"observed_count": None}, run_s=600.0))
+            j_ok = st.submit(argv=["true"], label="ok-bench", owner="alice", kind="bench")
+            st.claim(j_ok)
+            st.finish(j_ok, state="done", exit_code=0)
+            self.assertIsNotNone(disk.maybe_pin_job(st, st.get(j_ok), {"observed_count": 1}, run_s=5.0))
+
+    def test_progress_plateau_formatting_and_busy_gpu_suppression(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            st = storemod.Store(home / "q.db")
+            self.addCleanup(st.close)
+            jid = st.submit(argv=["true"], label="slow-bench", owner="alice", kind="bench")
+            st.update(jid, progress={"done": 0.0, "total": 1.0})
+            w = worker.Worker.__new__(worker.Worker)
+            w.store = st
+            pstate = {}
+            with mock.patch.dict(os.environ, {"DGXQ_PROGRESS_PLATEAU_S": "60"}):
+                w._check_progress_plateau(jid, pstate, 100.0, log_changed=100.0)
+                # Busy GPU + fresh log -> suppressed, not warned.
+                with mock.patch("dgxq.worker.sysinfo.gpu_telemetry", return_value={"util": 90, "power_w": 130}):
+                    w._check_progress_plateau(jid, pstate, 200.0, log_changed=190.0)
+                self.assertFalse(pstate.get("warned"))
+                # Idle GPU / stale log -> warns with clean done=0/1 formatting.
+                with mock.patch("dgxq.worker.sysinfo.gpu_telemetry", return_value={"util": 0, "power_w": 5}):
+                    w._check_progress_plateau(jid, pstate, 200.0, log_changed=100.0)
+                self.assertTrue(pstate.get("warned"))
+                evs = [dict(r) for r in st._db.execute("SELECT * FROM events WHERE kind='progress_plateau'")]
+                self.assertEqual(len(evs), 1)
+                self.assertIn("done=0/1", evs[0]["message"])
+                self.assertNotIn("(0.0, 1.0)", evs[0]["message"])
 
 
 if __name__ == "__main__":

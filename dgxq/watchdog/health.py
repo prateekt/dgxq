@@ -33,6 +33,7 @@ class HealthSnapshot:
     host_down: bool
     gpu_temp_c: float | None = None
     acpi_temp_c: float | None = None
+    daemon_started_at: float | None = None
     running: list[RunningJob] = field(default_factory=list)
     dgxq_error: str | None = None
     detail: dict[str, Any] = field(default_factory=dict)
@@ -168,6 +169,11 @@ def probe(cfg: WatchdogConfig) -> HealthSnapshot:
     # Host is "down" only when all three fail (plan: all primary checks failing).
     host_down = (not ping_ok) and (not dgxq_ok) and (not ssh_ok)
     gpu_t, acpi_t = _temps_from_status(status)
+    started_raw = ((status or {}).get("daemon") or {}).get("started_at") if isinstance(status, dict) else None
+    try:
+        started_at = float(started_raw) if started_raw is not None else None
+    except (TypeError, ValueError):
+        started_at = None
     return HealthSnapshot(
         ts=time.time(),
         ping_ok=ping_ok,
@@ -176,6 +182,7 @@ def probe(cfg: WatchdogConfig) -> HealthSnapshot:
         host_down=host_down,
         gpu_temp_c=gpu_t,
         acpi_temp_c=acpi_t,
+        daemon_started_at=started_at,
         running=_parse_running(status),
         dgxq_error=dgxq_err,
         detail={"url": _dgxq_url()},

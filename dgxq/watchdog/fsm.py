@@ -22,6 +22,8 @@ class WatchState:
     down_since: float | None = None
     last_seen_running: list[dict[str, Any]] = field(default_factory=list)
     died_while_running: list[dict[str, Any]] = field(default_factory=list)
+    died_at: float | None = None
+    daemon_started_at: float | None = None
     cycles: list[CycleRecord] = field(default_factory=list)
     soft_reboot_attempted: bool = False
     soft_reboot_denied: bool = False
@@ -147,12 +149,26 @@ def record_soft_failure(
     return True, "ok"
 
 
-def record_healthy_running(state: WatchState, health: HealthSnapshot) -> None:
+def record_healthy_running(state: WatchState, health: HealthSnapshot, cfg: WatchdogConfig | None = None) -> None:
     if health.host_down:
         return
-    gpuish = [j for j in health.running if (j.kind or "").lower() in ("gpu", "bench") or j.model]
-    if gpuish:
+    if health.dgxq_ok:
+        gpuish = [j for j in health.running if (j.kind or "").lower() in ("gpu", "bench") or j.model]
         state.last_seen_running = job_dicts(gpuish)
+        if health.daemon_started_at is not None:
+            if state.daemon_started_at is not None and health.daemon_started_at == state.daemon_started_at:
+                # Daemon never restarted (transient probe blip); nothing died in a crash.
+                state.died_while_running = []
+                state.died_at = None
+            state.daemon_started_at = health.daemon_started_at
+        if state.died_while_running:
+            live_ids = {j.id for j in health.running if j.id is not None}
+            if live_ids:
+                state.died_while_running = [j for j in state.died_while_running if j.get("id") not in live_ids]
+            if cfg is not None and state.died_at is not None and (health.ts - state.died_at) > cfg.suspect_ttl_s:
+                state.died_while_running = []
+            if not state.died_while_running:
+                state.died_at = None
     state.down_since = None
     state.soft_reboot_attempted = False
     state.soft_reboot_denied = False
@@ -168,6 +184,7 @@ def mark_host_down(state: WatchState, now: float | None = None) -> None:
     if state.down_since is None:
         state.down_since = now
         state.died_while_running = list(state.last_seen_running)
+        state.died_at = now if state.died_while_running else None
         state.state = "host_down"
 
 
@@ -215,10 +232,13 @@ def register_cycle(state: WatchState, reason: str, cfg: WatchdogConfig, now: flo
 
 def build_retry_plan(state: WatchState, unclean: dict | None, cfg: WatchdogConfig) -> dict[str, Any]:
     now = time.time()
-    # Drop expired blocks.
+    # Drop expired blocks and stale crash suspects.
     state.blocked_labels = {k: v for k, v in state.blocked_labels.items() if v > now}
     for label in cfg.blocked_labels:
         state.blocked_labels.setdefault(label, now + cfg.suspect_ttl_s)
+    if state.died_while_running and state.died_at is not None and (now - state.died_at) > cfg.suspect_ttl_s:
+        state.died_while_running = []
+        state.died_at = None
 
     blocked = sorted(state.blocked_labels)
     suspects = list(state.died_while_running)
@@ -236,14 +256,16 @@ def build_retry_plan(state: WatchState, unclean: dict | None, cfg: WatchdogConfi
             # lost benches are never auto-safe
             retry_safe.append({"id": jid, "note": "lost on unclean boot — review before retry", "action": f"dgxq show {jid}"})
 
-    hints = [
-        "dgxq doctor",
-        "dgxq digest --since last --mine",
-        "do not run: dgxq retry --mine --failed wholesale while retry_blocked is non-empty",
-    ]
-    if blocked:
-        hints.append(f"blocked labels: {', '.join(blocked)}")
-    hints.append("ack-boot only if doctor shows boot quarantine (user ask)")
+    hints: list[str] = []
+    if suspects or blocked or unclean:
+        hints = [
+            "dgxq doctor",
+            "dgxq digest --since last --mine",
+            "do not run: dgxq retry --mine --failed wholesale while retry_blocked is non-empty",
+        ]
+        if blocked:
+            hints.append(f"blocked labels: {', '.join(blocked)}")
+        hints.append("ack-boot only if doctor shows boot quarantine (user ask)")
 
     return {
         "died_while_running": suspects,
@@ -255,3 +277,7 @@ def build_retry_plan(state: WatchState, unclean: dict | None, cfg: WatchdogConfi
 
 def unblock_label(state: WatchState, label: str) -> None:
     state.blocked_labels.pop(label, None)
+    if state.died_while_running:
+        state.died_while_running = [j for j in state.died_while_running if j.get("label") != label]
+        if not state.died_while_running:
+            state.died_at = None

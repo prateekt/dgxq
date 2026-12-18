@@ -38,6 +38,10 @@ def pin_after_run_s() -> float:
     return max(0.0, _env_float("DGXQ_PIN_AFTER_RUN_S", PIN_AFTER_RUN_DEFAULT_S))
 
 
+def bench_pin_min_run_s() -> float:
+    return max(0.0, _env_float("DGXQ_BENCH_PIN_MIN_RUN_S", 300.0))
+
+
 def is_pinned(job: dict, *, now: float | None = None) -> bool:
     """True while metrics.disk.pinned_until is in the future."""
     disk_meta = (job.get("metrics") or {}).get("disk") or {}
@@ -85,6 +89,9 @@ def maybe_pin_job(store, job: dict, bench_report: dict | None, *, run_s: float |
     count_matched = expect is not None and observed == expect
     long_run = run_s is not None and run_s >= pin_after_run_s() > 0
     if kind != "bench" and not long_run and not count_matched:
+        return None
+    if (kind == "bench" and job.get("state") != "done" and not count_matched
+            and (observed or 0) <= 0 and run_s is not None and run_s < bench_pin_min_run_s()):
         return None
     reasons = []
     if kind == "bench":
@@ -542,7 +549,11 @@ def usage_report(home, store, *, owner: str | None = None, admin: bool = False, 
             }
             largest.append(row)
     largest.sort(key=lambda r: (-int(r.get("mine") or 0), -r["bytes"]))
-    mine_hint = [r["id"] for r in largest if r.get("mine")][:8]
+    mine_hint = [
+        r["id"] for r in largest
+        if r.get("mine") and r.get("ended_at") is not None
+        and r.get("state") in ("done", "failed", "cancelled", "lost")
+    ][:8]
     out = {
         "home": str(home),
         "free_mb": None if free is None else round(free, 1),

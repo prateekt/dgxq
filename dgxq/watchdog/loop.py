@@ -91,7 +91,7 @@ def tick(cfg: WatchdogConfig, state: WatchState, logfh: TextIO | None = None) ->
 
     if decision.action == "ok":
         was_down = state.state in ("host_down", "cycling", "recovering")
-        record_healthy_running(state, health)
+        record_healthy_running(state, health, cfg)
         retry = build_retry_plan(state, None, cfg)
         payload = {
             "state": "recovered" if was_down else "ok",

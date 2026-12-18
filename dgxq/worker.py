@@ -1658,10 +1658,10 @@ class Worker(threading.Thread):
                     log_changed = time.monotonic()
                 elif self._scrape_result_progress(job_id, progress_state):
                     log_changed = time.monotonic()
-                self._check_progress_plateau(job_id, plateau_state, now)
                 seen = self._log_stamp(log_path)
                 if seen != log_seen:
                     log_seen, log_changed = seen, time.monotonic()
+                self._check_progress_plateau(job_id, plateau_state, now, log_changed=log_changed)
                 if (not silent_warned and silent_warn_s > 0 and not paused
                         and now > stall_hold and (now - log_changed) >= silent_warn_s):
                     # Same busy-GPU rule as the stall kill.
@@ -1713,7 +1713,7 @@ class Worker(threading.Thread):
             {"job": job_id, "label": fresh.get("label"), "owner": fresh.get("owner"), "limit_s": limit,
              "remaining_s": round(left, 1), "progress": fresh.get("progress") or None})
 
-    def _check_progress_plateau(self, job_id, state, now_mono: float) -> None:
+    def _check_progress_plateau(self, job_id, state, now_mono: float, *, log_changed: float | None = None) -> None:
         """Warn once when percent/done stops moving for DGXQ_PROGRESS_PLATEAU_S (default 30m). Does not kill."""
         try:
             plateau_s = float(os.environ.get("DGXQ_PROGRESS_PLATEAU_S", "1800") or 1800)
@@ -1739,9 +1739,25 @@ class Worker(threading.Thread):
         since = state.get("since")
         if since is None or (now_mono - since) < plateau_s:
             return
+        if ((job.get("kind") or "gpu") in ("gpu", "bench")
+                and log_changed is not None and (now_mono - log_changed) < plateau_s):
+            tel = sysinfo.gpu_telemetry() or {}
+            if (tel.get("util") or 0) >= 5 and (tel.get("power_w") or 0) >= 40:
+                return
         state["warned"] = True
         label = job.get("label") or "job"
-        detail = f"{key[0]}={key[1:]}" if len(key) > 1 else str(key)
+
+        def _fmt(v):
+            if isinstance(v, float) and v.is_integer():
+                return str(int(v))
+            return str(v)
+
+        if key[0] in ("done", "mvp") and len(key) == 3:
+            detail = f"{key[0]}={_fmt(key[1])}/{_fmt(key[2])}"
+        elif key[0] == "pct" and len(key) == 2:
+            detail = f"pct={_fmt(key[1])}%"
+        else:
+            detail = f"{key[0]}={key[1:]}" if len(key) > 1 else str(key)
         self.store.add_event(
             "warn", "progress_plateau",
             f"job #{job_id} {label} progress unchanged for {plateau_s:.0f}s ({detail})",
