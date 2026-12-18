@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import plistlib
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 LABEL = "com.prateek.dgxq.watchdog"
@@ -86,3 +88,54 @@ def uninstall() -> None:
     if path.exists():
         subprocess.run(["launchctl", "unload", str(path)], capture_output=True)
         path.unlink(missing_ok=True)
+
+
+def _plist_python(path: Path) -> Path | None:
+    try:
+        data = plistlib.loads(path.read_bytes())
+        for arg in data.get("ProgramArguments") or []:
+            if "python" in Path(arg).name and Path(arg).exists():
+                return Path(arg)
+    except Exception:
+        pass
+    return None
+
+
+def reload(*, reinstall: bool = True, repo: Path | None = None) -> tuple[bool, str]:
+    """Reinstall non-editable wheel into the LaunchAgent venv (if present) and bootout/bootstrap.
+
+    A non-editable wheel is used because macOS TCC blocks launchd from reading editable .pth
+    targets under ~/Desktop. Full bootout/bootstrap + pkill avoids stale python children surviving
+    caffeinate termination.
+    """
+    path = plist_path()
+    if not path.exists():
+        raise RuntimeError(f"LaunchAgent plist not found: {path} (run `dgxq watchdog install` first)")
+    py = _plist_python(path) or Path(python_executable())
+    if reinstall:
+        repo_dir = repo
+        if repo_dir is None:
+            for cand in (
+                py.parent.parent.parent if py.parent.parent.name == ".venv" else None,
+                Path(__file__).resolve().parents[2],
+            ):
+                if cand is not None and (cand / "pyproject.toml").is_file() and (cand / "dgxq" / "__init__.py").is_file():
+                    repo_dir = cand
+                    break
+        pip = py.parent / "pip"
+        if repo_dir is not None and pip.is_file():
+            r = subprocess.run(
+                [str(pip), "install", "--no-deps", "--force-reinstall", str(repo_dir)],
+                capture_output=True, text=True,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(r.stderr.strip() or r.stdout.strip() or "pip reinstall failed")
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", domain, str(path)], capture_output=True)
+    time.sleep(1.0)
+    subprocess.run(["pkill", "-f", r"main\(\['watchdog', 'run'\]\)"], capture_output=True)
+    time.sleep(1.0)
+    r = subprocess.run(["launchctl", "bootstrap", domain, str(path)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or r.stdout.strip() or "launchctl bootstrap failed")
+    return True, f"reloaded {LABEL} ({py})"

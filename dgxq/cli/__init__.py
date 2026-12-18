@@ -759,6 +759,11 @@ def build_parser() -> argparse.ArgumentParser:
     msub.add_parser("on", help="create WATCHDOG_MAINTENANCE").set_defaults(func=cmd_watchdog)
     msub.add_parser("off", help="remove WATCHDOG_MAINTENANCE").set_defaults(func=cmd_watchdog)
 
+    p = wsub.add_parser("reload", help="reinstall wheel into LaunchAgent venv and cleanly restart watchdog")
+    p.add_argument("--no-reinstall", action="store_true", help="skip pip --force-reinstall before restarting")
+    p.add_argument("--repo", help="path to dgxq checkout to install from (auto-detected by default)")
+    p.set_defaults(func=cmd_watchdog)
+
     p = wsub.add_parser("unblock-label", help="clear a crash-suspect retry block for one label")
     p.add_argument("label")
     p.set_defaults(func=cmd_watchdog)

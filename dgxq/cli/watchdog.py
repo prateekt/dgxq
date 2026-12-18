@@ -178,12 +178,25 @@ def cmd_watchdog(args) -> int:
             die("maintenance needs on|off", EX_USAGE)
         return 0
 
+    if sub == "reload":
+        from ..watchdog.launchd import reload as reload_agent
+        from pathlib import Path
+        repo = Path(args.repo).expanduser() if getattr(args, "repo", None) else None
+        try:
+            _, msg = reload_agent(reinstall=not getattr(args, "no_reinstall", False), repo=repo)
+        except RuntimeError as exc:
+            die(str(exc), 1)
+        print(msg)
+        return 0
+
     if sub == "unblock-label":
         from ..watchdog.status_file import read_status, write_status
         label = args.label
         st = read_status()
         blocked = [x for x in (st.get("retry_blocked") or []) if x != label]
         st["retry_blocked"] = blocked
+        if st.get("died_while_running"):
+            st["died_while_running"] = [j for j in st["died_while_running"] if j.get("label") != label]
         cfg.blocked_labels = [x for x in cfg.blocked_labels if x != label]
         cfg.save()
         write_status(st)

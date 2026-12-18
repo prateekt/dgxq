@@ -2,7 +2,15 @@
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+_repo = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_venv = os.path.join(_repo, ".venv")
+_venv_py = os.path.join(_venv, "bin", "python3")
+if (len(sys.argv) > 1 and sys.argv[1] in ("power", "watchdog")
+        and os.path.isfile(_venv_py)
+        and os.path.realpath(sys.prefix) != os.path.realpath(_venv)):
+    os.execv(_venv_py, [_venv_py, os.path.realpath(__file__), *sys.argv[1:]])
+
+sys.path.insert(0, _repo)
 
 from dgxq.cli import main  # noqa: E402
 

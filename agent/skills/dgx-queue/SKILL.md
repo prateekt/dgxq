@@ -147,7 +147,7 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq owner add\|list\|revoke` | admin owner tokens. Do not use unless operating the daemon |
 | `dgxq serve` | systemd entry point for the daemon. Never run this as an agent workflow step |
 | `dgxq power status\|on\|off\|cycle [--yes]` | optional Mac Tapo/Kasa plug for the DGX (`pip install 'dgxq[mac]'`). Core dgxq works without a plug |
-| `dgxq watchdog health\|status\|run\|chart\|install\|uninstall\|enable-cycles\|disable-cycles\|maintenance\|unblock-label` | Mac recovery monitor; hard cycles only after `enable-cycles`. Read `~/.config/dgxq/watchdog_status.json` on exit 69. Never auto `ack-boot` |
+| `dgxq watchdog health\|status\|run\|chart\|install\|uninstall\|reload\|enable-cycles\|disable-cycles\|maintenance\|unblock-label` | Mac recovery monitor; hard cycles only after `enable-cycles`. Use `reload` after updating the repo (reinstalls the non-editable wheel for launchd TCC and does `bootout`/`bootstrap`). Read `~/.config/dgxq/watchdog_status.json` on exit 69. Never auto `ack-boot` |
 | `dgxq --version` | print the client version |
 
 ### Flags for `run` and `submit`
