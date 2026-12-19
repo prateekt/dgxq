@@ -13,6 +13,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 skill_src="$here/skills/dgx-queue/SKILL.md"
 rule_src="$here/rules/dgx-queue.mdc"
 power_rule_src="$here/rules/local-power-benchmarks.mdc"
+pr_rule_src="$here/rules/pr-presentation.mdc"
 skill_dst="${CURSOR_SKILLS_DIR:-$HOME/.cursor/skills}/dgx-queue/SKILL.md"
 
 check=0
@@ -42,6 +43,9 @@ for project in "$@"; do
   sync_file "$rule_src" "$project/.cursor/rules/dgx-queue.mdc"
   if [ -f "$power_rule_src" ]; then
     sync_file "$power_rule_src" "$project/.cursor/rules/local-power-benchmarks.mdc"
+  fi
+  if [ -f "$pr_rule_src" ]; then
+    sync_file "$pr_rule_src" "$project/.cursor/rules/pr-presentation.mdc"
   fi
 done
 

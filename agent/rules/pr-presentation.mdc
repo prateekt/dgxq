@@ -1,0 +1,228 @@
+---
+description: PR writeups, results boxes, figure QA, CIs/tolerances, and mandatory before/after quantitative consistency checks
+alwaysApply: true
+---
+
+# PR Presentation & Writeup Standards
+
+**Canonical file:** `.cursor/rules/pr-presentation.mdc`  
+Improve this file in place. Do not split PR presentation guidance back into multiple rule files.
+
+Every PR description on this repo (especially architecture, eval, benchmark, and prototype PRs) must follow this narrative structure and figure bar. Do not wait to be prompted.
+
+---
+
+## 1. Required PR Structure
+
+1. **Summary** — Lead with the headline result or capability in 2–4 sentences, package/report links, what production paths are **not** changed, and any stacked-PR base note. For any PR with measured results (eval, benchmark, accuracy, throughput, latency, completion, power), the first visual after the summary prose **must** be a **summary results boxes** figure (§2) — not a dense table and not a multi-panel chart.
+2. **The problem** — Explain the real failure mode in **plain English a non-engineer can follow**. Lead with what goes wrong for a customer or operator (wrong quote, wrong order qty, wrong drawing), then give one concrete example and one measured baseline. Do **not** open with file paths, theorem jargon, prompt-token names, or undefined acronyms. If a specialist term is needed, define it in the same sentence.
+3. **Approach** — Explain *why* this design/method was chosen, key trade-offs, and explicit hard boundaries (what it does and does not attempt to solve).
+4. **Solution** — Concrete system/module breakdown, data contracts, and exact file paths (`path/to/file.py`).
+5. **Results** — Measured numbers from real data with tables, embedded figures, hardware/software context, and an explicit **Claims** vs. **Not claimed** boundary. Every headline number carries uncertainty per §4.
+6. **What was checked** (or **Test plan**) — Exact reproducible commands and observed pass/skip counts with environment notes.
+
+---
+
+## 2. Summary Results Boxes (Required for Quantitative PRs)
+
+When a PR reports measured outcomes, open with a single PNG of large colored metric cards — the style used in PR #1549 (`00_results_boxes.png`). Do this every time; do not wait to be asked.
+
+### Layout
+
+- One figure, typically a 2×3 (or 2×2 / 3×2) grid of rounded colored cards on a light background.
+- One short figure title naming the model / system under test (e.g. `Overall results — vision qwen3.5:122b`).
+- One optional one-line footer for units / definitions only — not a paragraph.
+
+### Per card (keep text sparse)
+
+- Small **title** (≤ ~4 words).
+- Huge **hero metric** (the number a reviewer should remember).
+- One short **context line** (before→after, sample size, job id, or condition).
+- One short **support line** (CI, caveat, or secondary rate) — optional; skip if it crowds the card.
+- Explicit y positions per text element inside the card. Never dump a multiline block into a fixed-height card.
+
+### Content rules
+
+- Prefer **3–6** headline metrics that answer “did it work?” (accuracy lift, completion, throughput, latency, power, packing, etc.).
+- Put CIs / tolerances on the support line when the hero is a rate or gated number (§4).
+- Do **not** replace these boxes with a markdown table of the same numbers. Tables belong later under Results.
+- Detail charts (bars, pies, architecture) come **after** the boxes, not before.
+- Pass figure visual QA (§3) before embedding.
+
+**Hard reject:** a quantitative PR whose body opens with prose + tables only and has no summary results-boxes figure.
+
+---
+
+## 3. Figures: Quality Bar & No-Overlap Hard Gate
+
+Illegible or overlapping figure text is a **hard reject**. Do not push, embed, or leave a figure in a PR body until it passes visual QA. Stop shipping bad figures.
+
+### Professional figure checklist
+
+- Crisp PNGs (`>= 200 DPI`), clean sans-serif font, muted coherent palette, subtle gridlines, direct value labels, generous whitespace.
+- Prefer **one idea per figure**. Split architecture, before/after results, and scorecards into separate PNGs rather than cramming three dense panels into one image.
+- Minimum readable type at GitHub width ~920px: **title ≥ 22 pt, axis / category labels ≥ 18 pt, hero value labels ≥ 24 pt, support / CI lines ≥ 16 pt**. If text is hard to read in the `Read` preview, it is too small — enlarge; do not upscale a cramped PNG.
+- Put legends **outside** the data axes (`bbox_to_anchor`, figure legend, or a dedicated panel). Never cover bars, lines, or boxes with legend boxes.
+- Keep box/node captions to **short titles** (≤ ~6 words). Move theorem names and long explanations into the PR prose, not into the diagram.
+- Leave empty margin so labels are never clipped. Do not stack dense annotations on top of other annotations.
+- Include **both** an architecture/pipeline diagram and quantitative result charts when a PR introduces a new system or evaluates a dataset.
+- Commit reproducible plotting scripts and generated PNGs under a `figures/` folder in the PR branch.
+- Embed figures with raw GitHub URLs pinned to the pushed commit SHA:
+
+```html
+<p align="center">
+  <img src="https://github.com/akubeai-org/plato/raw/<COMMIT_SHA>/path/to/figure.png" alt="Figure title" width="920"/>
+</p>
+```
+
+### Mandatory QA before every figure push
+
+1. Generate the PNG.
+2. Open **every** new/changed PNG with the `Read` tool (vision).
+3. If **any** defect below is present → **do not commit**. Fix layout and regenerate. Re-`Read` until clean.
+4. Only then commit, push, and pin the PR image URL to the new SHA.
+
+### Defects that always fail
+
+- Any two text strings that touch, cross, or sit on top of each other (titles, tick labels, value labels, legends, footnotes, callout boxes).
+- Legend drawn **on top of** bars, lines, wedges, or other labels.
+- Value labels colliding with error bars / CI whiskers.
+- Multiline body text inside a card/box with insufficient line spacing (lines merging).
+- Clipped text at figure edges or under other artists.
+- Font too small to read at GitHub ~920–1200 px width (title &lt; 22 pt, category/axis &lt; 18 pt, hero values &lt; 24 pt after render).
+- Dense multi-panel cram where panels’ labels collide across panel boundaries.
+
+### Layout rules that prevent overlap
+
+- Prefer **one idea per figure**. Split rather than pack.
+- Put legends **outside** the data axes. Never `loc` inside a crowded plot.
+- Place value labels **above** the CI whisker / bar top with a fixed pad; if they collide, drop some labels or widen the axis.
+- For summary cards: assign **explicit y positions** per text element (title / hero metric / line1 / line2). Do **not** rely on a single multiline `text()` with tight `linespacing` inside a fixed-height card.
+- Leave ≥ 0.4 in pad on `savefig`; leave empty margin inside colored cards so body text never touches the hero number or the card edge.
+- After any resize/upscale, re-`Read` — scaling does not fix overlap.
+
+### If the figure is bad
+
+Fix it in the same turn. Do not apologize and leave it. Do not ask the user to “zoom in.” Redesign (fewer words, larger type, more space, separate panels) until the `Read` preview is clean.
+
+### Large readable bar charts (preferred comparison style)
+
+Gold standard: PR #1549 `08b_postanalysis_runtime_bars.png`. Use this style for stage / arm / runtime / accuracy comparisons. Do not wait to be asked.
+
+**Layout**
+- **One chart per figure** — never tuck a bar panel under a pie or into a 2×2 scorecard.
+- Large canvas (about **18×12 in** or bigger at ≥220 DPI). Thick bars (`height` / `width` ≈ **0.75–0.85**).
+- Order categories in **pipeline or narrative order** (not arbitrary sort), labeled `1 … N` when stages are sequential.
+- Light horizontal/vertical grid only; no chartjunk.
+
+**Type hierarchy (must read at GitHub width without zoom)**
+- Title ~**28–32 pt**, bold.
+- Category (tick) labels ~**24–28 pt**, bold.
+- **Hero value** beside/above each bar ~**28–34 pt**, bold (e.g. `3.18 h`, `94.0%`).
+- Support line under the hero ~**18–24 pt** (compute, **n**, 95% CI) — still large; never 10–12 pt footnotes for the number that matters.
+- Axis label ~**20–26 pt**. Footer ≤ one line, ≥ **16 pt**.
+
+**Uncertainty on every bar**
+- Draw **CI whiskers** and repeat the interval in the support line (`95% CI a–b`).
+- State method + **n** in the footer (Wilson / bootstrap / single-run).
+- If there is no repeated trial, say **single-run** and still show a doc-bootstrap or other honest band when the aggregate is a sum/mean over items — or omit whiskers only when marked single-run with no estimable band.
+
+**Hard reject:** comparison bar charts with tiny type, thin hairline bars, missing CIs/single-run labels, or bars crammed into a multi-panel figure.
+
+---
+
+## 4. Quantitative Results: Confidence Intervals & Tolerances
+
+Whenever you report a measured number (accuracy, throughput, latency, power, completion rate, tok/s, tok/s/W, wall-clock, etc.) in a PR body, figure, scorecard, or agent summary, include uncertainty. Do not wait to be asked.
+
+### Required on charts and scorecards
+
+- **Proportions / accuracies** (matched pairs, recall, completion): show a **95% CI** (Wilson for binomial counts; bootstrap when the estimator is a median, OLS slope, or nested score). Label the method in the figure footnote.
+- **Medians / percentiles** (p50 latency, sec/page): show a **95% CI** (bootstrap preferred; if only p50/p90/n survive, state the scale-proxy formula and that it is approximate).
+- **Means** (busy watts, tok/s): show **± SE or 95% CI** when repeated samples exist; otherwise mark **single-run** and do not imply a CI you do not have.
+- **Tolerances / gates**: when a result is judged pass/fail, state the tolerance band next to the number (e.g. decode within ±2% of prior valid bench; completion ≥ 99.9%; temp throttle &lt; 1% of samples).
+- **Throughput / rate comparisons** (pages/h, docs/h, tok/s):
+  - Same stack, same sample, re-run or poll twin: state the instrument band (e.g. ±30 s poll → pages/h interval) and only call rates equal if both land inside it.
+  - Cross-corpus / cross-mix (folder vs short sample, different n): default equality gate **±5% of the reference rate** unless a study defines another band. If the gap exceeds that gate, report the **delta and cause** (mix, hang, text-ready vs full vision) — do **not** write “agree within ~X%.”
+  - Never treat hang-adjusted or other shrunk-denominator rates as inside the same tolerance as measured walls.
+- Put CI method + sample size (**n=…**) in the figure footer or axis label. Never leave error bars unlabeled.
+
+### Required in PR / chat prose
+
+- Headline metrics include the interval in the same sentence or adjacent cell: `94.0% (95% bootstrap CI 92.2–95.4%, n=4,199 pairs)`.
+- If only one run exists, say **single-run** and avoid language that implies reproducibility. Small deltas (&lt; ~0.5 pp or within the CI width) are **not** claimed as real.
+- Separate **measurement uncertainty** (CI) from **scope caveats** (in-sample rules, holdout contamination, consensus-not-human gold). Both belong in Claims / Not claimed.
+
+### Hard rejects (quantitative)
+
+1. Accuracy or completion bars with no error bars / band and no “single-run” label.
+2. “≈” or point estimates used to hide missing n or method.
+3. Comparing two runs as an improvement when the delta sits inside either CI (or inside stated tolerance) without saying so.
+4. Power or tok/s reported without saying board-only vs system, and without noting refused caps (`nvidia-smi -pl`) when relevant.
+
+---
+
+## 5. Quantitative Consistency Gate (Before AND After Writeup)
+
+**Hard requirement.** Every quantitative PR must pass this gate **before** drafting or regenerating figures, and again **after** the writeup / figure push / PR-body edit. Do not publish, push figures, or update a PR description until both passes are clean.
+
+Inconsistencies in results are a hard reject — the same failure that produced hang-adjusted ~419 pages/h next to measured 240.7 / sample 214.8.
+
+### One source of truth
+
+1. Pick **one** canonical machine-readable artifact per study (e.g. `pr1560_study.json`, `mvp_evaluation_package.json`).
+2. Every headline number in **summary prose, results boxes, tables, charts, Claims, and cross-PR comparisons** must derive from that artifact (or from an explicitly labeled arithmetic transform of it).
+3. If two denominators exist (raw wall vs hang-adjusted wall, sample vs folder, text-ready vs full vision), pick **one measured rate** for throughput comparisons. Alternate denominators may appear only as **estimated wall hours**, never as a second concurrent pages/h / docs/h “truth.”
+
+### Before writing / regenerating figures
+
+- [ ] List every metric that will appear (rate, wall, n, power, accuracy, projection).
+- [ ] Recompute each rate from counts ÷ wall in the source artifact; do not copy a remembered headline.
+- [ ] Reject any rate that reuses the same numerator with a shrunk denominator unless labeled **not measured** and excluded from comparisons.
+- [ ] If this PR cites another PR’s number, open that PR and confirm the **same definition** (measured vs adjusted, pages vs docs, single-run vs CI).
+
+### After writing / pushing figures / editing the PR body
+
+- [ ] Diff every number in: summary → results boxes → tables → chart labels/footers → Claims / Not claimed → linked JSON.
+- [ ] Confirm cross-PR baselines still match (e.g. folder **240.7 pages/h** measured, not hang-adjusted ~419).
+- [ ] Confirm figure scripts’ hardcoded heroes match the JSON (or better: read JSON at render time).
+- [ ] Confirm withdrawn / superseded numbers are either removed or explicitly marked withdrawn — never left as live projections in JSON `folder_projection_h` / headlines while the PR body says otherwise.
+- [ ] Open every new/changed PNG with `Read` (vision) and check the **numbers on the image**, not only the layout.
+
+### Hard reject examples
+
+- Same completed work ÷ two walls reported as two true throughputs (e.g. 419 and 240.7 pages/h).
+- Sample rate and folder rate treated as interchangeable, or described as “agree within ~11%,” when the gap exceeds the stated ±5% (or study) cross-corpus band — without stating n, mix, wall definition, and the delta.
+- Results boxes hero ≠ table ≠ Claims ≠ chart footer for the same metric.
+- JSON still carries old projections (14.7 h / 10.5 h) while the PR body withdrew them.
+- “≈” used to paper over a mismatch between two reported figures.
+
+---
+
+## 6. Consistent Writeup Mistakes — Do Not Repeat
+
+Treat these as hard rejects:
+
+1. **Unreadable charts** — tiny fonts, legends drawn on top of bars, 3–4 packed panels, theorem names stuffed into architecture boxes.
+2. **Anemic bar charts** — hairline bars, hero values &lt; ~24 pt, CI buried in a 10 pt footer, or bars stuffed under another chart instead of the large single-panel style (§3).
+3. **Missing summary results boxes** — quantitative PR with no large metric-card figure at the top (or burying the headline numbers in a table / multi-panel chart instead).
+4. **Wall of jargon with no Problem → Approach → Solution** — bullet dumps of module names instead of a narrative.
+4b. **Unreadable “The problem” for a lay person** — opening with LLM/hallucination/rollup jargon, `<<placeholders>>`, or file paths before saying what breaks for a human (wrong parts on a quote, wrong order qty, wrong drawing, wrong price).
+5. **Missing Claims / Not claimed** — headline numbers without saying what was *not* measured or not wired to production.
+6. **Figures not inspected** — generating PNGs and embedding them without opening each image via `Read`.
+7. **Text overlap / illegible labels** — any collision that fails §3.
+8. **Numbers without uncertainty** — rates or gated metrics missing CI, tolerance, or an explicit single-run label (§4).
+9. **Broken or branch-floating image URLs** — use the commit SHA, not a moving branch tip, after the push that contains the figures.
+10. **Inconsistent numbers** — any failure of §5 (summary / boxes / tables / charts / Claims / JSON disagree, or two incompatible throughputs both presented as measured).
+
+---
+
+## 7. Prior Example PRs (Reference Before Writing)
+
+Inspect these with `gh pr view <num>` when calibrating tone, depth, and figure style:
+
+- **PR #1549** (`privacy-bom-attachment-budget`) — Gold standard for **summary results boxes**, the **large readable bar chart** style (`08b_postanalysis_runtime_bars.png`), and the large runtime pie with in-slice %.
+- **PR #1533** (`feature/visual-rerank-fusion`) — Gold standard for multi-panel architecture diagrams, benchmark figures, and executive summary tables.
+- **PR #1560** (`feat/mvp-ingest-speed`) — Gold standard for comparative scorecards, parameter tables, and candid "Not a result" / default choice sections.
+- **PR #1527** (`feat/editor-runtime`) — Gold standard for crisp plain-English **The problem → Approach → Solution → Results → Conclusion → What was checked** narrative flow.
+- **PR #1557** (`study/bom-gen-search-retrieval`) — Gold standard for separating primary vs. supplementary results and explicit **Claims / Not claimed** boundaries.

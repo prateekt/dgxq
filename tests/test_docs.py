@@ -122,6 +122,7 @@ class InstallScriptTest(unittest.TestCase):
             installed = Path(skills, "dgx-queue", "SKILL.md")
             self.assertEqual(installed.read_text(), (ROOT / "agent/skills/dgx-queue/SKILL.md").read_text())
             self.assertTrue(Path(project, ".cursor/rules/dgx-queue.mdc").exists())
+            self.assertTrue(Path(project, ".cursor/rules/pr-presentation.mdc").exists())
             self.assertEqual(self.run_install(skills, "--check", project).returncode, 0)
             installed.write_text("old docs")
             drift = self.run_install(skills, "--check", project)
