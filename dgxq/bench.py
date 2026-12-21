@@ -563,8 +563,12 @@ class BenchRun:
         self.job = job
         self.job_dir = Path(job_dir)
         self.should_stop = should_stop
-        self.url = job.get("ollama_url") or (ollama.endpoints()[0] if ollama.endpoints() else None)
-        self.endpoints = ollama.endpoints(job.get("ollama_url"))
+        stack_project = (job.get("stack") or {}).get("project")
+        stack_url = (stacks.ollama_url_for_project(stack_project)
+                     if (stack_project and not job.get("ollama_url")) else None)
+        effective_url = job.get("ollama_url") or stack_url
+        self.url = effective_url or (ollama.endpoints()[0] if ollama.endpoints() else None)
+        self.endpoints = ollama.endpoints(effective_url)
         self.model = job.get("model")
         self.recorder = Recorder(self.job_dir / "metrics.jsonl")
         self.report = {"isolation": "strict", "unloaded_for_bench": [], "inputs": [], "quiet": {},

@@ -50,7 +50,7 @@ PHASES = [
      "What fits is decided by the rule that admits it, energy is never invented, and a reservation never lets a "
      "second agent in.",
      ["test_models", "test_usage", "test_progress", "test_reservations", "test_orphans", "test_stack_gpu",
-      "test_ollama_discovery"]),
+      "test_ollama_discovery", "test_stack_ollama_routing"]),
     ("early", "Preflight and failure triage",
      "A job that cannot run is refused with the reason before it queues, and a failure names its cause only when "
      "the log makes it plain.",

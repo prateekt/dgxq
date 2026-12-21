@@ -799,6 +799,15 @@ class Worker(threading.Thread):
                 with self.lock:
                     self.clean_notes.pop(job_id, None)
                 return  # the job is finished; its worktree stays for inspection until the sweep
+            # Prevent double-loading huge models across host + stack Ollama (#2180/#2248): when
+            # --model is given without --ollama-url on a stack that runs Ollama, target the stack's
+            # Ollama instead of warming a duplicate copy on host 127.0.0.1:11434.
+            if job.get("model") and not job.get("ollama_url"):
+                stack_ollama = stacks.ollama_url_for_project(job["stack"]["project"])
+                if stack_ollama:
+                    job = {**job, "ollama_url": stack_ollama}
+                    self.store.update(job_id, ollama_url=stack_ollama)
+                    log(f"job {job_id}: routed --model {job['model']} to stack Ollama {stack_ollama}")
         snap = reaper.snapshot(self.store, job.get("ollama_url"))
         self.store.update(job_id, snapshot=snap)
         loaded = {}
@@ -950,7 +959,13 @@ class Worker(threading.Thread):
         self._add_stages(job, snap, ended_at, run_info, bench)
         reap_t0 = time.monotonic()
         stack_capture = None
+        stack_ollama_urls: set[str] = set()
         fresh_job = self.store.get(job_id) or job
+        if job.get("stack"):
+            try:
+                stack_ollama_urls = set(stacks.ollama_urls_for_project(job["stack"]["project"]))
+            except Exception:
+                stack_ollama_urls = set()
         if job.get("stack") and fresh_job.get("job_dir"):
             try:
                 stack_rows = docker.project_containers(job["stack"]["project"])
@@ -1001,6 +1016,20 @@ class Worker(threading.Thread):
                 log(f"job {job_id}: artifact pin/promote failed: {exc!r}")
         if job.get("stack"):
             actions["stack"] = self._release_stack(job)
+            # When dgxq just tore the stack down cleanly, an earlier unload_failed on that
+            # stack's own container Ollama (e.g. mid-request cancel/abort) is already gone.
+            # Keep RAM / stray-GPU residue checks intact so real leaks still mark stack dirty.
+            if (actions["stack"] or {}).get("action") == "stopped" and actions.get("unload_failed") and stack_ollama_urls:
+                cleared, remaining = [], []
+                for entry in actions["unload_failed"]:
+                    url = (entry.get("url") or "").rstrip("/")
+                    if url and url in stack_ollama_urls:
+                        cleared.append(entry)
+                    else:
+                        remaining.append(entry)
+                if cleared:
+                    actions["unload_failed"] = remaining
+                    actions["unload_cleared_by_teardown"] = cleared
         actions["residue"] = self._residue(job, snap, actions)
         self.store.merge_metrics(job_id, reaper=actions, phases=phases, cleanup=actions["residue"], **run_info)
         # Unload failure or huge RAM residue leaves the next same-project admit to die on NVML / CPU

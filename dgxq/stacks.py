@@ -451,11 +451,9 @@ def sweep_orphans(home, store) -> list[dict]:
     return out
 
 
-def ollama_gpu_problems(project: str, ollama_url: str | None = None) -> list[str]:
-    """Problems that mean this project's Ollama would silently run on CPU. Empty when healthy or no Ollama."""
-    from . import ollama as ollama_mod
-    problems = []
-    project_ips: set[str] = set()
+def _project_ollama_containers(project: str) -> list[dict]:
+    """Running non-init Ollama containers belonging to compose `project`."""
+    rows: list[dict] = []
     for row in docker.project_containers(project):
         if not row.get("running"):
             continue
@@ -468,6 +466,42 @@ def ollama_gpu_problems(project: str, ollama_url: str | None = None) -> list[str
         service = (row.get("service") or "").lower()
         if "init" in name.split("-") or "init" in service.split("-") or name.endswith("-init"):
             continue
+        rows.append(row)
+    return rows
+
+
+def ollama_urls_for_project(project: str) -> list[str]:
+    """Ollama HTTP endpoints served by running runtime Ollama containers in `project`."""
+    if not project:
+        return []
+    project_ips = {row["ip"] for row in _project_ollama_containers(project) if row.get("ip")}
+    if not project_ips:
+        return []
+    urls: list[str] = []
+    for url in docker.ollama_urls_from_containers():
+        host = url.split("://", 1)[-1].split(":")[0]
+        clean = url.rstrip("/")
+        if host in project_ips and clean not in urls:
+            urls.append(clean)
+    for ip in sorted(project_ips):
+        candidate = f"http://{ip}:11434"
+        if candidate not in urls:
+            urls.append(candidate)
+    return urls
+
+
+def ollama_url_for_project(project: str) -> str | None:
+    """First Ollama HTTP endpoint belonging to `project`, or None when the stack has no Ollama."""
+    urls = ollama_urls_for_project(project)
+    return urls[0] if urls else None
+
+
+def ollama_gpu_problems(project: str, ollama_url: str | None = None) -> list[str]:
+    """Problems that mean this project's Ollama would silently run on CPU. Empty when healthy or no Ollama."""
+    from . import ollama as ollama_mod
+    problems = []
+    project_ips: set[str] = set()
+    for row in _project_ollama_containers(project):
         if row.get("ip"):
             project_ips.add(row["ip"])
         ok, tail = docker.exec_in(row["id"], ["nvidia-smi", "-L"])
