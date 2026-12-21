@@ -36,18 +36,28 @@ INVALID_SWAP_GROWTH_HARD_MB = 2048
 SWAP_PRESSURE_MEM_AVAIL_MB = 8192
 # Ignore swap growth for this long after run phase starts (122B load pages in on GB10).
 SWAP_LOAD_GRACE_S = 600.0
-HW_THROTTLE_MASK = 0x08 | 0x40 | 0x80
+HW_POWER_BRAKE_MASK = 0x80
+HW_THERMAL_MASK = 0x08 | 0x40
+HW_THROTTLE_MASK = HW_THERMAL_MASK | HW_POWER_BRAKE_MASK
 SW_THERMAL_MASK = 0x20
 SW_THERMAL_SUSTAIN_SAMPLES = 3
 # GB10 often sits near 1% SW thermal for long runs; 1.0% invalidated completed #1806.
 SW_THERMAL_MAX_PCT = 5.0
+# GB10 emits occasional 1-sample 0x48/0x68 pulses during multi-hour 122B runs (#2260/#2461/#2496).
+# Abort/invalidate only on sustained HW thermal streaks or >= 1% of samples (matching <1% bench rule).
+HW_THERMAL_SUSTAIN_SAMPLES = 5
+HW_THERMAL_MAX_PCT = 1.0
+HW_THERMAL_MIN_SAMPLES = 60
+# Transient nvidia-smi compute-apps misses (e.g. 2/4318 in #2507) should not invalidate a clean run.
+UNREADABLE_MAX_STREAK = 3
+UNREADABLE_MAX_COUNT = 5
+UNREADABLE_MAX_PCT = 1.0
 # Hard contamination kinds that abort a running bench mid-run (default on).
 # swap_growth still invalidates at finish but must not abort mid-load (#1892/#1895).
 HARD_CONTAMINATION_KINDS = frozenset({"foreign_gpu_process", "gpu_throttled"})
 BENCH_COOL_TIMEOUT_S = 180.0
-# Consecutive [No data] compute-app samples before foreign_gpu_process (#1509). Covers both
-# vanished PIDs and live PIDs whose name has not resolved yet.
-NODATA_FOREIGN_SAMPLES = 3
+# Consecutive [No data] compute-app samples before foreign_gpu_process (#1509/#2125).
+NODATA_FOREIGN_SAMPLES = 5
 # Consecutive samples of an unexpected named GPU PID before aborting (skips 1-sample container
 # startup/inspect races such as #1991 `python` during --stack-recreate).
 FOREIGN_GPU_CONSECUTIVE_SAMPLES = 2
@@ -177,6 +187,18 @@ def _parse_mask(raw) -> int | None:
 
 def _is_sw_thermal_only(mask_int: int | None) -> bool:
     return mask_int is not None and (mask_int & HW_THROTTLE_MASK) == 0 and (mask_int & SW_THERMAL_MASK) != 0
+
+
+def _is_hw_thermal_only(mask_int: int | None) -> bool:
+    """True for HwSlowdown / HwThermalSlowdown (0x08 | 0x40) without HwPowerBrake (0x80)."""
+    return (mask_int is not None
+            and (mask_int & HW_POWER_BRAKE_MASK) == 0
+            and (mask_int & HW_THERMAL_MASK) != 0)
+
+
+def _pid_vanished(pid: int) -> bool:
+    """True on Linux when /proc exists and /proc/<pid> is already gone (stale NVML entry)."""
+    return os.path.isdir("/proc") and not os.path.exists(f"/proc/{int(pid)}")
 
 
 def is_ollama(name: str, pid: int | None = None) -> bool:
@@ -344,6 +366,7 @@ def _finish_acc(acc):
         "throttled_any": acc["throttled_any"],
         "throttled_samples": throttled_n,
         "throttled_pct": round(100.0 * throttled_n / samples, 2) if samples else 0.0,
+        "hw_throttled_samples": acc["hw_throttled_samples"],
         "throttle_masks": dict(acc["throttle_masks"]),
         "foreign_any": acc["foreign_any"],
     }
@@ -364,8 +387,12 @@ class Recorder(threading.Thread):
         self.contamination: list[dict] = []
         self.baseline_swap = None
         self.unreadable = 0
+        self.unreadable_streak = 0
+        self.max_unreadable_streak = 0
         self._flagged = set()
         self._sw_thermal_streak: dict[str, int] = {}
+        self._hw_thermal_streak: dict[str, int] = {}
+        self._hw_thermal_max_streak: dict[str, int] = {}
         self._nodata_streak: dict[int, int] = {}
         self._foreign_streak: dict[int, int] = {}
         self.abort_reason: str | None = None  # set when hard contamination should stop the job
@@ -397,7 +424,11 @@ class Recorder(threading.Thread):
         own_cids: set[str] = set()
         if apps is None:
             self.unreadable += 1
+            self.unreadable_streak += 1
+            if self.unreadable_streak > self.max_unreadable_streak:
+                self.max_unreadable_streak = self.unreadable_streak
         else:
+            self.unreadable_streak = 0
             # Refresh job-owned container ids periodically and whenever a VLLM name appears,
             # so Env that shows up mid-load is attributed before contamination abort.
             now_mono = time.monotonic()
@@ -414,6 +445,7 @@ class Recorder(threading.Thread):
                     own_cids = set(self._own_container_ids)
             in_stack = stacks.pids_in_projects([pid for pid, _, _ in apps], own_projects)
             req_foreign = max(1, int(_env_float("DGXQ_FOREIGN_GPU_SAMPLES", FOREIGN_GPU_CONSECUTIVE_SAMPLES)))
+            req_nodata = max(1, int(_env_float("DGXQ_NODATA_FOREIGN_SAMPLES", NODATA_FOREIGN_SAMPLES)))
             recheck_pids = [pid for pid, name, _ in apps
                             if name != "[No data]" and pid in prev_foreign and pid not in in_stack]
             if recheck_pids and own_projects:
@@ -426,9 +458,11 @@ class Recorder(threading.Thread):
                                        own_container_ids=own_cids, proc_name=name)):
                     continue
                 if name == "[No data]":
+                    if _pid_vanished(pid):
+                        continue
                     streak = prev_nodata.get(pid, 0) + 1
                     next_nodata[pid] = streak
-                    if streak < NODATA_FOREIGN_SAMPLES:
+                    if streak < req_nodata:
                         continue
                 else:
                     fstreak = prev_foreign.get(pid, 0) + 1
@@ -479,12 +513,13 @@ class Recorder(threading.Thread):
             self._flag(("foreign", app["pid"]), "foreign_gpu_process",
                        f"foreign GPU process {app['name']} (pid {app['pid']}) during {self.phase}",
                        hard=True)
-        if sample.get("throttled"):
+        if sample.get("throttled") and self.phase != "postflight":
             raw_mask = sample.get("throttle_mask")
             mask_int = _parse_mask(raw_mask)
             if _is_sw_thermal_only(mask_int):
                 # Track streak only. SW-only invalidates at finish via pct (and mid-run only after
                 # enough samples so a first-sample 100% blip cannot abort a multi-hour run).
+                self._hw_thermal_streak[self.phase] = 0
                 streak = self._sw_thermal_streak.get(self.phase, 0) + 1
                 self._sw_thermal_streak[self.phase] = streak
                 max_pct = _env_float("DGXQ_BENCH_SW_THERMAL_MAX_PCT", SW_THERMAL_MAX_PCT)
@@ -498,13 +533,41 @@ class Recorder(threading.Thread):
                                f"GPU throttled during {self.phase} (mask {raw_mask}, "
                                f"{sw_n}/{samples} samples, {100.0 * sw_n / samples:.1f}%)",
                                hard=True)
+            elif _is_hw_thermal_only(mask_int):
+                # GB10 emits occasional 1-sample 0x48/0x68 thermal pulses during long 122B runs.
+                # Abort mid-run only on sustained streaks or >= max_pct after min_samples.
+                self._sw_thermal_streak[self.phase] = 0
+                hw_streak = self._hw_thermal_streak.get(self.phase, 0) + 1
+                self._hw_thermal_streak[self.phase] = hw_streak
+                prev_max = self._hw_thermal_max_streak.get(self.phase, 0)
+                if hw_streak > prev_max:
+                    self._hw_thermal_max_streak[self.phase] = hw_streak
+                sustain = max(1, int(_env_float("DGXQ_BENCH_HW_THERMAL_SUSTAIN_SAMPLES", HW_THERMAL_SUSTAIN_SAMPLES)))
+                max_pct = _env_float("DGXQ_BENCH_HW_THERMAL_MAX_PCT", HW_THERMAL_MAX_PCT)
+                min_samples = max(10, int(_env_float("DGXQ_BENCH_HW_THERMAL_MIN_SAMPLES", HW_THERMAL_MIN_SAMPLES)))
+                acc = self.acc.get(self.phase) or {}
+                samples = int(acc.get("samples") or 0)
+                hw_n = int(acc.get("hw_throttled_samples") or 0)
+                if hw_streak >= sustain:
+                    self._flag(("throttle", self.phase), "gpu_throttled",
+                               f"GPU throttled during {self.phase} (mask {raw_mask}, "
+                               f"{hw_streak} consecutive samples)",
+                               hard=True)
+                elif (samples >= min_samples and max_pct > 0
+                      and (100.0 * hw_n / samples) >= max_pct):
+                    self._flag(("throttle", self.phase), "gpu_throttled",
+                               f"GPU throttled during {self.phase} (mask {raw_mask}, "
+                               f"{hw_n}/{samples} samples, {100.0 * hw_n / samples:.1f}%)",
+                               hard=True)
             else:
                 self._sw_thermal_streak[self.phase] = 0
+                self._hw_thermal_streak[self.phase] = 0
                 mask_note = f" (mask {raw_mask})" if raw_mask else ""
                 self._flag(("throttle", self.phase), "gpu_throttled",
                            f"GPU throttled during {self.phase}{mask_note}", hard=True)
         else:
             self._sw_thermal_streak[self.phase] = 0
+            self._hw_thermal_streak[self.phase] = 0
         if (self.phase != "postflight"
                 and self.baseline_swap is not None
                 and sample.get("swap_mb") is not None):
@@ -813,16 +876,33 @@ class BenchRun:
         self.close()
         phases = self.recorder.summary()
         run = phases.get("run") or {}
-        max_pct = _env_float("DGXQ_BENCH_SW_THERMAL_MAX_PCT", SW_THERMAL_MAX_PCT)
+        sw_max_pct = _env_float("DGXQ_BENCH_SW_THERMAL_MAX_PCT", SW_THERMAL_MAX_PCT)
+        hw_max_pct = _env_float("DGXQ_BENCH_HW_THERMAL_MAX_PCT", HW_THERMAL_MAX_PCT)
+        hw_sustain = max(1, int(_env_float("DGXQ_BENCH_HW_THERMAL_SUSTAIN_SAMPLES", HW_THERMAL_SUSTAIN_SAMPLES)))
         with self.recorder._lock:
             for phase, acc in self.recorder.acc.items():
-                if phase == "preflight":
+                if phase in ("preflight", "postflight"):
                     continue
                 samples = acc["samples"]
                 sw_n = acc["sw_thermal_samples"]
+                hw_n = acc["hw_throttled_samples"]
+                hw_max_streak = self.recorder._hw_thermal_max_streak.get(phase, 0)
+                if samples > 0 and hw_n > 0:
+                    hw_pct = 100.0 * hw_n / samples
+                    if ((hw_pct >= hw_max_pct or hw_max_streak >= hw_sustain)
+                            and ("throttle", phase) not in self.recorder._flagged):
+                        self.recorder._flagged.add(("throttle", phase))
+                        hw_masks = [k for k in acc.get("throttle_masks") or {}
+                                    if not _is_sw_thermal_only(_parse_mask(k))]
+                        mask_label = "/".join(sorted(hw_masks)) or "hw"
+                        self.recorder.contamination.append({
+                            "kind": "gpu_throttled", "phase": phase,
+                            "detail": f"GPU throttled during {phase} (mask {mask_label}, {hw_n}/{samples} samples, {hw_pct:.1f}%)",
+                            "ts": round(time.time(), 3),
+                        })
                 if samples > 0 and sw_n > 0:
                     pct = 100.0 * sw_n / samples
-                    if pct >= max_pct and ("throttle", phase) not in self.recorder._flagged:
+                    if pct >= sw_max_pct and ("throttle", phase) not in self.recorder._flagged:
                         self.recorder._flagged.add(("throttle", phase))
                         self.recorder.contamination.append({
                             "kind": "gpu_throttled", "phase": phase,
@@ -845,8 +925,21 @@ class BenchRun:
             invalid.append("power unreadable during run")
         for item in self.recorder.contamination:
             invalid.append(f"{item['kind']}: {item['detail']}")
-        if self.recorder.unreadable > 0:
-            invalid.append(f"unreadable_gpu_apps: nvidia-smi compute-apps failed {self.recorder.unreadable} time(s)")
+        total_samples = sum(int(a.get("samples") or 0) for a in self.recorder.acc.values())
+        unreadable = self.recorder.unreadable
+        max_unreadable_streak = self.recorder.max_unreadable_streak
+        if unreadable > 0:
+            max_streak_lim = max(1, int(_env_float("DGXQ_BENCH_UNREADABLE_MAX_STREAK", UNREADABLE_MAX_STREAK)))
+            max_count_lim = max(0, int(_env_float("DGXQ_BENCH_UNREADABLE_MAX_COUNT", UNREADABLE_MAX_COUNT)))
+            max_pct_lim = _env_float("DGXQ_BENCH_UNREADABLE_MAX_PCT", UNREADABLE_MAX_PCT)
+            unreadable_pct = (100.0 * unreadable / total_samples) if total_samples > 0 else 100.0
+            if (max_unreadable_streak >= max_streak_lim
+                    or unreadable > max_count_lim
+                    or (max_pct_lim > 0 and unreadable_pct >= max_pct_lim)):
+                invalid.append(
+                    f"unreadable_gpu_apps: nvidia-smi compute-apps failed {unreadable} time(s) "
+                    f"(max streak {max_unreadable_streak}, {unreadable_pct:.2f}%)"
+                )
         if self.quiet_offenders:
             # Only a run that went ahead despite the offenders was "allowed"; a refused run just failed.
             allowed = " (allowed by --allow-noisy)" if self.job.get("allow_noisy") else ""

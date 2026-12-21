@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import urllib.request
 from typing import Any
 
 
 def mac_notify(title: str, message: str) -> None:
+    if sys.platform != "darwin":
+        return
     title = title.replace('"', '\\"')[:80]
     message = message.replace('"', '\\"')[:200]
     script = f'display notification "{message}" with title "{title}"'

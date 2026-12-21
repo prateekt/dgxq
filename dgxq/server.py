@@ -1725,11 +1725,18 @@ class Handler(BaseHTTPRequestHandler):
             if sm:
                 return self._handle_session(method, sm, query)
             return self.send_json(404, {"error": "not found"})
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return
         except (ValueError, json.JSONDecodeError) as exc:
             return self.send_json(400, {"error": str(exc)})
         except Exception as exc:
             log(f"{method} {self.path}: {exc!r}")
-            return self.send_json(500, {"error": "internal error"})
+            try:
+                return self.send_json(500, {"error": "internal error"})
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+                return
 
     def _queued_with_eta(self, running=None) -> list[dict]:
         store = self.ctx.store

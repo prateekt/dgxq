@@ -379,9 +379,11 @@ def forget_job(home, store, job_id: int, *, owner: str | None = None, admin: boo
                     f"job {job_id} forgotten ({result['bytes_mb']} MB)",
                     {"job": job_id, "bytes": bytes_before, "purge_row": False})
     if was_pinned:
-        store.add_event("warn", "expensive_job_forgotten",
-                        f"pinned job {job_id} forgotten after force/pull ({result['bytes_mb']} MB)",
-                        {"job": job_id, "bytes": bytes_before, "label": job.get("label")})
+        pulled = disk_meta.get("pulled_at") is not None
+        level = "info" if pulled else "warn"
+        store.add_event(level, "expensive_job_forgotten",
+                        f"pinned job {job_id} forgotten after {'pull' if pulled else 'force'} ({result['bytes_mb']} MB)",
+                        {"job": job_id, "bytes": bytes_before, "label": job.get("label"), "pulled": pulled})
     result["action"] = "forgotten"
     return result
 

@@ -51,7 +51,7 @@ from test_ergonomics import HttpQueue
 
 class VersionAndSchemaTest(unittest.TestCase):
     def test_version_capabilities_and_schema(self):
-        self.assertEqual(__version__, "0.23.1")
+        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:3]), (0, 23, 1))
         for cap in ("blocks", "actor", "mem-flags"):
             self.assertIn(cap, CAPABILITIES)
         self.assertEqual(storemod.SCHEMA_VERSION, 17)

@@ -109,11 +109,12 @@ class BenchThrottleAndCooldownTest(unittest.TestCase):
             rec.stop()
 
     def test_hw_throttle_invalidates_immediately(self):
+        # 0.24: HwPowerBrake (0x80) aborts immediately; transient 0x48/0x68 pulses use sustain/pct gate.
         rec = Recorder(self.tmp / "hw.jsonl")
         try:
             rec.phase = "run"
             sample = {"swap_mb": 0.0, "mem_avail_mb": 100000.0, "throttled": True,
-                      "throttle_mask": "0x48", "foreign_apps": []}
+                      "throttle_mask": "0x80", "foreign_apps": []}
             rec._check(sample)
             self.assertIn("gpu_throttled", [c["kind"] for c in rec.contamination])
             self.assertIsNotNone(rec.abort_reason)

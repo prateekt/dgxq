@@ -1,15 +1,15 @@
-# Mac power watchdog
+# Power watchdog (Desktop Linux / macOS)
 
-The Mac can watch the DGX Spark and, if you have a Tapo/Kasa plug on the DGX power brick, hard power-cycle it when the host is dead.
+A companion host on the same LAN as the Tapo/Kasa plug (currently Desktop `cyborg-one` via `systemd --user`, or a Mac via `launchd`) watches the DGX Spark and, if you have a Tapo/Kasa plug on the DGX power brick, hard power-cycles it when the host is dead.
 
 **Core `dgxq` does not need a plug.** Queue submit/wait/doctor work the same. The plug only adds power-cycle and watt diagnostics.
 
 ## Setup
 
 ```bash
-cd ~/Desktop/cursor_proj/dgxq
+cd ~/dgxq                         # or ~/Desktop/cursor_proj/dgxq on macOS
 python3 -m venv .venv && source .venv/bin/activate
-pip install '.[mac]'             # installs dgxq + TPAP-capable python-kasa
+pip install '.[watchdog]'        # installs dgxq + TPAP-capable python-kasa (alias: '.[mac]')
 ```
 
 Credentials (never commit):
@@ -56,8 +56,16 @@ Until then the watchdog only monitors and writes `~/.config/dgxq/watchdog_status
 ```bash
 dgxq watchdog run --once     # one tick
 dgxq watchdog run            # foreground loop
-dgxq watchdog install        # LaunchAgent + caffeinate -i
+dgxq watchdog install        # systemd --user on Linux (enable linger!), LaunchAgent on macOS
 dgxq watchdog uninstall
+dgxq watchdog reload         # reinstall wheel + restart service
+```
+
+On Linux (`cyborg-one`), enable linger once so the user service starts on boot without a login session:
+
+```bash
+loginctl enable-linger "$USER"
+systemctl --user status dgxq-watchdog
 ```
 
 Maintenance kill-switch (no cycles):
@@ -69,7 +77,7 @@ dgxq watchdog maintenance off
 
 ## Charts
 
-Every tick appends metrics to `~/Library/Logs/dgxq/watchdog_metrics.jsonl`.
+Every tick appends metrics to `~/.local/state/dgxq/watchdog_metrics.jsonl` on Linux (`~/Library/Logs/dgxq/watchdog_metrics.jsonl` on macOS).
 
 ```bash
 dgxq watchdog chart --since 6h

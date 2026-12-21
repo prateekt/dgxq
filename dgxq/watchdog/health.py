@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -52,8 +53,10 @@ def _ping(host: str, timeout_s: float = 2.0) -> bool:
         except OSError:
             continue
     try:
+        # macOS ping -W takes milliseconds; Linux iputils ping -W takes seconds.
+        wait_arg = "1000" if sys.platform == "darwin" else "1"
         r = subprocess.run(
-            ["ping", "-c", "1", "-W", "1000", host],
+            ["ping", "-c", "1", "-W", wait_arg, host],
             capture_output=True,
             timeout=timeout_s + 1,
         )
@@ -149,8 +152,8 @@ def _temps_from_status(status: dict | None) -> tuple[float | None, float | None]
     thermal = status.get("thermal") or status.get("doctor") or {}
     if not isinstance(thermal, dict):
         return None, None
-    gpu = thermal.get("gpu_c") or thermal.get("gpu") or thermal.get("gpu_temp_c")
-    acpi = thermal.get("acpi_c") or thermal.get("acpi") or thermal.get("cpu_temp_c")
+    gpu = next((thermal.get(k) for k in ("gpu_c", "gpu", "gpu_temp_c") if thermal.get(k) is not None), None)
+    acpi = next((thermal.get(k) for k in ("acpi_c", "acpi", "cpu_temp_c") if thermal.get(k) is not None), None)
     try:
         gpu_f = float(gpu) if gpu is not None else None
     except (TypeError, ValueError):

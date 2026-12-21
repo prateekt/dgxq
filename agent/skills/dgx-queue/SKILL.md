@@ -146,8 +146,8 @@ A bench job unloads other models, waits for a quiet GPU and CPU, takes baselines
 | `dgxq block add PATTERN --reason TEXT [--field label\|project\|argv\|any] [--ttl 2h] [--cancel]` / `dgxq block list` / `dgxq block rm REF` | admin-only daemon-side submit denylist (substring or glob). Refuses matching submits with HTTP 403 and the operator reason. Do not use `add`/`rm` unless asked |
 | `dgxq owner add\|list\|revoke` | admin owner tokens. Do not use unless operating the daemon |
 | `dgxq serve` | systemd entry point for the daemon. Never run this as an agent workflow step |
-| `dgxq power status\|on\|off\|cycle [--yes]` | optional Mac Tapo/Kasa plug for the DGX (`pip install 'dgxq[mac]'`). Core dgxq works without a plug |
-| `dgxq watchdog health\|status\|run\|chart\|install\|uninstall\|reload\|enable-cycles\|disable-cycles\|maintenance\|unblock-label` | Mac recovery monitor; hard cycles only after `enable-cycles`. Use `reload` after updating the repo (reinstalls the non-editable wheel for launchd TCC and does `bootout`/`bootstrap`). Read `~/.config/dgxq/watchdog_status.json` on exit 69. Never auto `ack-boot` |
+| `dgxq power status\|on\|off\|cycle [--yes]` | optional Tapo/Kasa plug for the DGX (`pip install 'dgxq[watchdog]'`); runs on Desktop (`cyborg-one`). Core dgxq works without a plug |
+| `dgxq watchdog health\|status\|run\|chart\|install\|uninstall\|reload\|enable-cycles\|disable-cycles\|maintenance\|unblock-label` | Desktop (`cyborg-one`, `systemd --user` `dgxq-watchdog.service`; LaunchAgent on macOS) recovery monitor; hard cycles only after `enable-cycles`. Use `reload` after updating the repo. Check via `ssh cyborg-one '~/.local/bin/dgxq watchdog status'` on exit 69. Never auto `ack-boot` |
 | `dgxq --version` | print the client version |
 
 ### Flags for `run` and `submit`
@@ -304,7 +304,7 @@ dgxq session end <id>                        # release it; then read dgxq report
 | Symptom | Likely cause and what to do |
 |---|---|
 | exit 78, "does not support --bench" (or similar) | the deployed daemon is older than the client and would ignore the flag. Nothing was queued. Tell the user the queue needs its rollout. Ask before substituting `--timed`, which is not an isolated benchmark, and if the user agrees label the result shared and not a valid benchmark |
-| exit 69 | daemon unreachable. Check Tailscale, then `~/.config/dgxq/watchdog_status.json` (if `recovering`/`cycling`, wait). Else `ssh dgx-spark systemctl --user status dgxq`. Tell the user. Do not run GPU work directly. After recovery, do not `retry --mine --failed` wholesale while `retry_blocked` is set; see `dgxq watchdog status` |
+| exit 69 | daemon unreachable. Check Tailscale, then Desktop watchdog status (`ssh cyborg-one '~/.local/bin/dgxq watchdog status'`, or `~/.config/dgxq/watchdog_status.json` on `cyborg-one`; if `recovering`/`cycling`, wait). Else `ssh dgx-spark systemctl --user status dgxq`. Tell the user. Do not run GPU work directly. After recovery, do not `retry --mine --failed` wholesale while `retry_blocked` is set; see `ssh cyborg-one '~/.local/bin/dgxq watchdog status'` |
 | exit 77 | token missing or not allowed. See Credentials. Do not print it |
 | exit 75 | rate limited or over quota. Wait and retry, or cancel your own queued jobs |
 | `job_lost` / daemon Watchdog timeout | 0.19+: job threads refresh `last_tick` during `wait_for`, `WatchdogSec=300`, and jobs prefer a transient user systemd scope so RSS is not the dgxq.service cgroup. If it still happens, check `journalctl --user -u dgxq` for OOM/watchdog and tell the user |
@@ -364,6 +364,7 @@ dgxq cancel --mine --queued --match night  # abort the rest of your backlog
 ## Where dgxq is
 
 - Mac: `~/.local/bin/dgxq`, configured for `http://spark-a75c.tailac2de5.ts.net:7878` over the tailnet.
+- Desktop (`ssh cyborg-one`): `~/.local/bin/dgxq` and `systemctl --user status dgxq-watchdog` (Tapo plug + recovery watchdog host; logs in `~/.local/state/dgxq/`, status in `~/.config/dgxq/watchdog_status.json`).
 - Spark (`ssh dgx-spark`): `~/.local/bin/dgxq`, using the loopback address. Use the full path, because `PATH` may not include it over ssh.
 - Source: `~/Desktop/cursor_proj/dgxq` on the Mac, `~/dgxq` on the Spark. Service: `systemctl --user status dgxq` on the Spark. Human docs: that repo's `README.md` and `docs/`. This skill is the agent command reference.
 - The first line of `dgxq status` shows the daemon version. Features need daemon 0.2 or newer, and the client checks this for you (exit 78).

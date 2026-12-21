@@ -27,12 +27,12 @@ PHASES = [
       "test_v12_overnight", "test_v13_zero_waste", "test_v14_mvp_ready",
       "test_v15_waste_stop", "test_v16_production", "test_v17_post_run", "test_v18_run_lessons",
       "test_v19_run_lessons", "test_v20_host_disk", "test_v21_endemic", "test_v22_queue_lessons",
-      "test_v23_reliability"]),
+      "test_v23_reliability", "test_v24_reliability"]),
     ("ops", "Deploy, documentation and the harness",
      "A deploy is verified and reversible, the documentation lists every command and flag, and the test sandbox "
      "never touches the real machine.",
      ["test_deploy", "test_deploy_hardening", "test_docs", "test_harness", "test_phases", "test_real_db",
-      "test_watchdog_fsm", "test_watchdog_chart"]),
+      "test_watchdog_fsm", "test_watchdog_chart", "test_watchdog_systemd"]),
     ("people", "Hold, free/busy and notifications",
      "A person holding the box is always honoured, busy and free are reported exactly, and what needs attention "
      "is surfaced without noise.",

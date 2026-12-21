@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -100,8 +101,12 @@ def logs_dir() -> Path:
     override = os.environ.get("DGXQ_WATCHDOG_LOG_DIR")
     if override:
         p = Path(override)
-    else:
+    elif sys.platform == "darwin":
         p = Path.home() / "Library" / "Logs" / "dgxq"
+    else:
+        state_home = os.environ.get("XDG_STATE_HOME")
+        base = Path(state_home) if state_home else Path.home() / ".local" / "state"
+        p = base / "dgxq"
     p.mkdir(parents=True, exist_ok=True)
     return p
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.24.0
+
+72-hour production reliability hardening and Linux systemd watchdog service support.
+
+Added
+
+- **Linux `systemd --user` watchdog service** (`dgxq/watchdog/systemd_svc.py`, `dgxq watchdog install|uninstall|reload`, `dgxq[watchdog]` extra): supports running the power watchdog as a Linux user service in addition to macOS LaunchAgent.
+- **Idle thermal sensor refresh** (`ThermalGuard.refresh_if_stale`): periodically refreshes GPU and ACPI temperatures while the queue is idle so `/v1/status` and watchdog telemetry do not report null temperatures after restarts or between jobs.
+
+Fixed
+
+- **Bench HW thermal single-sample aborts** (`dgxq/bench.py`): split `HW_THROTTLE_MASK` into immediate `HW_POWER_BRAKE_MASK` (`0x80`) and gated `HW_THERMAL_MASK` (`0x08 | 0x40`). Transient GB10 `0x48`/`0x68` pulses no longer kill multi-hour benches on sample #1; mid-run abort and finish-time invalidation require sustained streaks (`DGXQ_BENCH_HW_THERMAL_SUSTAIN_SAMPLES`, default `5`) or `>= 1.0%` (`DGXQ_BENCH_HW_THERMAL_MAX_PCT`, after `60` samples). Excluded `postflight` cooldown samples from `gpu_throttled` contamination.
+- **Bench `unreadable_gpu_apps` tolerance** (`dgxq/bench.py`): tolerate isolated transient `nvidia-smi compute-apps` blips within `DGXQ_BENCH_UNREADABLE_MAX_STREAK=3`, `DGXQ_BENCH_UNREADABLE_MAX_COUNT=5`, and `DGXQ_BENCH_UNREADABLE_MAX_PCT=1.0%` while still reporting `unreadable_samples`.
+- **`[No data]` GPU PID attribution** (`dgxq/runtimes.py`, `dgxq/bench.py`): fall back to `/proc/<pid>/comm` (`ollama`, `llama-server`) and the `ollama` UID when `/proc/<pid>/cmdline` is unreadable; ignore vanished `/proc/<pid>` entries cached transiently by NVML on Linux; raise `NODATA_FOREIGN_SAMPLES` default to `5` (`DGXQ_NODATA_FOREIGN_SAMPLES`).
+- **Scoped `fingerprint_streak` label breaker** (`dgxq/breaker.py`): ignore `lost` (host reset) jobs, reset streaks after matching `done` jobs, and scope compose-project matches to stack/environment failure families unless `argv` matches so unrelated commands on the same project are not cross-blocked.
+- **Expanded failure triage** (`dgxq/triage.py`): add `bench_throttled`, `bench_contamination`, `model_warm_failed`, `box_not_quiet`, and `worktree_pruned` rules so `dgxq digest` surfaces primary bench/worktree causes instead of falling through to `cleanup_residue`.
+- **Daemon noise & socket hygiene**: suppress `progress_plateau` once progress reaches 100% (`dgxq/worker.py`); log `expensive_job_forgotten` as `info` when `pulled_at` is set and `warn` only on unpulled forced forgets (`dgxq/disk.py`); handle `(BrokenPipeError, ConnectionResetError)` cleanly in `Handler.route` without attempting `send_json(500, ...)` (`dgxq/server.py`).
+- **Watchdog `aiohttp` session cleanup & temp parsing** (`dgxq/watchdog/plug.py`, `dgxq/watchdog/health.py`): disconnect `python-kasa` device objects on failed `update()` / fallback retries to prevent `Unclosed client session` leaks, and preserve `0.0` readings in `_temps_from_status`.
+
 ## 0.23.1
 
 Log-driven fixes from post-0.23.0 Spark runs.

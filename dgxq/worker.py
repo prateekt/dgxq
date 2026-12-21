@@ -594,6 +594,7 @@ class Worker(threading.Thread):
             try:
                 self.store.expire_leases()
                 self.schedule()
+                self.thermal.refresh_if_stale()
                 self._notify_tick()
             except Exception as exc:  # the scheduler must survive a bad row or a store hiccup
                 log(f"scheduler error: {exc!r}")
@@ -1753,13 +1754,29 @@ class Worker(threading.Thread):
         job = self.store.get(job_id) or {}
         report = job.get("progress") or {}
         key = None
+        completed = False
         if report.get("done") is not None and report.get("total") is not None:
-            key = ("done", report.get("done"), report.get("total"))
+            done_v, total_v = report.get("done"), report.get("total")
+            key = ("done", done_v, total_v)
+            try:
+                completed = float(total_v) > 0 and float(done_v) >= float(total_v)
+            except (TypeError, ValueError):
+                pass
         elif report.get("percent") is not None:
-            key = ("pct", report.get("percent"))
+            pct_v = report.get("percent")
+            key = ("pct", pct_v)
+            try:
+                completed = float(pct_v) >= 100.0
+            except (TypeError, ValueError):
+                pass
         elif report.get("success") is not None and report.get("registered") is not None:
-            key = ("mvp", report.get("success"), report.get("registered"))
-        if key is None:
+            succ_v, reg_v = report.get("success"), report.get("registered")
+            key = ("mvp", succ_v, reg_v)
+            try:
+                completed = float(reg_v) > 0 and float(succ_v) >= float(reg_v)
+            except (TypeError, ValueError):
+                pass
+        if key is None or completed:
             state["key"], state["since"] = None, None
             return
         if state.get("key") != key:

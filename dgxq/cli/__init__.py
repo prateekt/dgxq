@@ -709,8 +709,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", help="port (default 7878)")
     p.set_defaults(func=cmd_serve)
 
-    # Mac-side optional power plug + recovery watchdog (works without a plug for monitor-only).
-    pp = sub.add_parser("power", help="control the optional Tapo/Kasa smart plug for the DGX (needs dgxq[mac])")
+    # Client-side optional power plug + recovery watchdog (works without a plug for monitor-only).
+    pp = sub.add_parser("power", help="control the optional Tapo/Kasa smart plug for the DGX (needs dgxq[watchdog])")
     psub = pp.add_subparsers(dest="power_cmd", required=True)
     for name, help_text in (
         ("status", "show plug on/off, watts, voltage, RSSI"),
@@ -724,7 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--yes", action="store_true", help="confirm hard power cycle")
         p.set_defaults(func=cmd_power)
 
-    wp = sub.add_parser("watchdog", help="Mac DGX recovery monitor (optional plug power-cycle)")
+    wp = sub.add_parser("watchdog", help="DGX recovery monitor (optional plug power-cycle; LaunchAgent on macOS, systemd --user on Linux)")
     wsub = wp.add_subparsers(dest="watchdog_cmd", required=True)
 
     p = wsub.add_parser("health", help="one-shot ping / dgxq / SSH / plug snapshot")
@@ -741,13 +741,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = wsub.add_parser("chart", help="render watt/thermal SVG or HTML from metrics JSONL")
     p.add_argument("--since", default="6h", help="window such as 6h, 30m, 3600s (default 6h)")
-    p.add_argument("--out", help="output path (default under ~/Library/Logs/dgxq/)")
+    p.add_argument("--out", help="output path (default under watchdog logs dir)")
     p.add_argument("--format", choices=("html", "svg"), default="html")
     p.set_defaults(func=cmd_watchdog)
 
-    p = wsub.add_parser("install", help="install LaunchAgent (caffeinate + KeepAlive)")
+    p = wsub.add_parser("install", help="install background watchdog service (LaunchAgent on macOS, systemd --user on Linux)")
     p.set_defaults(func=cmd_watchdog)
-    p = wsub.add_parser("uninstall", help="remove LaunchAgent")
+    p = wsub.add_parser("uninstall", help="remove background watchdog service")
     p.set_defaults(func=cmd_watchdog)
     p = wsub.add_parser("enable-cycles", help="allow hard power cycles after UEFI Auto Boot is confirmed")
     p.set_defaults(func=cmd_watchdog)
@@ -759,7 +759,7 @@ def build_parser() -> argparse.ArgumentParser:
     msub.add_parser("on", help="create WATCHDOG_MAINTENANCE").set_defaults(func=cmd_watchdog)
     msub.add_parser("off", help="remove WATCHDOG_MAINTENANCE").set_defaults(func=cmd_watchdog)
 
-    p = wsub.add_parser("reload", help="reinstall wheel into LaunchAgent venv and cleanly restart watchdog")
+    p = wsub.add_parser("reload", help="reinstall wheel into service venv and cleanly restart watchdog")
     p.add_argument("--no-reinstall", action="store_true", help="skip pip --force-reinstall before restarting")
     p.add_argument("--repo", help="path to dgxq checkout to install from (auto-detected by default)")
     p.set_defaults(func=cmd_watchdog)

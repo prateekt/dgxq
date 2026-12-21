@@ -57,7 +57,7 @@ def _require_kasa():
         return Credentials, Discover
     except ImportError as exc:
         raise PlugError(
-            "python-kasa is not installed. On this Mac: pip install 'dgxq[mac]' "
+            "python-kasa is not installed. Run: pip install 'dgxq[watchdog]' "
             "(or pip install python-kasa). Core dgxq works without it."
         ) from exc
 
@@ -73,7 +73,12 @@ def _feat(dev, name: str, default=None):
 
 
 async def _disconnect(dev) -> None:
+    if dev is None:
+        return
     try:
+        if hasattr(dev, "disconnect"):
+            await dev.disconnect()
+            return
         proto = getattr(dev, "protocol", None)
         if proto is not None and hasattr(proto, "close"):
             await proto.close()
@@ -85,6 +90,7 @@ async def _connect(host: str, username: str, password: str, timeout: float = 15.
     Credentials, Discover = _require_kasa()
     creds = Credentials(username, password)
     # Prefer discover (learns TPAP/KLAP from the device). Fall back to explicit SMART.TAPOPLUG + TPAP.
+    dev = None
     try:
         dev = await Discover.discover_single(
             host,
@@ -95,7 +101,8 @@ async def _connect(host: str, username: str, password: str, timeout: float = 15.
         await dev.update()
         return dev
     except Exception:
-        pass
+        await _disconnect(dev)
+        dev = None
     try:
         from kasa import Device
         from kasa.deviceconfig import (
@@ -129,8 +136,10 @@ async def _connect(host: str, username: str, password: str, timeout: float = 15.
         await dev.update()
         return dev
     except PlugError:
+        await _disconnect(dev)
         raise
     except Exception as exc:
+        await _disconnect(dev)
         raise PlugError(f"connect failed: {type(exc).__name__}: {exc}") from exc
 
 
@@ -156,17 +165,39 @@ async def discover_by_alias(alias: str, timeout: float = 8.0) -> str | None:
     except Exception:
         return None
     want = alias.strip().lower()
-    for ip, dev in devices.items():
-        try:
-            name = (getattr(dev, "alias", None) or "").strip().lower()
-            if name == want:
-                return str(ip)
-        except Exception:
-            continue
-    return None
+    matched: str | None = None
+    try:
+        for ip, dev in devices.items():
+            try:
+                name = (getattr(dev, "alias", None) or "").strip().lower()
+                if not name:
+                    # Tapo TPAP/KLAP devices often omit alias from broadcast packets until update().
+                    await dev.update()
+                    name = (getattr(dev, "alias", None) or "").strip().lower()
+                if name == want:
+                    matched = str(ip)
+                    break
+            except Exception:
+                continue
+    finally:
+        for dev in devices.values():
+            await _disconnect(dev)
+    return matched
 
 
 async def resolve_host(cfg: WatchdogConfig) -> str:
+    want = (cfg.plug_alias or "").strip().lower()
+    if cfg.plug_host:
+        creds = load_kasa_credentials()
+        if creds:
+            try:
+                async def _check(dev):
+                    return (getattr(dev, "alias", None) or "").strip().lower()
+                alias = await _with_device(cfg.plug_host, creds[0], creds[1], _check)
+                if not want or alias == want:
+                    return cfg.plug_host
+            except Exception:
+                pass
     found = await discover_by_alias(cfg.plug_alias)
     return found or cfg.plug_host
 

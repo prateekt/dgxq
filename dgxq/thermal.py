@@ -134,6 +134,7 @@ class ThermalGuard:
         self.totals: dict[int, float] = {}  # job_id -> seconds paused so far (seeded for adopted jobs)
         self.gate_closed = False            # True while new GPU and bench jobs must wait
         self.last_check = None
+        self._last_idle_refresh = None
         self.last_temp: float | None = None
         self.last_gpu_c: float | None = None
         self.last_acpi_c: float | None = None
@@ -168,6 +169,29 @@ class ThermalGuard:
                 "start_gate_closed": self.gate_closed,
                 "sensor_missing": self.sensor_missing,
             }
+
+    def refresh_if_stale(self, max_age_s: float = 60.0) -> bool:
+        """Refresh cached sensor readings for /v1/status when idle, without changing pause/gate state."""
+        now = self.clock()
+        with self._lock:
+            fresh_check = self.last_check is not None and (now - self.last_check) < max_age_s
+            fresh_idle = self._last_idle_refresh is not None and (now - self._last_idle_refresh) < max_age_s
+            if fresh_check or fresh_idle:
+                return False
+            self._last_idle_refresh = now
+        try:
+            split, temp = self._read_sensors()
+        except Exception:
+            return False
+        with self._lock:
+            if temp is not None:
+                self.last_temp = temp
+            if split:
+                if split.get("gpu_c") is not None:
+                    self.last_gpu_c = split.get("gpu_c")
+                if split.get("acpi_c") is not None:
+                    self.last_acpi_c = split.get("acpi_c")
+        return True
 
     def probe(self) -> dict:
         """Fresh sensor reading for doctor. Read-only: never mutates hysteresis, gate, or pause state."""

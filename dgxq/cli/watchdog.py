@@ -135,21 +135,32 @@ def cmd_watchdog(args) -> int:
         return 0
 
     if sub == "install":
-        from ..watchdog import launchd as launchd_mod
         print("Before enabling unattended power cycles:")
         print("  1. DGX UEFI: After Power Loss → Auto Boot")
         print("  2. Same LAN as the Tapo plug + Tailscale to the Spark")
         print("  3. dgxq watchdog enable-cycles  (cycles default OFF)")
         print("  4. Credentials in ~/.config/dgxq/kasa_credentials or KASA_* env")
-        path = launchd_mod.install()
-        print(f"installed LaunchAgent {path}")
-        print("Mac stays awake via caffeinate -i wrapper.")
+        if sys.platform == "darwin":
+            from ..watchdog import launchd as svc_mod
+            path = svc_mod.install()
+            print(f"installed LaunchAgent {path}")
+            print("Mac stays awake via caffeinate -i wrapper.")
+        else:
+            from ..watchdog import systemd_svc as svc_mod
+            path = svc_mod.install()
+            print(f"installed systemd user service {path}")
+            print("Ensure user linger is enabled for unattended reboots: loginctl enable-linger $USER")
         return 0
 
     if sub == "uninstall":
-        from ..watchdog import launchd as launchd_mod
-        launchd_mod.uninstall()
-        print("uninstalled LaunchAgent")
+        if sys.platform == "darwin":
+            from ..watchdog import launchd as svc_mod
+            svc_mod.uninstall()
+            print("uninstalled LaunchAgent")
+        else:
+            from ..watchdog import systemd_svc as svc_mod
+            svc_mod.uninstall()
+            print("uninstalled systemd user service")
         return 0
 
     if sub == "enable-cycles":
@@ -179,8 +190,10 @@ def cmd_watchdog(args) -> int:
         return 0
 
     if sub == "reload":
-        from ..watchdog.launchd import reload as reload_agent
-        from pathlib import Path
+        if sys.platform == "darwin":
+            from ..watchdog.launchd import reload as reload_agent
+        else:
+            from ..watchdog.systemd_svc import reload as reload_agent
         repo = Path(args.repo).expanduser() if getattr(args, "repo", None) else None
         try:
             _, msg = reload_agent(reinstall=not getattr(args, "no_reinstall", False), repo=repo)

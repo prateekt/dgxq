@@ -197,9 +197,42 @@ def _failures_after_done(store, owner: str, label: str, *, now: float | None = N
     return failures
 
 
+_STACK_FINGERPRINT_KINDS = frozenset({
+    "stack",
+    "stack_env_missing",
+    "stack_partial",
+    "stack_images_missing",
+    "stack_mount_missing",
+    "stack_cold_start_mem",
+    "crash_loop",
+    "schema_mapper",
+    "nvml_container",
+})
+
+
+def _argv_hash(argv) -> str:
+    return hashlib.sha256(("\0".join(str(a) for a in (argv or []))).encode()).hexdigest()[:12]
+
+
+def _is_nontrivial_done(job: dict) -> bool:
+    if job.get("state") != "done":
+        return False
+    if (job.get("kind") or "gpu") == "light":
+        return False
+    run_s = ((job.get("metrics") or {}).get("phases") or {}).get("run_s")
+    if run_s is not None and float(run_s) < NONTRIVIAL_DONE_S:
+        return False
+    return True
+
+
 def fingerprint_streak(store, owner: str | None, body: dict | None = None, *,
                        now: float | None = None, window: float | None = None) -> dict | None:
-    """Refuse when the same failure fingerprint hit N times in the window (rename-proof)."""
+    """Refuse when the same failure fingerprint hit N times in the window (rename-proof).
+
+    Ignores `lost` (host reset / infrastructure) jobs, resets after a matching `done` job,
+    and scopes compose-project matches to stack/environment failure families so unrelated
+    commands on the same project (e.g. restore/hold after pytest exit 1) are not blocked.
+    """
     if not owner or not body:
         return None
     needed = max(1, common.env_int("DGXQ_LABEL_BREAKER_FINGERPRINT_N", DEFAULT_FINGERPRINT_N))
@@ -209,24 +242,42 @@ def fingerprint_streak(store, owner: str | None, body: dict | None = None, *,
              "reason": body.get("reason") or "probe", "state": "failed"}
     # Fingerprint without a real failure reason uses stack+argv only (family unknown → use stack/prep probe).
     target_fp_base = fingerprint_of({**probe, "reason": "stack: probe"})
-    # Match any recent failure with same owner + same project/argv stem.
     project = ((body.get("stack") or {}) if isinstance(body.get("stack"), dict) else {}).get("project") or ""
-    argv_key = hashlib.sha256(("\0".join(str(a) for a in (body.get("argv") or []))).encode()).hexdigest()[:12]
+    argv_key = _argv_hash(body.get("argv"))
     since = now - window
-    hits = []
-    for job in store.ended_since(since):
-        if job.get("owner") != owner or job.get("state") not in ("failed", "lost"):
+    ended = list(store.ended_since(since))
+    last_done_argv = None
+    last_done_proj = None
+    for job in ended:
+        if job.get("owner") != owner or job.get("state") != "done":
             continue
-        if _kind(job) is None:
-            continue
-        fp = fingerprint_of(job)
-        # Same stack project or same argv hash, any family.
+        ended_at = job.get("ended_at") or 0
         jstack = (job.get("stack") or {}) if isinstance(job.get("stack"), dict) else {}
         jproj = jstack.get("project") or ""
-        jargv = hashlib.sha256(("\0".join(str(a) for a in (job.get("argv") or []))).encode()).hexdigest()[:12]
-        if project and jproj == project:
+        if _argv_hash(job.get("argv")) == argv_key:
+            if last_done_argv is None or ended_at > last_done_argv:
+                last_done_argv = ended_at
+        if project and jproj == project and _is_nontrivial_done(job):
+            if last_done_proj is None or ended_at > last_done_proj:
+                last_done_proj = ended_at
+    hits = []
+    for job in ended:
+        if job.get("owner") != owner or job.get("state") != "failed":
+            continue
+        kind = _kind(job)
+        if kind is None:
+            continue
+        ended_at = job.get("ended_at") or 0
+        jstack = (job.get("stack") or {}) if isinstance(job.get("stack"), dict) else {}
+        jproj = jstack.get("project") or ""
+        jargv = _argv_hash(job.get("argv"))
+        if jargv == argv_key:
+            if last_done_argv is not None and ended_at <= last_done_argv:
+                continue
             hits.append(job)
-        elif not project and jargv == argv_key:
+        elif project and jproj == project and kind in _STACK_FINGERPRINT_KINDS:
+            if last_done_proj is not None and ended_at <= last_done_proj:
+                continue
             hits.append(job)
     if len(hits) < needed:
         return None

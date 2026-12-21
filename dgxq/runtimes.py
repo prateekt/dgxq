@@ -8,6 +8,7 @@ arguments. Whether a process belongs to a job is a separate question, answered b
 from __future__ import annotations
 
 import os
+import pwd
 from pathlib import Path
 
 from . import common, stacks, sysinfo
@@ -139,11 +140,52 @@ def holders(store=None) -> list[dict] | None:
     return out
 
 
+_OLLAMA_UID_UNSET = object()
+_ollama_uid_cache: object = _OLLAMA_UID_UNSET
+
+
+def _ollama_uid() -> int | None:
+    global _ollama_uid_cache
+    if _ollama_uid_cache is _OLLAMA_UID_UNSET:
+        try:
+            _ollama_uid_cache = pwd.getpwnam("ollama").pw_uid
+        except (KeyError, OSError):
+            _ollama_uid_cache = None
+    return _ollama_uid_cache  # type: ignore[return-value]
+
+
+def read_comm(pid: int) -> str:
+    try:
+        return Path(f"/proc/{int(pid)}/comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def read_uid(pid: int) -> int | None:
+    try:
+        for line in Path(f"/proc/{int(pid)}/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Uid:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1])
+                break
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def is_ollama_process(pid: int | None, name: str = "") -> bool:
-    """True if a GPU process belongs to Ollama itself (by /proc cmdline when readable, else process name)."""
+    """True if a GPU process belongs to Ollama itself (by /proc cmdline, comm, ollama uid, or name)."""
     args = read_cmdline(pid) if pid is not None else []
     if args:
         return classify(args, name)["runtime"] == "ollama"
+    if pid is not None:
+        comm = read_comm(pid).lower()
+        if comm and ("ollama" in comm or comm == "llama-server"):
+            return True
+        ouid = _ollama_uid()
+        if ouid is not None and read_uid(pid) == ouid:
+            return True
     return "ollama" in (name or "").lower()
 
 
